@@ -163,6 +163,13 @@ def cmd_skills(args: argparse.Namespace) -> None:
               "the skills tell those sessions to follow their briefing instead.")
 
 
+def cmd_mcp(args: argparse.Namespace) -> None:
+    """Serve Workgang's tools to Claude Code over stdio (the Claude Code plugin starts this)."""
+    from .mcp_server import Project, find_project, serve
+
+    serve(Project(find_project(Path(args.repo))))
+
+
 def cmd_demo(args: argparse.Namespace) -> None:
     """Spin up a throwaway repo with the fake runner and sample tasks, then serve it."""
     root = Path(tempfile.mkdtemp(prefix="workgang-demo-"))
@@ -283,6 +290,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--repo", default=".", help="the repo for --project (default: .)")
     p.add_argument("--force", action="store_true", help="replace skill folders that differ from the bundled copy")
     p.set_defaults(fn=cmd_skills)
+    p = add("mcp", cmd_mcp, "serve Workgang's tools to Claude Code over stdio (MCP)")
     p = sub.add_parser("demo", help="serve a throwaway demo repo using the fake runner")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)

@@ -1,11 +1,11 @@
 {
   "name": "workgang",
   "version": "0.1.0",
-  "description": "Skills that teach Claude Code how a Workgang-managed repository works: the goal, plan and task data model, how to plan work into a task graph, and how to inspect and drive a running project through its CLI and HTTP API.",
+  "description": "Work with a Workgang-led project from Claude Code: skills for the goal, plan and task data model, planning and orchestration, and an MCP server with tools for the board, tasks, the inbox and planning.",
   "author": {
     "name": "Tom Rutter"
   },
-  "homepage": "https://tomrutter.github.io/workgang/claude-code-skills/",
+  "homepage": "https://tomrutter.github.io/workgang/claude-code-plugin/",
   "repository": "https://github.com/tomrutter/workgang",
   "license": "MIT",
   "keywords": [

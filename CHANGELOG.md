@@ -6,7 +6,9 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 
 ### Added
 
-- Claude Code skills for working with a Workgang project from an ordinary Claude Code session: `workgang-model` (the data model), `workgang-plan` (planning a task graph) and `workgang-orchestrate` (driving a running project through the CLI or HTTP API). Install them as a plugin from this repository's marketplace (`/plugin marketplace add tomrutter/workgang`), or with the new `workgang skills install` command. See [Claude Code skills](https://tomrutter.github.io/workgang/claude-code-skills/).
+- A Claude Code plugin for working with a Workgang project from an ordinary Claude Code session. Its skills teach the data model (`workgang-model`), planning a task graph (`workgang-plan`) and driving a project (`workgang-orchestrate`); its MCP server gives Claude tools for the board, tasks, the inbox and planning. Install it from this repository's marketplace (`/plugin marketplace add tomrutter/workgang`); it starts the server with `uvx`, so it can also serve as a way to get Workgang. See [Claude Code plugin](https://tomrutter.github.io/workgang/claude-code-plugin/).
+- `workgang mcp`: the stdio MCP server, usable without the plugin (`claude mcp add --scope user workgang -- workgang mcp`). It talks to a running `workgang serve` over HTTP when there is one, and to the project directly otherwise.
+- `workgang skills install|list|path`: copy the plugin's skills into `~/.claude/skills` (or a project's `.claude/skills`).
 
 ### Fixed
 
