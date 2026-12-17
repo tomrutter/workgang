@@ -32,6 +32,7 @@ nav = [
     "remote-access.md",
     "claude-code-plugin.md",
     "compatibility.md",
+    "production-readiness.md",
   ] },
   { "Project" = [
     { "Design decisions" = "PLAN.md" },

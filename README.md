@@ -116,6 +116,8 @@ The same pages make up the [website](https://tomrutter.github.io/workgang/), wit
 | [Messages, notes and notifications](https://github.com/tomrutter/workgang/blob/main/docs/messages-and-notes.md) | Steering running sessions, notes between sessions, webhook and desktop alerts |
 | [Remote access](https://github.com/tomrutter/workgang/blob/main/docs/remote-access.md) | Checking in from your phone |
 | [Claude Code plugin](https://github.com/tomrutter/workgang/blob/main/docs/claude-code-plugin.md) | Skills and an MCP server that let any Claude Code session read, plan and drive a Workgang project |
+| [Compatibility and upgrades](https://github.com/tomrutter/workgang/blob/main/docs/compatibility.md) | Versioned `.workgang/` formats and `workgang upgrade` |
+| [Production readiness](https://github.com/tomrutter/workgang/blob/main/docs/production-readiness.md) | An honest status of crash recovery, sandboxing, secrets, platforms and more, with the tests behind each |
 | [Design decisions](https://github.com/tomrutter/workgang/blob/main/docs/PLAN.md) | Why Workgang is built the way it is |
 
 ## Status
