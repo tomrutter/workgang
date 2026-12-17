@@ -45,10 +45,13 @@ class ToolError(Exception):
 
 
 def find_project(start: Path) -> Path:
-    """The nearest folder at or above ``start`` that has a .workgang/ folder, else ``start`` itself."""
+    """The Workgang project containing ``start``: the nearest folder at or above it with a
+    ``.workgang/config.toml``, without leaving its git repository. Failing that, the repository's top
+    folder (not yet set up), else ``start`` itself. A bare ``.workgang/`` isn't enough, because
+    ``~/.workgang/`` holds worktrees."""
     start = start.resolve()
     for p in (start, *start.parents):
-        if (p / ".workgang").is_dir():
+        if (p / ".workgang" / "config.toml").is_file() or (p / ".git").exists():
             return p
     return start
 

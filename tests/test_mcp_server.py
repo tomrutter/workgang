@@ -113,7 +113,9 @@ def test_http_backend_uses_the_running_server(engine):
 def test_uninitialised_repo(repo):
     sub = repo / "pkg"
     sub.mkdir()
-    assert find_project(sub) == sub.resolve()
+    assert find_project(sub) == repo.resolve()   # the repo's top, even before it is set up
+    (sub / ".workgang").mkdir()                    # a bare .workgang/ (like ~/.workgang) is not a project
+    assert find_project(sub) == repo.resolve()
     p = Project(repo)
     assert call(p, "status")["initialised"] is False
     assert isinstance(call(p, "inbox"), ToolError)
