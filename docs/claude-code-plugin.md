@@ -55,9 +55,6 @@ or not Workgang is running.
     your PATH you don't need to install Workgang first. Plugin skills are namespaced, so you call them as
     `/workgang:workgang-orchestrate` and so on.
 
-    The MCP server arrives in the first release after 0.1.0; until then the plugin's skills work and its
-    MCP server doesn't start.
-
 === "From the workgang package"
 
     If you installed Workgang already, its package carries the same skills and server:

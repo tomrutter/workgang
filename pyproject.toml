@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "workgang"
-version = "0.1.0"
+version = "0.2.0"
 description = "A controlled, reviewable workflow for Claude Code sessions: approved plans, one worktree per task, your decisions in one inbox, and a merge gate that runs your checks."
 readme = "README.md"
 license = "MIT"

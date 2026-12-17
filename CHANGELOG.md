@@ -4,6 +4,19 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-17
+
+Workgang 0.2.0 makes runs easier to trust and easier to start. The scheduler explains every task that isn't running and the inbox puts the decisions holding up the most work first. A Claude Code plugin gives any Claude Code session skills and MCP tools for driving a project, and `workgang migrate` brings in the plans and tasks a repository already keeps.
+
+**Highlights**
+
+- Every waiting task says why: which dependency it's blocked by, a scope overlap, the concurrency limit, a decision of yours, a cap or the mode. The scheduler starts exactly the tasks those reasons say it will. Ranking now also weighs how much work a task unblocks, plus optional deadlines.
+- The inbox lists items by the work they hold up, flags urgent ones, and lets you link related questions and answer them in one go, optionally saving the answer as standing guidance.
+- The `.workgang/` file formats are versioned, and `workgang upgrade` migrates 0.1.0 projects with a backup and a dry run. 0.2.0 still reads 0.1.0 files and warns until you upgrade.
+- Install the Claude Code plugin with `/plugin marketplace add tomrutter/workgang`, then `/plugin install workgang@workgang`. Claude can then read the board, answer the inbox with you, plan work and act on tasks. The plugin starts Workgang with `uvx`, so it doubles as an install path.
+- `workgang migrate` finds existing work in Task Master, Backlog.md, spec-kit, Kiro, superpowers, Matt Pocock's skills, CCPM, BMAD, TODO.md checklists, roadmaps and GitHub issues, and shows you what it found before importing anything.
+- New [Production readiness](https://tomrutter.github.io/workgang/production-readiness/) and [Compatibility and upgrades](https://tomrutter.github.io/workgang/compatibility/) pages say plainly what is done and what is still planned.
+
 ### Added
 
 - Versioned `.workgang/` file formats. Goal, plan and task files now record `schema: 1` in their front matter, and `config.toml` a top-level `schema = 1`; files without it are schema 0 (Workgang 0.1.0) and are still read. Starting Workgang on files from a newer Workgang refuses with a clear message; older files print a warning. See [Compatibility and upgrades](https://tomrutter.github.io/workgang/compatibility/).
@@ -74,5 +87,6 @@ Read the [documentation](https://tomrutter.github.io/workgang/) to get started. 
 - **`workgang doctor`** (also under Settings in the GUI) checks Python, git, the repo, Claude Code and authentication, gate commands, agent CLIs, `gh` and the UI build.
 
 
-[Unreleased]: https://github.com/tomrutter/workgang/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/tomrutter/workgang/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/tomrutter/workgang/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/tomrutter/workgang/releases/tag/v0.1.0
