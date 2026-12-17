@@ -163,6 +163,40 @@ def cmd_skills(args: argparse.Namespace) -> None:
               "the skills tell those sessions to follow their briefing instead.")
 
 
+def cmd_migrate(args: argparse.Namespace) -> None:
+    """Find existing plans and tasks (Task Master, Backlog.md, spec-kit, TODO.md ...) and import them."""
+    from . import migrate
+
+    only = [o.strip() for o in (args.only or "").split(",") if o.strip()]
+    inv = migrate.inventory(Path(args.repo), only=only or None, github=args.github_issues)
+    if not args.apply:
+        if args.json:
+            print(json.dumps(inv.to_dict(), indent=2, default=str))
+            return
+        print(migrate.render(inv))
+        if any(s.importable for s in inv.sources):
+            print("\nDry run: nothing was changed. Run `workgang migrate --apply` to import this.")
+        return
+    if migrate.serving(Path(args.repo).resolve()):
+        sys.exit(f"error: {migrate.SERVING_ERROR}")
+    e = _engine(args)
+    try:
+        res = migrate.apply(e, inv, goal_id=args.goal or None)
+    except ValueError as err:
+        sys.exit(f"error: {err}")
+    if args.json:
+        print(json.dumps(res.to_dict(), indent=2))
+        return
+    if not res.tasks and not res.planners:
+        print("Nothing new to import.")
+        return
+    print(f"Imported into {res.goal}: {len(res.plans)} plan(s), {len(res.tasks)} task(s), "
+          f"{len(res.planners)} planning task(s) for Claude Code.")
+    if res.planners:
+        print("The planning tasks read your roadmaps and notes and propose draft tasks for you to approve.")
+    print("Source files are unchanged. Next: `workgang status`, then `workgang serve --open`.")
+
+
 def cmd_mcp(args: argparse.Namespace) -> None:
     """Serve Workgang's tools to Claude Code over stdio (the Claude Code plugin starts this)."""
     from .mcp_server import Project, find_project, serve
@@ -281,6 +315,12 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--mode", choices=[m.value for m in Mode])
     p.add_argument("--timeout", type=float, default=3600)
     p.add_argument("--fake", action="store_true")
+    p = add("migrate", cmd_migrate, "import existing plans and tasks (Task Master, Backlog.md, spec-kit, TODO.md ...)")
+    p.add_argument("--apply", action="store_true", help="create the plans and tasks (default: dry run)")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--only", default="", help="comma-separated formats, e.g. 'spec-kit,checklist' (see the docs)")
+    p.add_argument("--github-issues", action="store_true", help="also import open GitHub issues (uses gh)")
+    p.add_argument("--goal", default="", help="add the plans under this existing goal instead of a new one")
     p = sub.add_parser("skills", help="install the Claude Code skills for working with a Workgang project")
     p.add_argument("action", choices=["install", "list", "path"],
                    help="install: copy the skills into ~/.claude/skills (or the repo with --project); "

@@ -539,3 +539,22 @@ def test_cli_agent_runs_and_reports(engine, repo, tmp_path):
     assert not (repo / ".workgang-briefing.md").exists()   # excluded from git, never merged
     assert "Added agent.txt." in task.outcome
     assert engine.store.notes(task_id=t.id)[0]["text"] == "files are UTF-8"
+
+
+
+def test_wait_idle_waits_for_merges_of_finished_sessions(engine):
+    """A run leaves `running` when its session ends but then merges; wait_idle must wait for that too,
+    or `workgang run` exits with tasks stuck in merging."""
+    p = plan_of(engine)
+    a = engine.create_task(p.id, "First", "build")
+    b = engine.create_task(p.id, "Second", "build")
+    proposal = [{"key": "s", "title": "Later", "kind": "build"}]
+    engine.create_task(p.id, "Plan more", "plan", f"fake: propose {json.dumps(proposal)}\n"
+                                                  "fake: review .workgang/reviews/plan.md")
+
+    async def go():
+        await engine.wait_idle()
+        return {t.id: t.status for t in engine.store.tasks()}
+
+    statuses = run(go())
+    assert statuses[a.id] == Status.DONE and statuses[b.id] == Status.DONE, statuses

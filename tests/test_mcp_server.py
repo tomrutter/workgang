@@ -136,3 +136,19 @@ def test_orchestrate_skill_lists_every_tool():
     text = (skills.SKILLS_DIR / "workgang-orchestrate" / "SKILL.md").read_text(encoding="utf-8")
     for t in TOOLS:
         assert f"`{t.name}`" in text, t.name
+
+
+def test_migrate_tools(engine, repo):
+    (repo / "TODO.md").write_text("- [ ] Write docs\n- [x] Done thing\n", encoding="utf-8")
+    project = Project(repo, http=None)
+    project.http = lambda: None
+    inv = call(project, "migrate_inventory")
+    (src,) = inv["sources"]
+    assert src["format"] == "checklist" and src["new"] == 1 and "Checklist in TODO.md" in inv["report"]
+    res = call(project, "migrate_apply", only=["checklist"])
+    assert len(res["tasks"]) == 1 and engine.store.task(res["tasks"][0]).title == "Write docs"
+    assert call(project, "migrate_apply")["notes"] == ["nothing new to import"]
+    serving = Project(repo)
+    serving.http = lambda: object()
+    err = call(serving, "migrate_apply")
+    assert isinstance(err, ToolError) and "workgang serve" in str(err)

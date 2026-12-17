@@ -9,9 +9,11 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 - A Claude Code plugin for working with a Workgang project from an ordinary Claude Code session. Its skills teach the data model (`workgang-model`), planning a task graph (`workgang-plan`) and driving a project (`workgang-orchestrate`); its MCP server gives Claude tools for the board, tasks, the inbox and planning. Install it from this repository's marketplace (`/plugin marketplace add tomrutter/workgang`); it starts the server with `uvx`, so it can also serve as a way to get Workgang. See [Claude Code plugin](https://tomrutter.github.io/workgang/claude-code-plugin/).
 - `workgang mcp`: the stdio MCP server, usable without the plugin (`claude mcp add --scope user workgang -- workgang mcp`). It talks to a running `workgang serve` over HTTP when there is one, and to the project directly otherwise.
 - `workgang skills install|list|path`: copy the plugin's skills into `~/.claude/skills` (or a project's `.claude/skills`).
+- `workgang migrate` brings a repository's existing plans and tasks into Workgang. Local parsing handles Task Master, Backlog.md, spec-kit, Kiro specs, superpowers plans, Matt Pocock's `.scratch` issues, CCPM epics, BMAD stories, `.claude/plans` todo lists, TODO-style checklists and, with `--github-issues`, open GitHub issues, keeping their dependencies. Roadmaps, PRDs and other prose become a planning task whose Claude Code session proposes draft tasks for you to approve. It is a dry run unless you pass `--apply`, never changes the source files, and records what it imported in `.workgang/migrated.json` so later runs only add new work. A new `workgang-migrate` skill walks a Claude Code session through it. See [Migrating existing work](https://tomrutter.github.io/workgang/migrating/).
 
 ### Fixed
 
+- `workgang run` (and `Engine.wait_idle`) no longer returns while a task whose session has ended is still being reviewed or merged, which could leave tasks stuck in `merging`.
 - `workgang doctor` exits with status 1 when a check fails, instead of crashing on a missing import.
 
 ## [0.1.0] - 2026-12-17

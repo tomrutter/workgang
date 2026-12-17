@@ -20,6 +20,7 @@ nav = [
   { "Get started" = [
     "installation.md",
     "getting-started.md",
+    "migrating.md",
   ] },
   { "Guide" = [
     "concepts.md",
