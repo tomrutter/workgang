@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 
+import pytest
 from conftest import git, run
 
 from workgang import migrate
@@ -363,3 +364,12 @@ def test_cli_dry_run_and_apply(engine, repo, capsys):
     main(["migrate", "--repo", str(repo), "--apply", "--only", "task-master"])
     assert "3 task(s)" in capsys.readouterr().out
     assert (repo / ".workgang" / "migrated.json").exists()
+
+
+def test_cli_apply_refuses_while_serving(engine, repo, monkeypatch):
+    seed_repo(repo)
+    monkeypatch.setattr(migrate, "serving", lambda _repo: True)
+    with pytest.raises(SystemExit) as exc:
+        main(["migrate", "--repo", str(repo), "--apply"])
+    assert "workgang serve" in str(exc.value)
+    assert not (repo / ".workgang" / "migrated.json").exists()

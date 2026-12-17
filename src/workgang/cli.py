@@ -177,6 +177,8 @@ def cmd_migrate(args: argparse.Namespace) -> None:
         if any(s.importable for s in inv.sources):
             print("\nDry run: nothing was changed. Run `workgang migrate --apply` to import this.")
         return
+    if migrate.serving(Path(args.repo).resolve()):
+        sys.exit(f"error: {migrate.SERVING_ERROR}")
     e = _engine(args)
     try:
         res = migrate.apply(e, inv, goal_id=args.goal or None)
@@ -193,6 +195,13 @@ def cmd_migrate(args: argparse.Namespace) -> None:
     if res.planners:
         print("The planning tasks read your roadmaps and notes and propose draft tasks for you to approve.")
     print("Source files are unchanged. Next: `workgang status`, then `workgang serve --open`.")
+
+
+def cmd_mcp(args: argparse.Namespace) -> None:
+    """Serve Workgang's tools to Claude Code over stdio (the Claude Code plugin starts this)."""
+    from .mcp_server import Project, find_project, serve
+
+    serve(Project(find_project(Path(args.repo))))
 
 
 def cmd_demo(args: argparse.Namespace) -> None:
@@ -321,6 +330,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--repo", default=".", help="the repo for --project (default: .)")
     p.add_argument("--force", action="store_true", help="replace skill folders that differ from the bundled copy")
     p.set_defaults(fn=cmd_skills)
+    p = add("mcp", cmd_mcp, "serve Workgang's tools to Claude Code over stdio (MCP)")
     p = sub.add_parser("demo", help="serve a throwaway demo repo using the fake runner")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)

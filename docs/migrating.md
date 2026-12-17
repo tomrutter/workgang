@@ -34,12 +34,15 @@ workgang migrate --apply               # create the plans and tasks, in one comm
 | `--goal G2` | Put the new plans under an existing goal instead of a new "Migrate existing work" goal. |
 | `--repo PATH` | The repository (default: the current folder). |
 
+`--apply` refuses while `workgang serve` is running for the repository, because it commits on main and
+must not race the server's merges. Stop the server, migrate, and start it again.
+
 Then check the result with `workgang status` or in the GUI, and tidy what parsing can't know: give build
 tasks a [write scope](write-scopes.md) so they can run in parallel, merge near-duplicates, and turn open
 questions into `grill` tasks.
 
-From Claude Code, the `workgang-migrate` [skill](claude-code-skills.md) walks through the same steps with
-you.
+From Claude Code, the `workgang-migrate` [skill](claude-code-plugin.md) walks through the same steps with
+you, and the plugin's MCP server has matching `migrate_inventory` and `migrate_apply` tools.
 
 ## Supported formats
 

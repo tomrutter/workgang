@@ -21,7 +21,8 @@ tasks.
    workgang migrate --json          # the same, machine-readable, with every parsed task
    ```
 
-   Use `--json` when you need detail; it saves reading the source files yourself. Each source has a
+   With the Workgang MCP tools, `migrate_inventory` gives the same answer. Use `--json` when you need
+   detail; it saves reading the source files yourself. Each source has a
    `format`, `paths`, parsed `plans` with `tasks` (`done` ones are skipped on import), and `fuzzy: true`
    for prose that a planning task will read.
 2. **Narrow it if needed.** `--only spec-kit,checklist` limits the formats. Add `--github-issues` to
@@ -34,8 +35,9 @@ tasks.
    workgang migrate --apply --goal G2       # or under an existing goal
    ```
 
-   This commits the new spec files on main in one commit. If `workgang serve` is running it picks
-   them up on its next refresh.
+   (`migrate_apply` with the MCP tools.) This commits the new spec files on main in one commit. It
+   refuses while `workgang serve` is running, so its commit can't race a merge: ask the user to stop
+   the server first and start it again afterwards.
 4. **Check the result** with `workgang status`. Fix what parsing can't know: merge near-duplicates,
    add write scopes (`scope`) so tasks run in parallel safely, and set kinds (a task that is really a
    decision should be a `grill`). Edit through the CLI or API (see `workgang-plan` and

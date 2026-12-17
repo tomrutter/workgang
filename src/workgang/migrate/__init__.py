@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from ..engine import Engine
 
 __all__ = ["DETECTORS", "Applied", "Inventory", "MPlan", "MTask", "Source", "apply", "github_issues",
-           "inventory", "render"]
+           "inventory", "render", "serving"]
 
 MANIFEST = "migrated.json"
 GOAL_TITLE = "Migrate existing work"
@@ -156,6 +156,19 @@ def render(inv: Inventory) -> str:
 
 
 # ---- apply ---------------------------------------------------------------------------------------
+def serving(repo: Path) -> bool:
+    """True when a `workgang serve` for this repo answers. --apply commits on main and must not race
+    the server's merges, so it refuses while one runs."""
+    if not (specs.workgang_dir(repo) / "config.toml").is_file():
+        return False
+    from ..mcp_server import Http, server_url
+    return Http(*server_url(repo)).alive()
+
+
+SERVING_ERROR = ("`workgang serve` is running for this repository. Stop it, run the migration, then start it "
+                 "again: migrating commits on main, which must not race the server's merges.")
+
+
 PLANNER_BRIEF = """Migrate existing planning notes into Workgang tasks.
 
 Read these files from the repository:

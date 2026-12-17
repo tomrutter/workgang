@@ -31,7 +31,7 @@ nav = [
     "review-and-pull-requests.md",
     "messages-and-notes.md",
     "remote-access.md",
-    "claude-code-skills.md",
+    "claude-code-plugin.md",
   ] },
   { "Project" = [
     { "Design decisions" = "PLAN.md" },

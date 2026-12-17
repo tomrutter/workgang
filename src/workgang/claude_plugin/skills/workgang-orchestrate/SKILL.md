@@ -17,6 +17,16 @@ directory is a worktree on a `workgang/T*` branch, you are a session that Workga
 task. Then this skill is not for you: follow your briefing, and finish with `complete_task`,
 `ask_user`, `request_review` or `report_blocked`. Don't create, answer or change other tasks.
 
+## Use the Workgang MCP tools when you have them
+
+The Workgang plugin (or `claude mcp add workgang -- workgang mcp`) gives you MCP tools whose names
+end in `status`, `list_tasks`, `get_task`, `inbox`, `notes`, `respond`, `create_goal`, `create_plan`,
+`create_task`, `edit_task`, `task_action`, `set_mode`, `init_project`, `migrate_inventory` and
+`migrate_apply` (see the `workgang-migrate` skill). Prefer them to the CLI and
+curl: each call goes to the running `workgang serve` when there is one and to the project directly when
+there isn't, so the next section is handled for you. Start with `status`. The rules below still apply:
+inbox answers come from the user, and `task_action` rejects, cancels and reopens only on their say-so.
+
 ## Find out whether Workgang is serving
 
 `workgang serve` runs the scheduler and the web GUI in one process; its live sessions, live question

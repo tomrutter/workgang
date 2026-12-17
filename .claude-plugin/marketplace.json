@@ -8,7 +8,7 @@
     {
       "name": "workgang",
       "source": "./src/workgang/claude_plugin",
-      "description": "Skills for working with a Workgang-led project: data model, planning and orchestration."
+      "description": "Skills and an MCP server for working with a Workgang-led project: data model, planning and orchestration."
     }
   ]
 }

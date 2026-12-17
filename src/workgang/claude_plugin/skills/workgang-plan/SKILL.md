@@ -28,9 +28,10 @@ If you are a session that Workgang started for a planning task, follow your brie
    workgang task P7 "Write the Parquet exporter" --after T31 --scope "src/export/parquet/**" --model opus --body "..."
    ```
 
-   Each command prints the new id; use it in later `--after` lists. If `workgang serve` is running,
-   create them with `POST /api/goals`, `/api/plans` and `/api/tasks` instead (see the
-   `workgang-orchestrate` skill), so the running scheduler sees them at once.
+   Each command prints the new id; use it in later `--after` lists. If you have the Workgang MCP tools,
+   use `create_goal`, `create_plan` and `create_task` instead: they work whether or not Workgang is
+   serving. Without them, if `workgang serve` is running, use `POST /api/goals`, `/api/plans` and
+   `/api/tasks` (see the `workgang-orchestrate` skill), so the running scheduler sees them at once.
 
 Show the user the graph (a short list or a mermaid diagram) before you create more than a couple of
 tasks, since every task you add will be run and will cost money.

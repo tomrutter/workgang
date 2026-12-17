@@ -94,7 +94,7 @@ flowchart LR
 - Sessions talk to Workgang through an in-process MCP server (`ask_user`, `request_review`, `propose_tasks`, `complete_task`, `report_blocked`, `share_note`), and every tool call is checked against a per-kind allowlist. You can message a running session, or all of them, without stopping it.
 - Optional: a read-only **reviewer** session before the gate, **pull requests** instead of local merges (CI failures and review comments go back to the session), a **model per task** with escalation after a failed fix, other agent CLIs (**Codex, Gemini, Copilot**), and **webhook or desktop notifications**.
 - `workgang doctor` checks git, Claude Code, authentication, your gate commands and the UI, and says how to fix what's missing.
-- **Claude Code skills** let any Claude Code session read, plan and drive a Workgang project: `/plugin install workgang --marketplace tomrutter/workgang`, or `workgang skills install`.
+- A **Claude Code plugin** (skills plus an MCP server) lets any Claude Code session read, plan and drive a Workgang project: `/plugin install workgang --marketplace tomrutter/workgang`.
 - **Migration** from Task Master, Backlog.md, spec-kit, Kiro, superpowers, Matt Pocock's skills, CCPM, BMAD, TODO.md checklists, roadmaps and GitHub issues: `workgang migrate`.
 
 Read [Concepts](https://github.com/tomrutter/workgang/blob/main/docs/concepts.md) for the full picture.
@@ -116,7 +116,7 @@ The same pages make up the [website](https://tomrutter.github.io/workgang/), wit
 | [Messages, notes and notifications](https://github.com/tomrutter/workgang/blob/main/docs/messages-and-notes.md) | Steering running sessions, notes between sessions, webhook and desktop alerts |
 | [Remote access](https://github.com/tomrutter/workgang/blob/main/docs/remote-access.md) | Checking in from your phone |
 | [Migrating existing work](https://github.com/tomrutter/workgang/blob/main/docs/migrating.md) | Import plans and tasks from Task Master, Backlog.md, spec-kit, TODO.md and more |
-| [Claude Code skills](https://github.com/tomrutter/workgang/blob/main/docs/claude-code-skills.md) | Skills that let any Claude Code session read, plan and drive a Workgang project |
+| [Claude Code plugin](https://github.com/tomrutter/workgang/blob/main/docs/claude-code-plugin.md) | Skills and an MCP server that let any Claude Code session read, plan and drive a Workgang project |
 | [Design decisions](https://github.com/tomrutter/workgang/blob/main/docs/PLAN.md) | Why Workgang is built the way it is |
 
 ## Status
