@@ -24,7 +24,7 @@ class InProcessHttp:
     """Routes the MCP server's HTTP backend to the app in-process."""
 
     def __init__(self, engine):
-        self.client = TestClient(create_app(engine, start_engine=False))
+        self.client = TestClient(create_app(engine, start_engine=False), base_url="http://127.0.0.1:8765")
         self.calls = []
 
     def alive(self):

@@ -4,6 +4,13 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Security
+
+- The web server refuses requests a web page in your browser could forge. Without a token, any page could send state-changing requests to `127.0.0.1:8765`: the server parsed bodies as JSON whatever their content type, so a `text/plain` POST, which needs no CORS preflight, went through. Now every request other than `GET`/`HEAD`/`OPTIONS`, and every WebSocket connection, is refused with a 403 when its `Origin` is another site, and requests with a body must send `Content-Type: application/json`. The `Host` header must be `localhost`, an IP address, the bind host or a name in the new `server.allowed_hosts`, which blocks DNS rebinding. **If you reach Workgang by a host name (for example a Tailscale MagicDNS name), add it to `server.allowed_hosts`.** See [Configuration](https://tomrutter.github.io/workgang/configuration/#the-web-server).
+- `GET /api/settings` no longer returns secrets: `server.token`, webhook URLs, keys, the values of agent `env` tables and passwords in URLs come back as `***`, and a new `token_set` says whether a token is set. `PUT /api/settings` never writes config, so the redacted values can't replace the real ones.
+- The docs browser (`GET /api/docs/file`) and review documents (`GET /api/tasks/<id>/review`) compared paths as strings, so a sibling directory whose name starts with the repository's (`/repo-other/...`) was readable. They now check that the resolved path is inside the repository or worktree.
+- Claude sessions check every tool call against Workgang's allowlist in a `PreToolUse` hook. Before, the check ran only in `can_use_tool`, which Claude Code skips for calls that a `permissions.allow` rule in the repository's `.claude/settings.json` already allows (Workgang loads project settings so that `CLAUDE.md` and project skills work). A repository, or a session writing that file in its worktree, could approve tools such as `Bash(*)` behind the allowlist's back. The handoff summary run now refuses tools the same way.
+
 ## [0.2.0] - 2026-12-17
 
 Workgang 0.2.0 makes runs easier to trust and easier to start. The scheduler explains every task that isn't running and the inbox puts the decisions holding up the most work first. A Claude Code plugin gives any Claude Code session skills and MCP tools for driving a project, and `workgang migrate` brings in the plans and tasks a repository already keeps.

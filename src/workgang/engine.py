@@ -2040,8 +2040,9 @@ class Engine:
     def read_review(self, task_id: str, path: str) -> str:
         wt = self.git.worktree_path(task_id)
         for base in (wt, self.repo):
-            p = (base / path).resolve()
-            if p.is_file() and str(p).startswith(str(base.resolve())):
+            root = base.resolve()
+            p = (root / path).resolve()
+            if p.is_file() and p.is_relative_to(root):
                 return p.read_text(encoding="utf-8", errors="replace")
         raise FileNotFoundError(path)
 

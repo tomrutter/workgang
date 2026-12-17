@@ -45,11 +45,25 @@ extra = ["Bash(cargo test*)", "Bash(dotnet test*)"]
 | `[notify]` | Webhook and desktop notifications; see [Messages, notes and notifications](messages-and-notes.md) |
 | `[notes]` | Who gets shared notes, and how much goes in a briefing |
 | `[pr]` | Pull-request landing (`git.land = "pr"`); see [Reviewer and pull requests](review-and-pull-requests.md) |
-| `[server]` | Host, port and token for `workgang serve` |
+| `[server]` | Host, port and token for `workgang serve`, and `allowed_hosts` (see [The web server](#the-web-server)) |
 
 Run `workgang doctor` after editing: it checks the gate commands, agent CLIs, `gh` for PR mode and notification settings.
 
 Permission patterns are `"Tool"` or `"Tool(glob)"`, where the glob matches a Bash command or a file path.
+
+## The web server
+
+```toml
+[server]
+host = "127.0.0.1"
+port = 8765
+token = ""                       # set one, or let `workgang serve` generate one off localhost
+allowed_hosts = ["mybox.tailnet.ts.net"]
+```
+
+The server answers only to host names it knows, so a web page can't reach it through DNS rebinding: `localhost`, any IP address (such as `127.0.0.1` or a Tailscale address), the configured `host`, and the names in `allowed_hosts`. If you open Workgang by another name, such as a Tailscale MagicDNS name, add that name to `allowed_hosts`; otherwise requests get a 403 that says so. `allowed_hosts = ["*"]` turns the check off.
+
+Requests that change something (anything but `GET`) are also refused with a 403 when they come from another web origin (the `Origin` header) or carry a body that isn't `Content-Type: application/json`, so a page you visit can't drive the API, with or without a token. Scripts and `curl` work as long as they send JSON with that content type. `GET /api/settings` hides secrets such as `server.token` and webhook URLs.
 
 ## Authentication
 

@@ -19,7 +19,8 @@ Workgang coordinates AI coding sessions on your own machine. It is not a sandbox
 **What it protects.**
 
 - **Main.** Nothing lands on main without passing the merge gate: a rebase, your gate commands, the write-scope check on the branch's diff and, if enabled, a reviewer. Every merge is tagged so it can be rolled back.
-- **The decisions that need you.** For Claude sessions, every tool call is checked against the allowlist for the task's kind. Anything else, including Edit-tool writes outside the write scope and shell commands with `$(` or backticks, waits for your answer in the inbox. Edit-tool writes outside the worktree are always refused.
+- **The decisions that need you.** For Claude sessions, every tool call is checked against the allowlist for the task's kind. Anything else, including Edit-tool writes outside the write scope and shell commands with `$(` or backticks, waits for your answer in the inbox. Edit-tool writes outside the worktree are always refused. The check runs in a `PreToolUse` hook, before Claude Code's own permission rules, so `permissions.allow` rules in the repository's `.claude/settings.json` can't approve a call the allowlist doesn't. Claude Code's read-only built-ins that never prompt (Read, Glob, Grep, TodoWrite and similar) are left to Claude Code.
+- **The web server against web pages.** A page open in your browser can't drive the API, even without a token. Requests other than `GET`/`HEAD`/`OPTIONS` and WebSocket connections from another origin are refused, request bodies must be `application/json` (so a cross-site form or `text/plain` fetch, which needs no CORS preflight, fails), and the server answers only to `localhost`, IP addresses, its bind host and `server.allowed_hosts`, which defeats DNS rebinding. `GET /api/settings` doesn't return the token or other secrets.
 - **Your budget.** Spending caps stop Claude runs, and task caps stop new tasks, when a limit is reached.
 
 **What it doesn't protect against.**
@@ -30,6 +31,8 @@ Workgang coordinates AI coding sessions on your own machine. It is not a sandbox
 - **Writes outside the worktree through shell commands, and other side effects.** The write scope is checked against the branch's diff when the task tries to merge. It decides what reaches main; it can't see or undo anything a session did outside its branch.
 - **Other agent CLIs.** Codex, Gemini, Copilot and similar CLIs run with the permissions their own command-line flags give them. Workgang doesn't check their tool calls; only the merge gate applies.
 - **Prompt injection.** Content a session reads (files, issues, web pages) can steer it within the tools it is allowed.
+- **Other parts of the repository's Claude Code settings.** Sessions load the repository's `.claude/settings.json` for `CLAUDE.md` and skills. Its hooks, environment and other settings apply as they would in your own Claude Code; only its permission rules are overridden by the allowlist. A session allowed to edit that file in its worktree can change what later sessions in the same worktree load.
+- **Anyone who can reach the server without a token.** Without a token, any program on your machine (not a web page) can use the API. Set `server.token` if other users share the machine.
 
 Security profiles are planned: a restricted profile that denies tools, environment variables and network access by default, and a sandboxed profile that runs sessions in a container. Until then, keep allowlists narrow, keep secrets you don't want sessions to see out of the environment Workgang runs in, and run it in a VM or container of your own if you need isolation.
 

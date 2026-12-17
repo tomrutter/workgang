@@ -3,22 +3,27 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import json
 import logging
 import secrets
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from starlette.applications import Starlette
+from starlette.datastructures import Headers
 from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
+from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from . import auth
+from .config import redact
 from .engine import Engine
 from .models import Mode
 from .pty_bridge import PtySession, takeover_command
@@ -36,7 +41,121 @@ def _err(e: Exception, status: int = 400) -> JSONResponse:
     return JSONResponse({"error": str(e)}, status_code=status)
 
 
-def create_app(engine: Engine, token: str = "", start_engine: bool = True) -> Starlette:
+# ---- request guard (cross-site requests and DNS rebinding) ----------------------------------------
+LOOPBACK_NAMES = {"localhost", "127.0.0.1", "::1"}
+VITE_DEV_PORT = 5173          # frontend/vite.config.ts: the dev server proxies /api and /ws here
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+_DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
+
+
+def _host_port(netloc: str, scheme: str = "http") -> tuple[str, int | None] | None:
+    """("host", port) from "host:port" / "[::1]:8765"; None when it can't be parsed."""
+    try:
+        parts = urlsplit(f"{scheme}://{netloc}")
+        host = (parts.hostname or "").rstrip(".")
+        port = parts.port or _DEFAULT_PORTS.get(scheme)
+    except ValueError:
+        return None
+    return (host, port) if host else None
+
+
+def _is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
+class RequestGuard:
+    """Refuses requests a web page in your browser could forge, with or without a token.
+
+    - Host header: only localhost, loopback and IP addresses, the bind host and `server.allowed_hosts`.
+      A DNS-rebinding page reaches the server under its own domain name, so its requests fail here.
+    - State-changing requests (anything but GET/HEAD/OPTIONS) and WebSocket upgrades: an `Origin`
+      header must be the server's own origin (or the loopback origin of its port or the Vite dev server).
+    - State-changing requests with a body must say `Content-Type: application/json`: a cross-site
+      `text/plain` form or fetch, which needs no CORS preflight, is refused.
+    """
+
+    def __init__(self, app: ASGIApp, allowed_hosts: set[str], allow_any_host: bool, origin_ports: set[int]):
+        self.app = app
+        self.allowed_hosts = allowed_hosts
+        self.allow_any_host = allow_any_host
+        self.origin_ports = origin_ports
+
+    def problem(self, scope: Scope, headers: Headers) -> str | None:
+        host_header = headers.get("host", "")
+        if host_header and not self.allow_any_host:
+            hp = _host_port(host_header)
+            if hp is None or not (_is_ip(hp[0]) or hp[0].lower() in self.allowed_hosts):
+                return (f"Host {host_header!r} is not allowed. If you reach Workgang by this name, add it to "
+                        "server.allowed_hosts in .workgang/config.toml.")
+        websocket = scope["type"] == "websocket"
+        method = scope.get("method", "GET")
+        if not websocket and method in SAFE_METHODS:
+            return None
+        origin = headers.get("origin")
+        if origin is not None and not self.origin_ok(origin, host_header):
+            return f"cross-origin request refused (Origin {origin})"
+        if not websocket and self.has_body(headers):
+            ctype = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return "state-changing requests must send Content-Type: application/json"
+        return None
+
+    def origin_ok(self, origin: str, host_header: str) -> bool:
+        parts = urlsplit(origin)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            return False        # includes "null" (sandboxed frames, file:// pages)
+        o = _host_port(parts.netloc, parts.scheme)
+        if o is None:
+            return False
+        own = _host_port(host_header) if host_header else None
+        if own is not None and o[0].lower() == own[0].lower() and o[1] == own[1]:
+            return True         # same origin as the URL the request was sent to
+        return o[0].lower() in LOOPBACK_NAMES and o[1] in self.origin_ports
+
+    @staticmethod
+    def has_body(headers: Headers) -> bool:
+        if "transfer-encoding" in headers:
+            return True
+        try:
+            return int(headers.get("content-length", "0") or 0) > 0
+        except ValueError:
+            return True
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        problem = self.problem(scope, Headers(scope=scope))
+        if problem is None:
+            await self.app(scope, receive, send)
+            return
+        log.warning("refused %s %s: %s", scope.get("method", "WS"), scope.get("path", ""), problem)
+        if scope["type"] == "websocket":
+            await WebSocket(scope, receive, send).close(code=4403, reason=problem[:120])
+            return
+        await JSONResponse({"error": problem}, status_code=403)(scope, receive, send)
+
+
+def guard_settings(engine: Engine, host: str = "", port: int = 0) -> dict[str, Any]:
+    """RequestGuard's arguments from the bind host/port and server.allowed_hosts."""
+    host = str(host or engine.config.get("server.host", "127.0.0.1") or "")
+    port = int(port or engine.config.get("server.port", 8765) or 8765)
+    extra = engine.config.get("server.allowed_hosts", []) or []
+    if isinstance(extra, str):
+        extra = [extra]
+    names = {str(x).strip().lower().rstrip(".") for x in extra if str(x).strip()}
+    allowed = {*LOOPBACK_NAMES, *(n for n in names if n != "*")}
+    if host and host not in ("0.0.0.0", "::"):
+        allowed.add(host.strip("[]").lower())
+    return {"allowed_hosts": allowed, "allow_any_host": "*" in names, "origin_ports": {port, VITE_DEV_PORT}}
+
+
+def create_app(engine: Engine, token: str = "", start_engine: bool = True, host: str = "",
+               port: int = 0) -> Starlette:
     subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
     loop_holder: dict[str, asyncio.AbstractEventLoop] = {}
 
@@ -246,8 +365,11 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True) -> St
                 engine.store.set_setting("paused_until", 0.0)
                 engine.poke()
         perms = {k: engine.store.get_setting(f"perm_extra:{k}", []) for k in ("build", "plan", "grill", "review")}
+        # Secrets (server.token, webhook URLs, keys) never leave the server: config is redacted, and
+        # PUT never writes config, so the redacted values can't come back and replace the real ones.
         return _json({"mode": str(engine.mode), "max_parallel": engine.max_parallel,
-                      "paused_until": engine.paused_until, "config": engine.config.data,
+                      "paused_until": engine.paused_until, "config": redact(engine.config.data),
+                      "token_set": bool(token or engine.config.get("server.token")),
                       "config_path": str(engine.config.path), "granted_permissions": perms})
 
     async def rollback_points(_r: Request) -> Response:
@@ -304,8 +426,9 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True) -> St
 
     async def docs_file(r: Request) -> Response:
         rel = r.query_params.get("path", "")
-        p = (engine.repo / rel).resolve()
-        if not str(p).startswith(str(engine.repo)) or not p.is_file():
+        root = engine.repo.resolve()
+        p = (root / rel).resolve()
+        if not p.is_relative_to(root) or not p.is_file():
             return _err(FileNotFoundError(rel), 404)
         return PlainTextResponse(p.read_text(encoding="utf-8", errors="replace"))
 
@@ -439,4 +562,6 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True) -> St
     if (STATIC / "assets").exists():
         routes.append(Mount("/assets", StaticFiles(directory=STATIC / "assets"), name="assets"))
     routes.append(Route("/{path:path}", spa))
-    return Starlette(routes=routes, lifespan=lifespan, middleware=[Middleware(TokenAuth)])
+    # RequestGuard is outermost: it runs before the token check and for every route, WebSockets included.
+    return Starlette(routes=routes, lifespan=lifespan,
+                     middleware=[Middleware(RequestGuard, **guard_settings(engine, host, port)), Middleware(TokenAuth)])

@@ -3,7 +3,9 @@
 `workgang serve` exposes this JSON API on `http://127.0.0.1:8765` by default (host and port from
 `[server]` in `.workgang/config.toml`). If a token is set, send it as the `X-Workgang-Token` header,
 a `?token=` query parameter, or the `workgang_token` cookie. Errors come back as
-`{"error": "..."}` with status 400 (or 404 for an unknown task).
+`{"error": "..."}` with status 400 (or 404 for an unknown task). Requests that change state must send
+`Content-Type: application/json`; they, and requests to an unknown host name or from another web
+origin, are refused with 403.
 
 ```bash
 WG=http://127.0.0.1:8765
