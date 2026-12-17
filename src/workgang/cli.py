@@ -15,10 +15,12 @@ from pathlib import Path
 from . import __version__
 from .engine import Engine
 from .models import Mode
+from .specs import SCHEMA_VERSION
 
 
 def _engine(args: argparse.Namespace) -> Engine:
     repo = Path(args.repo).resolve()
+    _check_schema(repo)
     runner = None
     if getattr(args, "fake", False):
         from .runner.fake import FakeRunner
@@ -29,6 +31,30 @@ def _engine(args: argparse.Namespace) -> Engine:
     e.init_project()
     e.sync_from_files()
     return e
+
+
+def _check_schema(repo: Path) -> None:
+    """Refuse files newer than this Workgang understands; warn about older ones."""
+    from .specs import SchemaError
+    from .upgrade import startup_check
+
+    try:
+        warnings = startup_check(repo)
+    except SchemaError as e:
+        sys.exit(f"error: {e}")
+    for w in warnings:
+        print(f"warning: {w}", file=sys.stderr)
+
+
+def cmd_upgrade(args: argparse.Namespace) -> None:
+    """Upgrade .workgang/ files written by an older Workgang to the current format."""
+    from .upgrade import UpgradeError, upgrade
+
+    try:
+        report = upgrade(Path(args.repo), dry_run=args.dry_run)
+    except UpgradeError as e:
+        sys.exit(f"error: {e}")
+    print(report.render())
 
 
 def cmd_init(args: argparse.Namespace) -> None:
@@ -96,6 +122,9 @@ def cmd_status(args: argparse.Namespace) -> None:
     for t in snap["tasks"]:
         dep = f" <- {','.join(t['depends_on'])}" if t["depends_on"] else ""
         print(f"  {t['id']:>5} {t['status']:<17} {t['kind']:<9} {t['title']}{dep}")
+        why = t.get("schedule_reason")
+        if why and why["rule"] != "finished":
+            print(f"  {'':>5} why: {why['text']} [{why['rule']}]")
 
 
 def cmd_doctor(args: argparse.Namespace) -> None:
@@ -216,6 +245,7 @@ def cmd_demo(args: argparse.Namespace) -> None:
     subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
     (repo / ".workgang").mkdir()
     (repo / ".workgang" / "config.toml").write_text(
+        f'schema = {SCHEMA_VERSION}\n'
         f'[git]\nworktree_root = "{(root / "wt").as_posix()}"\n[gate]\ncommands = []\n[claude]\nrunner = "fake"\n'
         '[questions]\nlive_wait_min_attended = 30\n',
         encoding="utf-8")
@@ -330,6 +360,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--repo", default=".", help="the repo for --project (default: .)")
     p.add_argument("--force", action="store_true", help="replace skill folders that differ from the bundled copy")
     p.set_defaults(fn=cmd_skills)
+    p = add("upgrade", cmd_upgrade, "upgrade .workgang/ files from an older Workgang to the current format")
+    p.add_argument("--dry-run", action="store_true", help="show exactly what would change; write nothing")
     p = add("mcp", cmd_mcp, "serve Workgang's tools to Claude Code over stdio (MCP)")
     p = sub.add_parser("demo", help="serve a throwaway demo repo using the fake runner")
     p.add_argument("--host", default="127.0.0.1")

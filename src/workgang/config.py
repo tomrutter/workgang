@@ -58,6 +58,7 @@ DEFAULTS: dict[str, Any] = {
         "session_budget_usd": 0.0,     # 0 = no cap: one Claude session run (a start or a resume)
         "daily_budget_usd": 0.0,
         "usage_limit_backoff_min": 30,  # subscription: wait when a usage limit is hit and reset time unknown
+        "reserve_for_unblockers": 0,   # slots kept for short tasks that unblock others (true = 1)
     },
     "claude": {
         # "api_key" (default): sessions use ANTHROPIC_API_KEY and won't start without it.
@@ -135,6 +136,8 @@ DEFAULTS: dict[str, Any] = {
 }
 
 DEFAULT_TOML = """# Workgang configuration. Anything omitted falls back to built-in defaults.
+
+schema = 1               # .workgang/ file format version; `workgang upgrade` updates it
 
 [git]
 main_branch = "main"

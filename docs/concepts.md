@@ -1,5 +1,7 @@
 # Concepts
 
+Workgang runs Claude Code sessions as a workflow you can review: plans persist as files in your repository ([goals, plans and tasks](#goals-plans-and-tasks)), each task runs in its own worktree under a per-kind allowlist and an optional [write scope](write-scopes.md), decisions that need you wait in the inbox, and work reaches main only through [the merge gate](#the-merge-gate). Verification today means your gate commands pass. Sessions are not sandboxed; what is and isn't built yet is tracked in [Production readiness](production-readiness.md).
+
 ## Goals, plans and tasks
 
 A **goal** is what you want. A **plan** is one way of getting there, made of **tasks** that depend on each other. A planning session proposes the tasks as drafts plus a review document; when you approve, the drafts become live.
@@ -15,6 +17,8 @@ A **goal** is what you want. A **plan** is one way of getting there, made of **t
 | Rollback points | tags `workgang/pre-<task>` on main |
 
 You can edit task files by hand; Workgang picks up the changes on its next start.
+
+Each of these files records its format version as `schema:` in its front matter (`schema =` in `config.toml`). After upgrading Workgang, `workgang upgrade` brings older files up to date; see [Compatibility and upgrades](compatibility.md).
 
 **Task kinds:**
 
@@ -34,7 +38,19 @@ You can edit task files by hand; Workgang picks up the changes on its next start
 - **Unattended:** only `build` and `plan` tasks start. Anything that needs you parks as `needs_input` and frees its slot.
 - **Paused:** nothing new starts.
 
-Within a mode, tasks are ordered by plan priority, then task priority, then critical-path length (the longest remaining chain of dependants), then age.
+Within a mode, ready tasks are ordered by:
+
+1. plan priority, then task priority;
+2. an overdue `deadline` first (earliest deadline first), within the same priority;
+3. critical-path length (the longest remaining chain of dependants);
+4. how much unfinished work waits on the task (its downstream count), so tasks that unblock the most go first;
+5. age.
+
+A task's `deadline` is optional front matter: an ISO date (`deadline: 2027-01-31`, due at the end of that day) or date-time (`2027-01-31T17:00`, local time unless it names a zone). A deadline that has not passed yet changes nothing.
+
+With `limits.reserve_for_unblockers = true` (or a number of slots), one slot is kept for a short task (estimate 1 or less) that other unfinished tasks wait on: when such a task is ready, a bigger task that would take the last free slot waits instead (reason `reserved_slot`). The reserve never takes the only slot, and a running unblocker already fills it.
+
+Every task that is not running says why, and when tasks compete for slots the reason names the ranking rule that decided (`ranked_by` in its detail: `plan_priority`, `priority`, `deadline`, `critical_path`, `unblocks`, `age`, or `human_first` in attended mode).
 
 ## The merge gate
 
@@ -61,6 +77,10 @@ In attended mode the session waits for you, still running, for up to `questions.
 Sessions talk to Workgang through an in-process MCP server: `ask_user`, `request_review`, `propose_tasks`, `complete_task`, `report_blocked` and `share_note` (see [Messages, notes and notifications](messages-and-notes.md)).
 
 Every tool call goes through a per-kind **allowlist** (see `config.toml`). Compound shell commands must match the allowlist part by part, and file edits outside the worktree are refused. Anything else becomes a permission request in your inbox, where you can allow it once, always allow it for that kind, or deny it.
+
+Edits through the Edit, Write, MultiEdit and NotebookEdit tools must stay inside the worktree and the task's [write scope](write-scopes.md). Shell commands containing `$(` or backticks always need your approval.
+
+The allowlist decides which tools and commands run; it doesn't limit what they do. An allowed command runs with your user's rights, so it can read files, reach the network and write outside the worktree. Reads aren't confined to the worktree either. Sessions on other agent CLIs aren't checked call by call at all: they run with whatever permissions their own flags give them, and only the merge gate stands between them and main. See [What a write scope doesn't do](write-scopes.md#what-a-write-scope-doesnt-do) and the threat model in [SECURITY.md](https://github.com/tomrutter/workgang/blob/main/SECURITY.md#threat-model).
 
 ## Limits and safety
 

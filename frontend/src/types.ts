@@ -41,6 +41,17 @@ export interface Task {
   critical_path?: number;
   blocked_by_rejected?: string[];
   is_running?: boolean;
+  schedule_reason?: ScheduleReason | null;
+}
+
+/** Why a task is not running (absent while it runs). Rules are open-ended: show `text` for unknown ones. */
+export interface ScheduleReason {
+  rule: string;
+  label: string;
+  text: string;
+  tasks: string[];
+  inbox: number[];
+  detail: Record<string, unknown>;
 }
 
 export interface Progress {
@@ -60,6 +71,7 @@ export interface Snapshot {
   max_parallel: number;
   running: string[];
   capacity: string | null;
+  reason_rules?: Record<string, string>;
   paused_until: number;
   spend_today: number;
   spend_total: number;
@@ -86,6 +98,24 @@ export interface InboxItem {
   response: any;
   created_at: number;
   task?: { id: string; title: string; kind: Kind; status: Status } | null;
+  /** Open items in GET /api/inbox: what the item holds up. */
+  triage?: InboxTriage | null;
+  /** Link group id (0 = not linked) and the other items in it. */
+  link_group?: number;
+  links?: number[];
+}
+
+export interface InboxTriage {
+  item: number;
+  blocks: string[];        // tasks waiting on this item itself
+  downstream: string[];    // tasks held up behind those, directly or transitively
+  held_tasks: number;
+  held_estimate: number;
+  urgent: boolean;
+  escalated_at?: number | null;
+  link_group: number;
+  links: number[];
+  suggested_links: number[];
 }
 
 export interface TaskEvent { id: number; type: string; data: any; ts: number }
@@ -104,6 +134,7 @@ export interface TaskDetail {
   commits: any[];
   notes: Note[];
   queued_mail: string[];
+  schedule_reason?: ScheduleReason | null;
 }
 
 export interface Note { id: number; task_id: string; plan_id: string; kind: string; text: string; ts: number }

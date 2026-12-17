@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import type { Kind, Status } from "../types";
+import type { Kind, ScheduleReason, Status } from "../types";
 
 export const STATUS_LABEL: Record<Status, string> = {
   draft: "Draft",
@@ -87,4 +87,14 @@ export function Toast({ text, onDone }: { text: string; onDone: () => void }) {
     return () => window.clearTimeout(t);
   }, [text, onDone]);
   return <div className="toast" role="status">{text}</div>;
+}
+
+/** A task's scheduling reason: why it is not running. Hidden for finished tasks unless `all`. */
+export function WhyNot({ reason, all = false }: { reason?: ScheduleReason | null; all?: boolean }) {
+  if (!reason || (!all && reason.rule === "finished")) return null;
+  return (
+    <span className={`why why-${reason.rule}`} title={`${reason.label} (${reason.rule})`}>
+      {reason.text}
+    </span>
+  );
 }
