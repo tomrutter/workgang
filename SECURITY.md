@@ -10,16 +10,39 @@ Please **don't open a public issue**. Report it privately through GitHub's [priv
 
 You should get an acknowledgement within a week. Once a fix is ready, it will be released and credited to you in the advisory, unless you'd rather stay anonymous.
 
+## Threat model
+
+Workgang coordinates AI coding sessions on your own machine. It is not a sandbox. This is what it does and doesn't protect against today.
+
+**What Workgang assumes.** You trust the repository, its gate commands and the agent CLIs you configure. Sessions run as your user, with your environment variables and your network access. The person who can reach the web server with its token is you.
+
+**What it protects.**
+
+- **Main.** Nothing lands on main without passing the merge gate: a rebase, your gate commands, the write-scope check on the branch's diff and, if enabled, a reviewer. Every merge is tagged so it can be rolled back.
+- **The decisions that need you.** For Claude sessions, every tool call is checked against the allowlist for the task's kind. Anything else, including Edit-tool writes outside the write scope and shell commands with `$(` or backticks, waits for your answer in the inbox. Edit-tool writes outside the worktree are always refused.
+- **Your budget.** Spending caps stop Claude runs, and task caps stop new tasks, when a limit is reached.
+
+**What it doesn't protect against.**
+
+- **What an allowed command does.** The allowlist decides which commands run, not what they do. `Bash(npm run*)` runs whatever the project's scripts say, as your user.
+- **Reads.** The default allowlists let sessions read any file your user can, including files outside the repository.
+- **Network access.** Sessions can reach the network through any tool or command they are allowed to run.
+- **Writes outside the worktree through shell commands, and other side effects.** The write scope is checked against the branch's diff when the task tries to merge. It decides what reaches main; it can't see or undo anything a session did outside its branch.
+- **Other agent CLIs.** Codex, Gemini, Copilot and similar CLIs run with the permissions their own command-line flags give them. Workgang doesn't check their tool calls; only the merge gate applies.
+- **Prompt injection.** Content a session reads (files, issues, web pages) can steer it within the tools it is allowed.
+
+Security profiles are planned: a restricted profile that denies tools, environment variables and network access by default, and a sandboxed profile that runs sessions in a container. Until then, keep allowlists narrow, keep secrets you don't want sessions to see out of the environment Workgang runs in, and run it in a VM or container of your own if you need isolation.
+
 ## What's in scope
 
 Workgang runs AI coding sessions on your machine and exposes a local web server, so these matter most:
 
 - **The web server and its token.** Anyone who can reach the server with the token can approve permissions, answer questions, take over sessions in a terminal and spend your budget. By default it binds to `127.0.0.1`. A bypass of the token check, or a way for a web page in your browser to drive the API, is in scope.
 - **The permission allowlist.** A way for a session to run a command, or write a file outside its worktree, without matching the allowlist or raising a permission request is in scope.
-- **Write scopes and the merge gate.** A way to land changes on main that skip the gate checks is in scope.
+- **Write scopes and the merge gate.** A way to land changes on main that skip the gate checks, including the write-scope check on the diff, is in scope.
 - **Secrets.** Workgang should never write API keys into `config.toml`, the state database, logs or the ledger.
 
-Out of scope: vulnerabilities in Claude Code, the Claude Agent SDK or the models themselves (report those to [Anthropic](https://www.anthropic.com/responsible-disclosure-policy)), and anything that needs you to have already allowed a dangerous command in your permissions.
+Out of scope: vulnerabilities in Claude Code, the Claude Agent SDK or the models themselves (report those to [Anthropic](https://www.anthropic.com/responsible-disclosure-policy)), anything that needs you to have already allowed a dangerous command in your permissions, and the limits listed under [What it doesn't protect against](#threat-model).
 
 ## Running Workgang safely
 

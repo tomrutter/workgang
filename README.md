@@ -92,6 +92,7 @@ flowchart LR
 - **Attended mode** puts the work that needs you first. **Unattended mode** runs only work that doesn't, and collects the rest in your inbox, so you can leave it running overnight with a cap on tasks and spend.
 - Plans and task specs are markdown files committed to your repo under `.workgang/`. Runtime state lives in a gitignored SQLite file.
 - Sessions talk to Workgang through an in-process MCP server (`ask_user`, `request_review`, `propose_tasks`, `complete_task`, `report_blocked`, `share_note`), and every tool call is checked against a per-kind allowlist. You can message a running session, or all of them, without stopping it.
+- Sessions are not sandboxed. They run as your user, and an allowed tool or command can read files, reach the network and write outside its worktree. Write scopes govern which changes can land on `main`; they don't isolate a session. See the threat model in [SECURITY.md](https://github.com/tomrutter/workgang/blob/main/SECURITY.md#threat-model).
 - Optional: a read-only **reviewer** session before the gate, **pull requests** instead of local merges (CI failures and review comments go back to the session), a **model per task** with escalation after a failed fix, other agent CLIs (**Codex, Gemini, Copilot**), and **webhook or desktop notifications**.
 - `workgang doctor` checks git, Claude Code, authentication, your gate commands and the UI, and says how to fix what's missing.
 - A **Claude Code plugin** (skills plus an MCP server) lets any Claude Code session read, plan and drive a Workgang project: `/plugin install workgang --marketplace tomrutter/workgang`.
@@ -108,7 +109,7 @@ The same pages make up the [website](https://tomrutter.github.io/workgang/), wit
 | [Getting started](https://github.com/tomrutter/workgang/blob/main/docs/getting-started.md) | The demo, your first goal, the headless CLI |
 | [Concepts](https://github.com/tomrutter/workgang/blob/main/docs/concepts.md) | Goals, plans, tasks, modes, the merge gate, lean sessions, live questions, permissions |
 | [Configuration](https://github.com/tomrutter/workgang/blob/main/docs/configuration.md) | `config.toml`, authentication modes, limits, the SDK pin |
-| [Write scopes](https://github.com/tomrutter/workgang/blob/main/docs/write-scopes.md) | Keeping tasks to their part of a monorepo |
+| [Write scopes](https://github.com/tomrutter/workgang/blob/main/docs/write-scopes.md) | Keeping tasks to their part of a monorepo, and what scopes don't do |
 | [Ledger and caps](https://github.com/tomrutter/workgang/blob/main/docs/ledger-and-caps.md) | Tracking spend and making unattended mode safe |
 | [Models, effort and other agents](https://github.com/tomrutter/workgang/blob/main/docs/models-and-agents.md) | Per-task models, escalation after failed fixes, Codex / Gemini / Copilot CLIs |
 | [Reviewer and pull requests](https://github.com/tomrutter/workgang/blob/main/docs/review-and-pull-requests.md) | A read-only reviewer before the gate; landing work as PRs with CI feedback |

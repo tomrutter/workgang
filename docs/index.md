@@ -116,7 +116,7 @@ Finished work is rebased, checked with your own test commands, tagged as a rollb
 
     ---
 
-    Keep each task to its own packages. Out-of-scope edits become an inbox request, and the merge gate checks the real diff.
+    Keep each task to its own packages. Out-of-scope edits become an inbox request, and the merge gate checks the real diff before anything lands. Scopes govern changes; they don't isolate sessions.
 
     [:lucide-arrow-right: Write scopes](write-scopes.md)
 
@@ -229,7 +229,9 @@ Workgang installs from [PyPI](https://pypi.org/project/workgang/). You need Git,
 
 ??? question "Is it safe to let it merge to main?"
 
-    Every merge must pass your own gate commands after a rebase, and every merge is tagged so you can roll it back from the GUI. Sessions can only run the tools you've allowed for their kind of task.
+    Every merge must pass your own gate commands after a rebase, and every merge is tagged so you can roll it back from the GUI. Claude sessions can only run the tools you've allowed for their kind of task.
+
+    What the gate protects is main, not your machine. Sessions run as your user, without a sandbox: an allowed command can read files, reach the network and write outside the worktree, and the gate can't undo that. See [What a write scope doesn't do](write-scopes.md#what-a-write-scope-doesnt-do).
 
 ??? question "Is Workgang made by Anthropic?"
 

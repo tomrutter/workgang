@@ -64,6 +64,10 @@ Sessions talk to Workgang through an in-process MCP server: `ask_user`, `request
 
 Every tool call goes through a per-kind **allowlist** (see `config.toml`). Compound shell commands must match the allowlist part by part, and file edits outside the worktree are refused. Anything else becomes a permission request in your inbox, where you can allow it once, always allow it for that kind, or deny it.
 
+Edits through the Edit, Write, MultiEdit and NotebookEdit tools must stay inside the worktree and the task's [write scope](write-scopes.md). Shell commands containing `$(` or backticks always need your approval.
+
+The allowlist decides which tools and commands run; it doesn't limit what they do. An allowed command runs with your user's rights, so it can read files, reach the network and write outside the worktree. Reads aren't confined to the worktree either. Sessions on other agent CLIs aren't checked call by call at all: they run with whatever permissions their own flags give them, and only the merge gate stands between them and main. See [What a write scope doesn't do](write-scopes.md#what-a-write-scope-doesnt-do) and the threat model in [SECURITY.md](https://github.com/tomrutter/workgang/blob/main/SECURITY.md#threat-model).
+
 ## Limits and safety
 
 - **Concurrency:** `max_parallel` sessions, adjustable live in the GUI.

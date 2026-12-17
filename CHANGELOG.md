@@ -13,6 +13,10 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 - `workgang skills install|list|path`: copy the plugin's skills into `~/.claude/skills` (or a project's `.claude/skills`).
 - Every task that is not running now says why: blocked by named dependencies, write scope overlaps a running task, concurrency limit, waiting for your decision, the mode does not start this kind of task, a cap or budget reached, paused, and so on. Each reason has a stable rule name (`blocked_by`, `scope_overlap`, `concurrency_limit`, `needs_human`, `mode_kind`, `cap_reached`, ...), a sentence, and the tasks or inbox items it waits on. It appears as `schedule_reason` in `GET /api/state` and `GET /api/tasks/<id>`, under each task in `workgang status`, and on the board and task page. The scheduler starts exactly the tasks these reasons mark `starting`, so the explanation and the behaviour cannot drift apart.
 
+### Changed
+
+- The documentation now says plainly that write scopes are change governance, not a sandbox: they check the branch's diff at the merge gate and send out-of-scope Edit-tool writes to the inbox, but don't stop reads, network calls, writes outside the worktree through shell commands, or other side effects. `SECURITY.md` has a new threat-model section. See [Write scopes](https://tomrutter.github.io/workgang/write-scopes/#what-a-write-scope-doesnt-do).
+
 ### Fixed
 
 - `workgang doctor` exits with status 1 when a check fails, instead of crashing on a missing import.
