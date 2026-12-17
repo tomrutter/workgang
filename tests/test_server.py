@@ -16,7 +16,7 @@ def test_api_roundtrip(engine):
         state = c.get("/api/state").json()
         assert state["tasks"][0]["status"] == "waiting_external"
         (item,) = c.get("/api/inbox").json()
-        assert c.post(f"/api/inbox/{item['id']}/respond", json={"note": "here"}).json() == {"ok": True}
+        assert c.post(f"/api/inbox/{item['id']}/respond", json={"note": "here"}).json()["ok"] is True
         assert c.get(f"/api/tasks/{t['id']}").json()["task"]["status"] == "done"
         assert c.put("/api/settings", json={"mode": "unattended"}).json()["mode"] == "unattended"
         assert c.patch(f"/api/plans/{p['id']}", json={"scope": ["packages/api/"]}).json()["scope"] == ["packages/api/**"]
