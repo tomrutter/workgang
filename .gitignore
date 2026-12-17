@@ -11,3 +11,9 @@ src/workgang/static/*
 !src/workgang/static/.gitkeep
 !src/workgang/static/fallback.html
 site/
+
+# Workgang runtime state
+.workgang/state.db
+.workgang/state.db-*
+.workgang/STATUS.md
+.workgang/uploads/
