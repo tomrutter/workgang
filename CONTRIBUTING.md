@@ -59,6 +59,7 @@ When you add a page, add it to `nav` in `zensical.toml`. The [Website workflow](
 - **Status changes.** Extend `models.TRANSITIONS` rather than bypassing `Store.update_task`.
 - **Git.** Go through `gitops.Git`. Merges and commits on main happen under `Engine.merge_lock`.
 - **Windows first.** No POSIX-only calls outside `pty_bridge.py`'s non-Windows branch. Write repo files with `newline="\n"`. Retry around worktree removal.
+- **The Claude Code skills** in `src/workgang/claude_plugin/skills/` describe the data model, CLI and HTTP API. When you change statuses, transitions, task actions or API routes, update them too; `tests/test_skills.py` catches most drift.
 - **The SDK pin.** Don't bump `claude-agent-sdk` unless the weekly SDK canary is green on the new version; see [Configuration](docs/configuration.md#the-claude-agent-sdk-pin).
 - **Docs.** If you change behaviour a user can see, update the relevant page in `docs/` and add a line under "Unreleased" in [CHANGELOG.md](CHANGELOG.md). Link between docs pages with relative links, and to files outside `docs/` with full GitHub URLs, so the links work on both GitHub and the website.
 - **Scope.** Keep pull requests focused on one change. Smaller is easier to review.
@@ -74,7 +75,7 @@ By contributing, you agree that your contributions are licensed under the projec
 
 ## Releasing (maintainers)
 
-1. Move the "Unreleased" entries in `CHANGELOG.md` under a new version heading, and set the same version in `pyproject.toml` and `src/workgang/__init__.py`.
+1. Move the "Unreleased" entries in `CHANGELOG.md` under a new version heading, and set the same version in `pyproject.toml`, `src/workgang/__init__.py` and the Claude Code plugin manifest `src/workgang/claude_plugin/.claude-plugin/plugin.json` (plugin users only get updates when it changes).
 2. Commit, then tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
 3. The [release workflow](.github/workflows/release.yml) checks that the tag matches the package version, runs the tests, builds the wheel with the UI included, publishes a GitHub release with the changelog section as its notes, and uploads the wheel to [PyPI](https://pypi.org/project/workgang/).
 

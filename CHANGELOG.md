@@ -4,6 +4,14 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- Claude Code skills for working with a Workgang project from an ordinary Claude Code session: `workgang-model` (the data model), `workgang-plan` (planning a task graph) and `workgang-orchestrate` (driving a running project through the CLI or HTTP API). Install them as a plugin from this repository's marketplace (`/plugin marketplace add tomrutter/workgang`), or with the new `workgang skills install` command. See [Claude Code skills](https://tomrutter.github.io/workgang/claude-code-skills/).
+
+### Fixed
+
+- `workgang doctor` exits with status 1 when a check fails, instead of crashing on a missing import.
+
 ## [0.1.0] - 2026-12-17
 
 The first public release of Workgang: run a crew of Claude Code sessions on one repository, each in its own git worktree, with a merge gate that keeps main green and an inbox that brings you only the decisions that need you.

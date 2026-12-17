@@ -26,7 +26,7 @@ You can edit task files by hand; Workgang picks up the changes on its next start
 | `review` | Writes a document for you to approve, with inline comments |
 | `external` | Waits for something outside Workgang, such as data from a colleague, which you mark as received |
 
-**Statuses:** `draft`, `blocked`, `ready`, `running`, `needs_input`, `waiting_external`, `merging`, `done`, `rejected`, `error`, `cancelled`.
+**Statuses:** `draft`, `blocked`, `ready`, `running`, `needs_input`, `waiting_external`, `merging`, `pr_open`, `done`, `rejected`, `error`, `cancelled`.
 
 ## Modes
 
