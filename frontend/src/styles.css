@@ -214,6 +214,13 @@ label.check { display: inline-flex; align-items: center; gap: 0.4rem; font-size:
 .inbox { max-width: 66rem; }
 .item { background: var(--sheet); border: 1px solid var(--rule); border-top: 3px solid var(--amber); border-radius: var(--r); padding: 0.9rem 1.1rem 0.4rem; margin-bottom: 1rem; }
 .item-error { border-top-color: var(--brick); }
+.item-urgent { border-top-color: var(--brick); box-shadow: 0 0 0 1px #E3B3AA; }
+.item-triage { font-size: 0.9rem; margin: -0.2rem 0 0.6rem; }
+.inbox-linkbar { font-size: 0.9rem; }
+.apply-options { font-size: 0.9rem; display: flex; flex-direction: column; gap: 0.3rem; margin-top: 0.5rem; }
+.apply-options > div { display: flex; flex-direction: column; gap: 0.2rem; }
+.apply-confirm ul { margin: 0.3rem 0 0.6rem 1.2rem; }
+.link-button { background: none; border: none; padding: 0 0.2rem; color: inherit; text-decoration: underline; cursor: pointer; font: inherit; }
 .item header { display: flex; align-items: baseline; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.5rem; }
 .item-type { font: 600 1.1rem/1.2 var(--narrow); }
 .item-task { color: var(--ink-2); }
@@ -542,3 +549,9 @@ blockquote { margin: 0 0 0.3rem; padding: 0.2rem 0.5rem; border-left: 2px solid 
 .doctor td.st-ok { color: var(--teal); }
 .doctor td.st-warn { color: #8A6400; }
 .doctor td.st-fail { color: #B3261E; font-weight: 600; }
+
+/* scheduling reason: why a task is not running */
+.why { display: block; font-size: 0.8rem; color: var(--muted); margin-top: 0.2rem; }
+.task-meta .why { display: inline; margin-top: 0; }
+.why-starting { color: #1F6F3F; }
+.why-needs_human, .why-error, .why-cap_reached, .why-budget_reached, .why-auth, .why-not_on_main { color: #8A6400; }

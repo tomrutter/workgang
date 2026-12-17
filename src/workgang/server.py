@@ -192,21 +192,47 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True) -> St
         open_only = r.query_params.get("all") is None
         items = engine.store.inbox(open_only=open_only)
         tasks = {t.id: t for t in engine.store.tasks()}
+        triage = engine.inbox_triage()
+        groups = engine.store.inbox_link_groups()
         out = []
         for i in items:
             d = i.to_dict()
             t = tasks.get(i.task_id)
             d["task"] = {"id": t.id, "title": t.title, "kind": str(t.kind), "status": str(t.status)} if t else None
+            d["triage"] = triage.get(i.id)
+            g = groups.get(i.id, 0)
+            d["link_group"] = g
+            d["links"] = sorted(x for x, xg in groups.items() if g and xg == g and x != i.id)
             out.append(d)
         return _json(out)
 
-    async def respond(r: Request) -> Response:
+    async def link_inbox(r: Request) -> Response:
         b = await r.json()
         try:
-            await engine.respond(int(r.path_params["id"]), b)
-        except (KeyError, ValueError) as e:
+            group = engine.link_inbox([int(x) for x in b.get("items") or []])
+        except (KeyError, ValueError, TypeError) as e:
             return _err(e)
-        return _json({"ok": True})
+        return _json({"ok": True, "items": group})
+
+    async def unlink_inbox(r: Request) -> Response:
+        try:
+            rest = engine.unlink_inbox(int(r.path_params["id"]))
+        except KeyError as e:
+            return _err(e, 404)
+        return _json({"ok": True, "items": rest})
+
+    async def respond(r: Request) -> Response:
+        b = await r.json()
+        # "apply_to" (linked items the user selected and confirmed) and "standing" (text for
+        # context/standing.md) ride along with the answer; the rest of the body is the response.
+        apply_to = b.pop("apply_to", None) or []
+        standing = str(b.pop("standing", "") or "")
+        try:
+            out = await engine.respond(int(r.path_params["id"]), b, apply_to=[int(x) for x in apply_to],
+                                       standing=standing)
+        except (KeyError, ValueError, TypeError) as e:
+            return _err(e)
+        return _json(out)
 
     # ---- settings ---------------------------------------------------------------------------
     async def settings(r: Request) -> Response:
@@ -396,6 +422,8 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True) -> St
         Route("/api/tasks/{id}/takeover_end", takeover_end, methods=["POST"]),
         Route("/api/inbox", inbox),
         Route("/api/inbox/{id:int}/respond", respond, methods=["POST"]),
+        Route("/api/inbox/link", link_inbox, methods=["POST"]),
+        Route("/api/inbox/{id:int}/unlink", unlink_inbox, methods=["POST"]),
         Route("/api/settings", settings, methods=["GET", "PUT"]),
         Route("/api/rollback", rollback_points),
         Route("/api/rollback", rollback, methods=["POST"]),

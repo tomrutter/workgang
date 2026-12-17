@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,7 @@ from . import auth, dag, ledger, scopes, specs
 from .config import DEFAULT_TOML, Config
 from .gitops import GateResult, Git, GitError
 from .models import (ACTIVE, HUMAN_KINDS, TERMINAL, Goal, InboxType, Kind, Mode, Plan, Status, Task)
-from .questions import format_answers
+from .questions import answer_of, format_answers
 from .github import GitHubCli, GitHubError
 from .models import EFFORTS
 from .notify import Notifier
@@ -24,6 +25,95 @@ log = logging.getLogger("workgang")
 
 GITIGNORE_LINES = [".workgang/state.db", ".workgang/state.db-*", ".workgang/STATUS.md", ".workgang/uploads/"]
 UNATTENDED_KINDS = {Kind.BUILD, Kind.PLAN}
+URGENT_DOWNSTREAM_DEFAULT = 3     # notify.urgent_downstream: tasks waiting behind an inbox item to call it urgent
+DUPLICATE_SIMILARITY = 0.5        # word overlap (Jaccard) above which two open items are suggested as duplicates
+_STOPWORDS = {"the", "and", "for", "should", "which", "what", "with", "this", "that", "use", "you", "are",
+              "can", "how", "does", "from", "will", "into", "our", "its", "there", "they", "have", "has"}
+
+# ---- scheduling reasons -----------------------------------------------------------------------
+# Every task that is not running carries one machine-readable reason saying why (see Engine.schedule).
+# A reason is a plain dict: {"rule", "label", "text", "tasks", "inbox", "detail"}. ``rule`` is a stable
+# name from REASON_RULES; ``tasks`` names the tasks it waits on (dependencies, overlapping scopes) and
+# ``inbox`` the open inbox items it waits on. New scheduling policies add a rule here and return
+# reasons built with ``sched_reason``; clients fall back to ``text`` for rules they don't know.
+REASON_RULES: dict[str, str] = {
+    "starting": "Starting",                    # picked by the scheduler; starts on its next pass
+    "blocked_by": "Blocked",                   # dependencies not done (tasks = the unfinished ones)
+    "scope_overlap": "Scope overlap",          # a running/starting task may write the same files
+    "concurrency_limit": "Concurrency limit",  # all max_parallel slots are taken
+    "reserved_slot": "Slot reserved",          # the free slot is kept for a short task that unblocks others
+    "needs_human": "Needs you",                # an open question, review or permission (inbox = items)
+    "waiting_external": "Waiting for data",    # an external task waiting to be resolved by hand
+    "draft": "Draft",                          # proposed by a planner, waiting for plan approval
+    "mode_kind": "Not in this mode",           # the current mode does not start this kind of task
+    "cap_reached": "Cap reached",              # mode task/spending cap or daily budget reached
+    "budget_reached": "No budget left",        # the task's own spending budget is used up
+    "paused": "Paused",                        # the scheduler is in paused mode
+    "usage_limit": "Usage limit",              # waiting out a provider usage limit
+    "auth": "Sign-in problem",                 # the runner has no usable credentials / model
+    "not_on_main": "Checkout off main",        # the primary checkout is not on the main branch
+    "taken_over": "Taken over",                # the user is driving the task in a terminal
+    "merging": "Merging",                      # in the merge gate
+    "pr_open": "Pull request open",            # landed as a pull request; waiting for it to merge
+    "error": "Error",                          # failed; needs a retry or another action
+    "finished": "Finished",                    # done, rejected or cancelled
+}
+
+
+# Ranking rules, in the order candidates() applies them. A starting task's reason names the rule that put
+# it ahead of the first task left waiting for a slot (detail ``ranked_by``/``ranked_against``), and a
+# task waiting for a slot names the rule that put the last starter ahead of it.
+RANK_RULES: dict[str, str] = {
+    "human_first": "needs you, and attended mode runs those first",
+    "plan_priority": "higher plan priority",
+    "priority": "higher task priority",
+    "deadline": "overdue deadline",
+    "critical_path": "longer remaining critical path",
+    "unblocks": "more unfinished work waits on it",
+    "age": "created earlier",
+}
+# A task this short (estimate) with unfinished work waiting on it may use a slot reserved by
+# ``limits.reserve_for_unblockers``.
+UNBLOCKER_MAX_ESTIMATE = 1.0
+
+
+def deciding_rule(ahead: tuple[Any, ...], behind: tuple[Any, ...]) -> str:
+    """The RANK_RULES name of the first rank-key component that tells two candidates apart."""
+    for name, a, b in zip(RANK_RULES, ahead, behind):
+        if a != b:
+            return name
+    return "age"
+
+
+def sched_reason(rule: str, text: str, tasks: list[str] | None = None, inbox: list[int] | None = None,
+                 **detail: Any) -> dict[str, Any]:
+    """Build a scheduling reason. ``rule`` must be a key of REASON_RULES."""
+    assert rule in REASON_RULES, rule
+    return {"rule": rule, "label": REASON_RULES[rule], "text": text, "tasks": list(tasks or []),
+            "inbox": list(inbox or []), "detail": detail}
+
+
+class Schedule:
+    """One scheduling decision: which tasks start now, and why every other non-running task does not."""
+
+    def __init__(self) -> None:
+        self.start: list[str] = []                     # in start order
+        self.reasons: dict[str, dict[str, Any]] = {}   # task id -> reason (running tasks have none)
+        self.running: list[str] = []                   # tasks counted as running
+        self.capacity: str | None = None               # why no new session can start at all, if so
+
+    def waiting_on(self, task_id: str) -> list[str]:
+        """Tasks that are (transitively) held up by ``task_id``: their reason names it, or a task that does."""
+        out: list[str] = []
+        frontier = [task_id]
+        while frontier:
+            cur = frontier.pop()
+            for tid, r in self.reasons.items():
+                if r["rule"] in ("blocked_by", "scope_overlap") and cur in r["tasks"] and tid not in out \
+                        and tid != task_id:
+                    out.append(tid)
+                    frontier.append(tid)
+        return sorted(out)
 
 
 class Engine:
@@ -103,10 +193,13 @@ class Engine:
                 self.store.insert_task(t)
             else:
                 changes = {k: getattr(t, k) for k in ("title", "body", "depends_on", "priority", "estimate", "kind",
-                                                      "scope", "model", "effort", "agent")
+                                                      "scope", "model", "effort", "agent", "deadline")
                            if getattr(cur, k) != getattr(t, k)}
                 if changes:
                     self.store.update_task(t.id, **changes)
+        for t in tasks:
+            if t.deadline and specs.deadline_ts(t.deadline) is None:
+                self.warnings.append(f"task {t.id}: deadline {t.deadline!r} is not an ISO date or date-time; ignored")
         try:
             dag.validate(self.store.tasks())
         except ValueError as e:
@@ -369,22 +462,24 @@ class Engine:
     def _new_task(self, plan_id: str, title: str, kind: Kind | str, body: str = "",
                   depends_on: list[str] | None = None, estimate: float = 1.0, priority: int = 0,
                   status: Status = Status.BLOCKED, scope: list[str] | None = None, model: str = "",
-                  effort: str = "", agent: str = "") -> Task:
+                  effort: str = "", agent: str = "", deadline: Any = "") -> Task:
         _check_model_fields({"effort": effort, "agent": agent}, self.config)
+        deadline = specs.normalise_deadline(deadline)
         t = Task(id=self.store.next_id("T"), plan_id=plan_id, title=title, kind=Kind(kind), status=status,
                  body=body, depends_on=list(depends_on or []), estimate=estimate, priority=priority,
                  scope=scopes.normalise_patterns(scope), model=model.strip(), effort=effort.strip(),
-                 agent=agent.strip())
+                 agent=agent.strip(), deadline=deadline)
         dag.validate([*self.store.tasks(), t])
         return self.store.insert_task(t)
 
     def create_task(self, plan_id: str, title: str, kind: Kind | str, body: str = "",
                     depends_on: list[str] | None = None, estimate: float = 1.0, priority: int = 0,
-                    scope: list[str] | None = None, model: str = "", effort: str = "", agent: str = "") -> Task:
+                    scope: list[str] | None = None, model: str = "", effort: str = "", agent: str = "",
+                    deadline: Any = "") -> Task:
         if self.store.plan(plan_id) is None:
             raise ValueError(f"unknown plan {plan_id}")
         t = self._new_task(plan_id, title, kind, body, depends_on, estimate, priority, scope=scope, model=model,
-                           effort=effort, agent=agent)
+                           effort=effort, agent=agent, deadline=deadline)
         self._commit_main([specs.write_task(self.repo, t)], f"workgang: add task {t.id} {title}")
         self.poke()
         return t
@@ -392,8 +487,10 @@ class Engine:
     def edit_task(self, task_id: str, **fields: Any) -> Task:
         allowed = {k: v for k, v in fields.items()
                    if k in ("title", "body", "depends_on", "estimate", "priority", "kind", "scope", "model",
-                            "effort", "agent")}
+                            "effort", "agent", "deadline")}
         _check_model_fields(allowed, self.config)
+        if "deadline" in allowed:
+            allowed["deadline"] = specs.normalise_deadline(allowed["deadline"])
         if "scope" in allowed:
             allowed["scope"] = scopes.normalise_patterns(allowed["scope"])
         t = self.store.task(task_id)
@@ -433,11 +530,19 @@ class Engine:
                 self.store.add_inbox(t.id, InboxType.EXTERNAL, {"title": t.title, "body": t.body})
 
     def candidates(self) -> list[Task]:
+        return self._ranked()[0]
+
+    def _ranked(self) -> tuple[list[Task], dict[str, tuple[Any, ...]], dict[str, int]]:
+        """Ready candidates in start order, their rank keys (one component per RANK_RULES entry) and
+        downstream counts. Order: human tasks first (attended), plan priority, task priority, overdue
+        deadline (earliest first), critical path, downstream count, age."""
         mode = self.mode
         if mode == Mode.PAUSED:
-            return []
+            return [], {}, {}
         tasks = self.store.tasks()
         cp = dag.critical_path_lengths(tasks)
+        down = dag.downstream_counts(tasks)
+        now = time.time()
         plan_pri = {p.id: p.priority for p in self.store.plans()}
         ready = [t for t in tasks if t.status == Status.READY and t.id not in self.running and not t.taken_over
                  and t.kind != Kind.EXTERNAL]
@@ -447,33 +552,322 @@ class Engine:
 
         def key(t: Task) -> tuple[Any, ...]:
             human = 1 if (attended and t.kind in HUMAN_KINDS) else 0
-            return (-human, -plan_pri.get(t.plan_id, 0), -t.priority, -cp.get(t.id, 0.0), t.created_at)
+            due = specs.deadline_ts(t.deadline)
+            overdue = (0, due) if due is not None and due <= now else (1, 0.0)
+            return ((-human,), (-plan_pri.get(t.plan_id, 0),), (-t.priority,), overdue, (-cp.get(t.id, 0.0),),
+                    (-down.get(t.id, 0),), (t.created_at, specs.numeric_suffix(t.id)))
 
-        return sorted(ready, key=key)
+        keys = {t.id: key(t) for t in ready}
+        return sorted(ready, key=lambda t: keys[t.id]), keys, down
+
+    def reserved_slots(self) -> int:
+        """Slots ``limits.reserve_for_unblockers`` keeps for unblockers (true = 1); always leaves one general slot."""
+        raw = self.config.get("limits.reserve_for_unblockers", False)
+        try:
+            n = int(raw or 0)
+        except (TypeError, ValueError):
+            n = 0
+        return max(0, min(n, self.max_parallel - 1))
 
     def auth_problem(self) -> str | None:
         if self.config.get("claude.runner", "claude") != "claude":
             return None
         return auth.problem(self.config)
 
-    def capacity_reason(self) -> str | None:
+    def _global_block(self) -> dict[str, Any] | None:
+        """Why no task may start at all right now (ignoring free slots), as a scheduling reason."""
         if self.mode == Mode.PAUSED:
-            return "paused"
+            return sched_reason("paused", "scheduling is paused")
         if problem := self.auth_problem():
-            return problem
+            return sched_reason("auth", problem)
         if time.time() < self.paused_until:
-            return f"usage limit: waiting until {time.strftime('%H:%M', time.localtime(self.paused_until))}"
+            return sched_reason("usage_limit", "usage limit: waiting until "
+                                f"{time.strftime('%H:%M', time.localtime(self.paused_until))}", until=self.paused_until)
         daily = float(self.config.get("limits.daily_budget_usd") or 0)
         if daily > 0 and self.store.spend_today() >= daily:
-            return f"daily budget of ${daily:.2f} reached"
+            return sched_reason("cap_reached", f"daily budget of ${daily:.2f} reached", cap="daily_usd", limit=daily)
         st = self.caps_status(self.mode)
         if st["max_usd"] and st["used_usd"] >= st["max_usd"]:
-            return st["reached"]
+            return sched_reason("cap_reached", st["reached"], cap="mode_usd", limit=st["max_usd"], mode=st["mode"])
         if self.git.current_branch() != self.git.main:
-            return f"primary checkout is not on {self.git.main}"
-        if len(self.running) >= self.max_parallel:
+            return sched_reason("not_on_main", f"primary checkout is not on {self.git.main}")
+        return None
+
+    def capacity_reason(self, running: int | None = None, block: dict[str, Any] | None | bool = True) -> str | None:
+        """Why no new session can start at all, as text (``paused`` and ``at max parallel sessions`` are fixed)."""
+        if block is True:
+            block = self._global_block()
+        if block:
+            return "paused" if block["rule"] == "paused" else block["text"]
+        if (len(self.running) if running is None else running) >= self.max_parallel:
             return "at max parallel sessions"
         return None
+
+    def _status_reason(self, t: Task, by_id: dict[str, Task], inbox: dict[str, list[Any]]) -> dict[str, Any] | None:
+        """The reason implied by a task's own state; None for a ready task the scheduler must weigh."""
+        items = inbox.get(t.id, [])
+        ids = [i.id for i in items]
+        if t.status in TERMINAL:
+            return sched_reason("finished", f"{t.status}")
+        if t.taken_over:
+            return sched_reason("taken_over", "taken over: the user is working on it in a terminal")
+        if t.status == Status.DRAFT:
+            return sched_reason("draft", "proposed by a planner; waiting for the plan review")
+        if t.status == Status.BLOCKED:
+            waiting = [d for d in t.depends_on if d not in by_id or by_id[d].status != Status.DONE]
+            if not waiting:
+                return sched_reason("blocked_by", "dependencies are done; becomes ready on the next scheduler pass")
+            statuses = {d: str(by_id[d].status) if d in by_id else "missing" for d in waiting}
+            dead = dag.blocked_by_rejection(t, by_id)
+            text = "blocked by " + ", ".join(f"{d} ({statuses[d].replace('_', ' ')})" for d in waiting)
+            if dead:
+                text += "; re-plan or edit its dependencies"
+            return sched_reason("blocked_by", text, tasks=waiting, statuses=statuses, rejected=dead)
+        if t.status == Status.NEEDS_INPUT:
+            kinds = sorted({str(i.type) for i in items})
+            what = " and ".join(kinds) if kinds else "a response"
+            return sched_reason("needs_human", f"waiting for your {what}", inbox=ids, types=kinds)
+        if t.status == Status.WAITING_EXTERNAL or (t.status == Status.READY and t.kind == Kind.EXTERNAL):
+            return sched_reason("waiting_external", "waiting for external data; resolve it by hand", inbox=ids)
+        if t.status == Status.MERGING:
+            return sched_reason("merging", "in the merge gate")
+        if t.status == Status.PR_OPEN:
+            return sched_reason("pr_open", f"waiting for pull request #{t.pr_number} to merge", pr=t.pr_number)
+        if t.status == Status.ERROR:
+            first = (t.error.strip().splitlines() or ["failed"])[0][:200]
+            return sched_reason("error", f"failed: {first}; retry, restart or reject it", inbox=ids)
+        return None
+
+    def schedule(self, for_tick: bool = False) -> Schedule:
+        """Decide which ready tasks start now and record why every other non-running task does not.
+
+        ``tick`` starts exactly ``schedule().start``; views show ``reasons``. The order of the checks for a
+        ready task is: mode, global blocks (paused, sign-in, usage limit, daily/mode caps, checkout),
+        free slots, mode task cap, task budget, scope overlap. Candidates are weighed in ``candidates()`` order.
+        Views also count tasks marked running by another process (``workgang status`` next to ``workgang run``);
+        ``tick`` (``for_tick``) counts only this process's sessions, so a stale status can never wedge it.
+        """
+        sch = Schedule()
+        tasks = self.store.tasks()
+        by_id = {t.id: t for t in tasks}
+        inbox: dict[str, list[Any]] = {}
+        for item in self.store.inbox():
+            inbox.setdefault(item.task_id, []).append(item)
+        ready: list[Task] = []
+        elsewhere = set() if for_tick else {t.id for t in tasks if t.status == Status.RUNNING}
+        running = sch.running = sorted(set(self.running) | elsewhere)
+        for t in tasks:
+            if t.id in self.running or t.status == Status.RUNNING:
+                continue
+            r = self._status_reason(t, by_id, inbox)
+            if r is None:
+                ready.append(t)
+            else:
+                sch.reasons[t.id] = r
+        mode = self.mode
+        block = self._global_block()
+        sch.capacity = self.capacity_reason(len(running), block)
+        if mode == Mode.UNATTENDED:
+            for t in ready:
+                if t.kind not in UNATTENDED_KINDS:
+                    sch.reasons[t.id] = sched_reason("mode_kind", f"unattended mode does not start {t.kind} tasks",
+                                                     mode=str(mode), kind=str(t.kind))
+        cands, keys, down = self._ranked()
+        if mode == Mode.PAUSED:
+            for t in ready:
+                sch.reasons[t.id] = sched_reason("paused", "scheduling is paused")
+            return sch
+        avoid = bool(self.config.get("scope.avoid_overlap", True))
+        busy: list[tuple[str, list[str]]] = [(i, self.effective_scope(by_id[i])) for i in running if i in by_id]
+        max_tasks = self.caps(str(mode))["max_tasks"]
+        counted = self._window_task_ids(str(mode)) if max_tasks else set()
+        def unblocker(t: Task) -> bool:
+            return t.estimate <= UNBLOCKER_MAX_ESTIMATE and down.get(t.id, 0) > 0
+
+        def hold(t: Task, pos: int) -> dict[str, Any] | None:
+            """Why ``t`` may not start in a free slot (cap, budget, scope), or None."""
+            if max_tasks and t.id not in counted and len(counted) >= max_tasks:
+                return sched_reason(
+                    "cap_reached", f"{mode} task cap reached ({len(counted)} of {max_tasks} tasks)",
+                    cap="mode_tasks", limit=max_tasks, mode=str(mode), queue_position=pos)
+            budget = self.budget_for(t)
+            if budget is not None and budget < 0.01:
+                return sched_reason("budget_reached", "no spending budget left for its next session",
+                                    budget_usd=budget, queue_position=pos)
+            mine = self.effective_scope(t)
+            clash = [i for i, other in busy if mine and other and scopes.overlap(mine, other)] if avoid else []
+            if clash:
+                return sched_reason("scope_overlap", f"write scope overlaps {', '.join(clash)}",
+                                    tasks=clash, queue_position=pos)
+            return None
+
+        # slots still kept for unblockers: the reserve, less the unblockers already running
+        need = self.reserved_slots()
+        if need:
+            need -= sum(1 for i in running if i in by_id and unblocker(by_id[i]))
+        held_for_reserve = False
+        reserved_starts: set[str] = set()
+        for pos, t in enumerate(cands, 1):
+            if block:
+                sch.reasons[t.id] = {**block, "detail": {**block["detail"], "queue_position": pos}}
+                continue
+            used = len(running) + len(sch.start)
+            if used >= self.max_parallel:
+                sch.reasons[t.id] = sched_reason(
+                    "concurrency_limit", f"all {self.max_parallel} session slots are busy (#{pos} in the queue)",
+                    tasks=[*running, *sch.start], limit=self.max_parallel, queue_position=pos)
+                continue
+            if need > 0 and self.max_parallel - used <= need and not unblocker(t):
+                waiting = [u.id for u in cands[pos:] if unblocker(u) and hold(u, pos) is None][:need]
+                if waiting:
+                    held_for_reserve = True
+                    sch.reasons[t.id] = sched_reason(
+                        "reserved_slot", "the free slot is reserved for a short task that unblocks others "
+                        f"({', '.join(waiting)}; limits.reserve_for_unblockers)",
+                        tasks=waiting, reserved=self.reserved_slots(), queue_position=pos)
+                    continue
+            if (r := hold(t, pos)) is not None:
+                sch.reasons[t.id] = r
+                continue
+            sch.start.append(t.id)
+            busy.append((t.id, self.effective_scope(t)))
+            counted.add(t.id)
+            if unblocker(t):
+                need -= 1
+            if held_for_reserve:
+                reserved_starts.add(t.id)
+                sch.reasons[t.id] = sched_reason(
+                    "starting", "starts on the next scheduler pass, in the slot reserved for unblockers "
+                    f"({down.get(t.id, 0)} unfinished tasks wait on it)", queue_position=pos, reserved=True,
+                    unblocks=down.get(t.id, 0))
+            else:
+                sch.reasons[t.id] = sched_reason("starting", "starts on the next scheduler pass",
+                                                 queue_position=pos)
+        self._explain_ranking(sch, keys, reserved_starts)
+        return sch
+
+    @staticmethod
+    def _explain_ranking(sch: Schedule, keys: dict[str, tuple[Any, ...]], reserved: set[str]) -> None:
+        """Name the ranking rule that decided who got the slots: each ranked starter versus the first task
+        left waiting for a slot, and each task waiting for a slot versus the last ranked starter."""
+        waiting = [i for i in keys if sch.reasons.get(i, {}).get("rule") in ("concurrency_limit", "reserved_slot")]
+        waiting.sort(key=lambda i: keys[i])
+        ranked = [i for i in sch.start if i not in reserved]
+        if waiting:
+            first = waiting[0]
+            for i in ranked:
+                rule = deciding_rule(keys[i], keys[first])
+                r = sch.reasons[i]
+                r["text"] += f"; ahead of {first}: {RANK_RULES[rule]}"
+                r["detail"].update(ranked_by=rule, ranked_against=first)
+        if ranked:
+            last = ranked[-1]
+            for i in waiting:
+                r = sch.reasons[i]
+                if r["rule"] != "concurrency_limit":
+                    continue
+                rule = deciding_rule(keys[last], keys[i])
+                r["text"] += f"; {last} goes first: {RANK_RULES[rule]}"
+                r["detail"].update(ranked_by=rule, ranked_against=last)
+
+    def schedule_reason(self, task_id: str) -> dict[str, Any] | None:
+        return self.schedule().reasons.get(task_id)
+
+    # ==== inbox triage =========================================================================
+    def urgent_threshold(self) -> int:
+        """``notify.urgent_downstream``: an open item is urgent when this many other tasks wait on it (0 = never)."""
+        try:
+            return max(0, int(self.config.get("notify.urgent_downstream", URGENT_DOWNSTREAM_DEFAULT) or 0))
+        except (TypeError, ValueError):
+            return URGENT_DOWNSTREAM_DEFAULT
+
+    def inbox_triage(self, sch: Schedule | None = None) -> dict[int, dict[str, Any]]:
+        """Per open inbox item: the tasks it blocks, the work held up behind them, its links and likely duplicates.
+
+        ``blocks``: the unfinished tasks waiting on the item itself (its own task, plus any task whose
+        scheduling reason names it). ``downstream``: tasks held up by those, directly or transitively
+        (``Schedule.waiting_on``). ``held_tasks``/``held_estimate``: how many tasks and how much estimate
+        that is, blocks included. ``urgent``: ``downstream`` reaches ``notify.urgent_downstream``.
+        ``links``: the other items in its link group (``link_group`` is the group id, 0 = unlinked).
+        ``suggested_links``: open items that look like duplicates; only a suggestion, nothing is linked.
+        """
+        items = self.store.inbox()
+        if not items:
+            return {}
+        sch = sch or self.schedule()
+        by_id = {t.id: t for t in self.store.tasks()}
+        named: dict[int, set[str]] = {}
+        for tid, r in sch.reasons.items():
+            for iid in r.get("inbox") or []:
+                named.setdefault(iid, set()).add(tid)
+        groups = self.store.inbox_link_groups()
+        members: dict[int, list[int]] = {}
+        for iid, g in groups.items():
+            members.setdefault(g, []).append(iid)
+        words = {i.id: _item_words(i) for i in items}
+        threshold = self.urgent_threshold()
+        out: dict[int, dict[str, Any]] = {}
+        for it in items:
+            blocks = sorted(tid for tid in {it.task_id} | named.get(it.id, set())
+                            if tid in by_id and by_id[tid].status not in TERMINAL)
+            down: set[str] = set()
+            for tid in blocks:
+                down.update(sch.waiting_on(tid))
+            downstream = sorted(down - set(blocks), key=lambda t: (specs.numeric_suffix(t), t))
+            held = [*blocks, *downstream]
+            group = groups.get(it.id, 0)
+            links = sorted(i for i in members.get(group, []) if i != it.id) if group else []
+            mine = words[it.id]
+            suggested = []
+            for other in items:
+                if other.id == it.id or other.type != it.type or (group and groups.get(other.id) == group):
+                    continue
+                theirs = words[other.id]
+                if mine and theirs and len(mine & theirs) / len(mine | theirs) >= DUPLICATE_SIMILARITY:
+                    suggested.append(other.id)
+            out[it.id] = {
+                "item": it.id, "blocks": blocks, "downstream": downstream, "held_tasks": len(held),
+                "held_estimate": round(sum(by_id[t].estimate for t in held), 2),
+                "urgent": bool(threshold) and len(downstream) >= threshold,
+                "escalated_at": it.payload.get("escalated_at"),
+                "link_group": group, "links": links, "suggested_links": suggested[:5],
+            }
+        return out
+
+    def link_inbox(self, item_ids: list[int]) -> list[int]:
+        """Link related or duplicate inbox items (the user's explicit choice). Returns the whole group."""
+        return self.store.link_inbox(item_ids)
+
+    def unlink_inbox(self, item_id: int) -> list[int]:
+        return self.store.unlink_inbox(item_id)
+
+    def _escalate_urgent(self, sch: Schedule) -> list[int]:
+        """Escalate each urgent blocker once: mark it (``payload.escalated_at``, which survives restarts),
+        emit ``inbox_escalated`` and send one notification. An item linked to one already escalated is not
+        escalated again. Returns the items escalated now."""
+        if not self.urgent_threshold():
+            return []
+        triage = self.inbox_triage(sch)
+        fresh = [tr for tr in triage.values() if tr["urgent"] and not tr["escalated_at"]]
+        if not fresh:
+            return []
+        groups = self.store.inbox_link_groups()
+        done_groups = {groups[i.id] for i in self.store.inbox(open_only=False)
+                       if i.id in groups and i.payload.get("escalated_at")}
+        out: list[int] = []
+        for tr in sorted(fresh, key=lambda tr: (-len(tr["downstream"]), tr["item"])):
+            if tr["link_group"] and tr["link_group"] in done_groups:
+                continue
+            item = self.store.update_inbox_payload(tr["item"], escalated_at=time.time())
+            if tr["link_group"]:
+                done_groups.add(tr["link_group"])
+            held = [*tr["blocks"], *tr["downstream"]]
+            self.store.emit("inbox_escalated", {"item": item.id, "blocks": tr["blocks"],
+                                                "downstream": tr["downstream"], "held_estimate": tr["held_estimate"]},
+                            task_id=item.task_id)
+            self.notifier.escalate(str(item.type), item.task_id, item.payload, tr["downstream"] or held)
+            out.append(item.id)
+        return out
 
     async def tick(self) -> list[str]:
         self.refresh()
@@ -482,26 +876,16 @@ class Engine:
         except Exception:
             log.exception("polling pull requests failed")
         started: list[str] = []
-        avoid = bool(self.config.get("scope.avoid_overlap", True))
-        busy = [self.effective_scope(x) for x in (self.store.task(i) for i in self.running) if x]
-        mode = str(self.mode)
-        max_tasks = self.caps(mode)["max_tasks"] if self.mode != Mode.PAUSED else 0
-        counted = self._window_task_ids(mode) if max_tasks else set()
-        for t in self.candidates():
+        sch = self.schedule(for_tick=True)
+        try:
+            self._escalate_urgent(sch)
+        except Exception:  # triage must never stop scheduling
+            log.exception("escalating urgent inbox items failed")
+        for tid in sch.start:
             if self.capacity_reason():
                 break
-            if max_tasks and t.id not in counted and len(counted) >= max_tasks:
-                continue    # task cap reached: only tasks already counted in this window may resume
-            budget = self.budget_for(t)
-            if budget is not None and budget < 0.01:
-                continue
-            mine = self.effective_scope(t)
-            if avoid and mine and any(scopes.overlap(mine, other) for other in busy):
-                continue    # another running task may write the same files; try the next candidate
-            await self.start(t.id)
-            started.append(t.id)
-            busy.append(mine)
-            counted.add(t.id)
+            await self.start(tid)
+            started.append(tid)
         if self._status_dirty:
             self._status_dirty = False
             try:
@@ -1232,7 +1616,81 @@ class Engine:
             await asyncio.to_thread(self._commit_main, paths, message, task_id)
 
     # ==== human responses ======================================================================
-    async def respond(self, item_id: int, response: dict[str, Any]) -> None:
+    def propagation_targets(self, item_id: int, apply_to: list[int]) -> list[Any]:
+        """Validate "answer once, apply to selected items": every id must be an open question in
+        ``item_id``'s link group, and ``item_id`` itself a question. Nothing is chosen for the user:
+        only the ids given are returned. Approvals, permissions, external data and failures never
+        propagate, because each of those is a consequential, per-task decision."""
+        item = self.store.inbox_item(item_id)
+        if item is None or not item.open:
+            raise ValueError("no such open inbox item")
+        ids = sorted({int(i) for i in apply_to} - {item_id})
+        if not ids:
+            return []
+        if item.type != InboxType.QUESTION:
+            raise ValueError("only answers to questions can be applied to other items")
+        linked = {i.id: i for i in self.store.linked_inbox(item_id, open_only=True)}
+        out = []
+        for i in ids:
+            other = linked.get(i)
+            if other is None:
+                raise ValueError(f"inbox item #{i} is not an open item linked with #{item_id}")
+            if other.type != InboxType.QUESTION:
+                raise ValueError(f"inbox item #{i} is not a question; answer it on its own")
+            out.append(other)
+        return out
+
+    def _propagated_response(self, source: Any, target: Any, response: dict[str, Any]) -> dict[str, Any]:
+        """The answer to ``source`` as a response to ``target``: answers carried over to questions with
+        the same wording, and the whole original answer as the user's note, marked as applied."""
+        src_qs = source.payload.get("questions", [])
+        by_text = {" ".join(str(q.get("question", "")).lower().split()): q for q in src_qs}
+        answers: dict[str, Any] = {}
+        for q in target.payload.get("questions", []):
+            sq = by_text.get(" ".join(str(q.get("question", "")).lower().split()))
+            a = answer_of(sq, response) if sq else None
+            if a is not None:
+                answers[q["id"]] = a
+        src_task = self.store.task(source.task_id)
+        label = f"{source.task_id} · {src_task.title}" if src_task else source.task_id
+        note = (f"Answer to linked inbox item #{source.id} ({label}), applied here at the user's choice:\n"
+                + format_answers(src_qs, response))
+        return {"answers": answers, "text": note, "propagated_from": source.id}
+
+    async def respond(self, item_id: int, response: dict[str, Any], apply_to: list[int] | None = None,
+                      standing: str = "") -> dict[str, Any]:
+        """Act on the user's answer to an inbox item. ``apply_to``: open question items linked with it
+        that the user explicitly selected to receive the same answer (each gets its own decision-log
+        entry). ``standing``: text to append to ``context/standing.md`` as standing guidance."""
+        targets = self.propagation_targets(item_id, apply_to or [])
+        source = self.store.inbox_item(item_id)
+        assert source is not None
+        if targets and not (str(response.get("text", "")).strip()
+                            or any(answer_of(q, response) is not None for q in source.payload.get("questions", []))):
+            raise ValueError("nothing to apply: the answer is empty")
+        if standing.strip() and source.type != InboxType.QUESTION:
+            raise ValueError("only answers to questions can be saved as standing guidance")
+        await self._respond_one(item_id, response)
+        applied, skipped = [], []
+        for other in targets:
+            try:
+                await self._respond_one(other.id, self._propagated_response(source, other, response))
+                applied.append(other.id)
+            except ValueError:            # answered meanwhile, e.g. by the session's own timeout
+                skipped.append(other.id)
+        if applied:
+            self.store.emit("inbox_propagated", {"item": item_id, "applied": applied, "skipped": skipped},
+                            task_id=source.task_id)
+        saved = False
+        if standing.strip():
+            t = self.store.task(source.task_id)
+            assert t is not None
+            await self._main_commit_async([ctxmod.append_standing(self.repo, t, standing)],
+                                          f"workgang: standing guidance from {t.id}")
+            saved = True
+        return {"ok": True, "applied": applied, "skipped": skipped, "standing": saved}
+
+    async def _respond_one(self, item_id: int, response: dict[str, Any]) -> None:
         item = self.store.inbox_item(item_id)
         if item is None or not item.open:
             raise ValueError("no such open inbox item")
@@ -1474,26 +1932,31 @@ class Engine:
         tasks = self.store.tasks()
         by_id = {t.id: t for t in tasks}
         cp = dag.critical_path_lengths(tasks)
+        down = dag.downstream_counts(tasks)
         plans = self.store.plans()
         goals = []
         for g in self.store.goals():
             gtasks = [t for t in tasks if any(p.id == t.plan_id and p.goal_id == g.id for p in plans)]
             goals.append({**g.to_dict(), "progress": dag.progress(gtasks)})
         live_tasks = {i.task_id for i in self.store.inbox() if i.payload.get("live") and i.id in self.live_waits}
+        sch = self.schedule()
         out_tasks = []
         for t in tasks:
             d = t.to_dict()
             d["critical_path"] = cp.get(t.id, 0)
+            d["unblocks"] = down.get(t.id, 0)
             d["blocked_by_rejected"] = dag.blocked_by_rejection(t, by_id)
             d["is_running"] = t.id in self.running
             d["live_question"] = t.id in live_tasks
             d["effective_scope"] = self.effective_scope(t)
             d["scope_inherited"] = bool(d["effective_scope"]) and not t.scope
             d["effective_model"], d["effective_effort"] = self.model_for(t)
+            d["schedule_reason"] = sch.reasons.get(t.id)
             out_tasks.append(d)
         return {
             "repo": str(self.repo), "mode": str(self.mode), "max_parallel": self.max_parallel,
-            "running": sorted(self.running), "capacity": self.capacity_reason(),
+            "running": sorted(self.running), "capacity": sch.capacity,
+            "reason_rules": REASON_RULES,
             "paused_until": self.paused_until, "spend_today": self.store.spend_today(),
             "spend_total": self.store.spend_total(), "warnings": self.warnings,
             "handoff_context_tokens": int(self.config.get("context.handoff_context_tokens", 0) or 0),
@@ -1553,7 +2016,9 @@ class Engine:
         t = self.store.task(task_id)
         if t is None:
             raise KeyError(task_id)
-        return {"task": t.to_dict(), "events": self.store.events(task_id),
+        reason = self.schedule_reason(task_id)
+        return {"task": {**t.to_dict(), "schedule_reason": reason}, "schedule_reason": reason,
+                "events": self.store.events(task_id),
                 "inbox": [i.to_dict() for i in self.store.inbox(open_only=False, task_id=task_id)],
                 "comments": self.store.comments(task_id),
                 "worktree": str(self.git.worktree_path(task_id)) if self.git.worktree_exists(task_id) else None,
@@ -1571,6 +2036,14 @@ class Engine:
             if p.is_file() and str(p).startswith(str(base.resolve())):
                 return p.read_text(encoding="utf-8", errors="replace")
         raise FileNotFoundError(path)
+
+
+def _item_words(item: Any) -> set[str]:
+    """Content words of an inbox item (its questions, summary, command or reason), for duplicate suggestions."""
+    p = item.payload or {}
+    parts = [str(q.get("question", "")) for q in p.get("questions") or [] if isinstance(q, dict)]
+    parts += [str(p.get(k) or "") for k in ("summary", "describe", "reason", "body", "path")]
+    return {w for w in re.findall(r"[a-z0-9_./-]{3,}", " ".join(parts).lower()) if w not in _STOPWORDS}
 
 
 def _run_label(bridge: Bridge, result: Any) -> str:
