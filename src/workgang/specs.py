@@ -17,6 +17,7 @@ read; ``workgang upgrade`` (see :mod:`workgang.upgrade`) rewrites them. Files ne
 """
 from __future__ import annotations
 
+import datetime as _dt
 import re
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,41 @@ def check_readable(meta: dict[str, Any], where: str) -> int:
 def too_new_message(where: str, value: int) -> str:
     return (f"{where} uses .workgang/ schema {value}, but this Workgang understands schema "
             f"{SCHEMA_VERSION} at most. Upgrade Workgang (pip install -U workgang) to work on this project.")
+
+
+def normalise_deadline(value: Any) -> str:
+    """A task deadline as stored: ``""`` (none), ``YYYY-MM-DD`` or an ISO date-time. Raises ValueError.
+
+    YAML reads an unquoted ``2027-01-31`` as a date, so date and datetime objects are accepted too.
+    """
+    if value is None or value == "":
+        return ""
+    if isinstance(value, _dt.datetime):
+        text = value.isoformat(timespec="minutes" if not value.second else "seconds")
+    elif isinstance(value, _dt.date):
+        text = value.isoformat()
+    else:
+        text = str(value).strip()
+    if text and deadline_ts(text) is None:
+        raise ValueError(f"deadline must be an ISO date (2027-01-31) or date-time (2027-01-31T17:00), not {value!r}")
+    return text
+
+
+def deadline_ts(text: str) -> float | None:
+    """The moment a deadline passes, as a timestamp; None when there is none or it does not parse.
+
+    A bare date is due at the end of that day (local time); a date-time without a zone is local time.
+    """
+    text = (text or "").strip()
+    if not text:
+        return None
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            day = _dt.date.fromisoformat(text)
+            return _dt.datetime.combine(day + _dt.timedelta(days=1), _dt.time()).timestamp()
+        return _dt.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
 
 
 def parse(text: str) -> tuple[dict[str, Any], str]:
@@ -124,7 +160,7 @@ def write_task(repo: Path, t: Task) -> Path:
         meta["estimate"] = t.estimate
     if t.scope:
         meta["scope"] = list(t.scope)
-    for k in ("model", "effort", "agent"):
+    for k in ("model", "effort", "agent", "deadline"):
         if getattr(t, k):
             meta[k] = getattr(t, k)
     body = t.body.strip()
@@ -170,6 +206,10 @@ def load_all(repo: Path) -> tuple[list[Goal], list[Plan], list[Task]]:
             kind = Kind(str(meta.get("kind", "build")))
         except ValueError:
             kind = Kind.BUILD
+        try:
+            deadline = normalise_deadline(meta.get("deadline"))
+        except ValueError:
+            deadline = str(meta.get("deadline"))  # kept as written; the scheduler ignores it, sync warns
         deps = meta.get("depends_on") or []
         if isinstance(deps, str):
             deps = [d.strip() for d in deps.split(",") if d.strip()]
@@ -179,7 +219,7 @@ def load_all(repo: Path) -> tuple[list[Goal], list[Plan], list[Task]]:
                           estimate=float(meta.get("estimate", 1.0) or 1.0), outcome=outcome,
                           scope=normalise_patterns(meta.get("scope")),
                           model=str(meta.get("model") or ""), effort=str(meta.get("effort") or ""),
-                          agent=str(meta.get("agent") or "")))
+                          agent=str(meta.get("agent") or ""), deadline=deadline))
     return goals, plans, tasks
 
 

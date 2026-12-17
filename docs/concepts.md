@@ -36,7 +36,19 @@ Each of these files records its format version as `schema:` in its front matter 
 - **Unattended:** only `build` and `plan` tasks start. Anything that needs you parks as `needs_input` and frees its slot.
 - **Paused:** nothing new starts.
 
-Within a mode, tasks are ordered by plan priority, then task priority, then critical-path length (the longest remaining chain of dependants), then age.
+Within a mode, ready tasks are ordered by:
+
+1. plan priority, then task priority;
+2. an overdue `deadline` first (earliest deadline first), within the same priority;
+3. critical-path length (the longest remaining chain of dependants);
+4. how much unfinished work waits on the task (its downstream count), so tasks that unblock the most go first;
+5. age.
+
+A task's `deadline` is optional front matter: an ISO date (`deadline: 2027-01-31`, due at the end of that day) or date-time (`2027-01-31T17:00`, local time unless it names a zone). A deadline that has not passed yet changes nothing.
+
+With `limits.reserve_for_unblockers = true` (or a number of slots), one slot is kept for a short task (estimate 1 or less) that other unfinished tasks wait on: when such a task is ready, a bigger task that would take the last free slot waits instead (reason `reserved_slot`). The reserve never takes the only slot, and a running unblocker already fills it.
+
+Every task that is not running says why, and when tasks compete for slots the reason names the ranking rule that decided (`ranked_by` in its detail: `plan_priority`, `priority`, `deadline`, `critical_path`, `unblocks`, `age`, or `human_first` in attended mode).
 
 ## The merge gate
 

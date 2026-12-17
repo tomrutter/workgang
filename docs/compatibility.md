@@ -24,7 +24,7 @@ A file without `schema` is **schema 0**, the format Workgang 0.1.0 wrote.
 | Schema | Written by | Changes |
 |---|---|---|
 | 0 | 0.1.0 | The first format (no `schema` key). |
-| 1 | releases after 0.1.0 | Records `schema` in every file; otherwise the same as 0. |
+| 1 | releases after 0.1.0 | Records `schema` in every file. Task files may carry an optional `deadline`. |
 
 The runtime database, `.workgang/state.db`, is gitignored and records its level in SQLite's `user_version`.
 

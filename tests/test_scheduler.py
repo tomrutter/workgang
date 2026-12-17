@@ -1,12 +1,14 @@
 """Scheduling order and the machine-readable reason every non-running task carries (Engine.schedule)."""
 import argparse
+import re
 import time
 
 import pytest
 from conftest import run
 
 from workgang import cli
-from workgang.engine import REASON_RULES, sched_reason
+from workgang import specs
+from workgang.engine import RANK_RULES, REASON_RULES, sched_reason
 from workgang.models import InboxType, Kind, Mode, Status
 
 
@@ -85,6 +87,145 @@ def test_schedule_starts_in_candidate_order_and_tick_follows_it(engine):
         await engine.shutdown()
 
     run(go())
+
+
+def test_downstream_count_breaks_critical_path_ties(engine):
+    p = plan_of(engine)
+    few = engine.create_task(p.id, "Unblocks one", "build")
+    many = engine.create_task(p.id, "Unblocks three", "build")
+    engine.create_task(p.id, "After few", "build", depends_on=[few.id])
+    for i in range(3):
+        engine.create_task(p.id, f"After many {i}", "build", depends_on=[many.id])
+    engine.refresh()
+    # same critical path (2), but three unfinished tasks wait on `many`
+    assert order(engine) == [many.id, few.id]
+    assert {t["id"]: t["unblocks"] for t in engine.snapshot()["tasks"]}[many.id] == 3
+    engine.set_max_parallel(1)
+    sch = engine.schedule()
+    r = sch.reasons[many.id]
+    assert r["detail"]["ranked_by"] == "unblocks" and r["detail"]["ranked_against"] == few.id
+    assert RANK_RULES["unblocks"] in r["text"]
+    q = sch.reasons[few.id]
+    assert q["rule"] == "concurrency_limit" and q["detail"]["ranked_by"] == "unblocks"
+    assert q["detail"]["ranked_against"] == many.id
+
+
+def test_downstream_count_ignores_finished_and_counts_transitively(engine):
+    from workgang import dag
+    p = plan_of(engine)
+    a = engine.create_task(p.id, "A", "build")
+    b = engine.create_task(p.id, "B", "build", depends_on=[a.id])
+    c = engine.create_task(p.id, "C", "build", depends_on=[b.id])
+    d = engine.create_task(p.id, "D", "build", depends_on=[a.id, b.id])
+    assert dag.downstream_counts(engine.store.tasks())[a.id] == 3
+    engine.store.update_task(c.id, status=Status.CANCELLED)
+    counts = dag.downstream_counts(engine.store.tasks())
+    assert counts[a.id] == 2 and counts[b.id] == 1 and counts[d.id] == 0
+
+
+def test_overdue_deadline_ranks_first_within_a_priority(engine):
+    p = plan_of(engine)
+    long = engine.create_task(p.id, "Long chain", "build")
+    engine.create_task(p.id, "After long", "build", depends_on=[long.id], estimate=5)
+    later = engine.create_task(p.id, "Overdue later", "build", deadline="2020-06-01T12:00")
+    sooner = engine.create_task(p.id, "Overdue sooner", "build", deadline="2020-01-01")
+    future = engine.create_task(p.id, "Not yet due", "build", deadline="2999-01-01")
+    urgent = engine.create_task(p.id, "Higher priority", "build", priority=1)
+    engine.refresh()
+    # priority still wins; within a priority overdue first (earliest deadline first); a future deadline
+    # changes nothing
+    assert order(engine) == [urgent.id, sooner.id, later.id, long.id, future.id]
+    engine.set_max_parallel(2)
+    sch = engine.schedule()
+    assert sch.start == [urgent.id, sooner.id]
+    assert sch.reasons[urgent.id]["detail"]["ranked_by"] == "priority"
+    assert sch.reasons[sooner.id]["detail"]["ranked_by"] == "deadline"
+    assert "overdue" in sch.reasons[sooner.id]["text"]
+    assert sch.reasons[later.id]["detail"]["ranked_by"] == "deadline"
+    assert sch.reasons[long.id]["detail"]["ranked_by"] == "deadline"
+
+
+def test_deadline_is_validated_written_and_read_back(engine, repo):
+    import datetime
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Due", "build", deadline=datetime.date(2027, 1, 31))
+    assert t.deadline == "2027-01-31"
+    text = specs.task_path(repo, p.id, t.id).read_text(encoding="utf-8")
+    assert "deadline: '2027-01-31'" in text
+    t = engine.edit_task(t.id, deadline="2027-02-01T17:30")
+    assert engine.store.task(t.id).deadline == "2027-02-01T17:30"
+    with pytest.raises(ValueError):
+        engine.edit_task(t.id, deadline="next week")
+    # an unquoted YAML date in a hand-edited file loads as the same string
+    path = specs.task_path(repo, p.id, t.id)
+    text = path.read_text(encoding="utf-8")
+    assert "2027-02-01T17:30" in text
+    path.write_text(re.sub(r"deadline: .*", "deadline: 2027-03-01", text), encoding="utf-8")
+    assert [x.deadline for x in specs.load_all(repo)[2] if x.id == t.id] == ["2027-03-01"]
+    # a bare date is due at the end of that day
+    assert specs.deadline_ts("2027-03-01") == specs.deadline_ts("2027-03-02T00:00")
+    engine.edit_task(t.id, deadline="")
+    assert "deadline" not in path.read_text(encoding="utf-8")
+
+
+def test_reserved_slot_for_unblockers(engine):
+    p = plan_of(engine)
+    big1 = engine.create_task(p.id, "Big 1", "build", priority=2, estimate=3)
+    big2 = engine.create_task(p.id, "Big 2", "build", priority=1, estimate=3)
+    quick = engine.create_task(p.id, "Quick unblocker", "build", estimate=0.5)
+    engine.create_task(p.id, "Waits on quick", "build", depends_on=[quick.id])
+    engine.set_max_parallel(2)
+    engine.refresh()
+    assert engine.schedule().start == [big1.id, big2.id]       # off by default
+    engine.config.data["limits"]["reserve_for_unblockers"] = True
+    sch = engine.schedule()
+    assert sch.start == [big1.id, quick.id]
+    r = sch.reasons[big2.id]
+    assert r["rule"] == "reserved_slot" and r["tasks"] == [quick.id]
+    assert "reserve_for_unblockers" in r["text"]
+    s = sch.reasons[quick.id]
+    assert s["rule"] == "starting" and s["detail"]["reserved"] is True and "reserved" in s["text"]
+    assert "ranked_by" not in s["detail"]
+    # a running unblocker already fills the reserve
+    mark_running(engine, quick.id)
+    sch = engine.schedule()
+    assert sch.start == [big1.id] and sch.reasons[big2.id]["rule"] == "concurrency_limit"
+
+
+def test_reserve_needs_a_waiting_unblocker_and_leaves_one_general_slot(engine):
+    p = plan_of(engine)
+    a = engine.create_task(p.id, "A", "build", priority=1)
+    b = engine.create_task(p.id, "B", "build")
+    long_unblocker = engine.create_task(p.id, "Long", "build", estimate=4)
+    engine.create_task(p.id, "After long", "build", depends_on=[long_unblocker.id])
+    engine.config.data["limits"]["reserve_for_unblockers"] = 1
+    engine.set_max_parallel(3)
+    engine.refresh()
+    # the only task with dependants is not short, so nothing is held back
+    assert engine.schedule().start == [a.id, long_unblocker.id, b.id]
+    engine.set_max_parallel(1)
+    assert engine.reserved_slots() == 0
+    engine.set_max_parallel(4)
+    engine.config.data["limits"]["reserve_for_unblockers"] = 9
+    assert engine.reserved_slots() == 3
+
+
+def test_reserved_slot_tick_starts_the_unblocker(engine):
+    p = plan_of(engine)
+    big1 = engine.create_task(p.id, "Big 1", "build", priority=2, estimate=3, body="fake: done")
+    big2 = engine.create_task(p.id, "Big 2", "build", priority=1, estimate=3, body="fake: done")
+    quick = engine.create_task(p.id, "Quick", "build", estimate=0.5, body="fake: done")
+    engine.create_task(p.id, "After quick", "build", depends_on=[quick.id])
+    engine.config.data["limits"]["reserve_for_unblockers"] = True
+    engine.set_max_parallel(2)
+
+    async def go():
+        started = await engine.tick()
+        assert started == [big1.id, quick.id]
+        await engine.shutdown()
+
+    run(go())
+    assert big2.id not in engine.running
 
 
 # ---- one test per reason --------------------------------------------------------------------------
@@ -282,7 +423,7 @@ def test_lifecycle_states(engine):
 
 def test_every_rule_is_covered():
     covered = {"starting", "blocked_by", "scope_overlap", "concurrency_limit", "needs_human", "waiting_external",
-               "draft", "mode_kind", "cap_reached", "budget_reached", "paused", "usage_limit", "auth",
+               "draft", "mode_kind", "cap_reached", "reserved_slot", "budget_reached", "paused", "usage_limit", "auth",
                "not_on_main", "taken_over", "merging", "pr_open", "error", "finished"}
     assert covered == set(REASON_RULES)
 

@@ -36,6 +36,7 @@ REASON_RULES: dict[str, str] = {
     "blocked_by": "Blocked",                   # dependencies not done (tasks = the unfinished ones)
     "scope_overlap": "Scope overlap",          # a running/starting task may write the same files
     "concurrency_limit": "Concurrency limit",  # all max_parallel slots are taken
+    "reserved_slot": "Slot reserved",          # the free slot is kept for a short task that unblocks others
     "needs_human": "Needs you",                # an open question, review or permission (inbox = items)
     "waiting_external": "Waiting for data",    # an external task waiting to be resolved by hand
     "draft": "Draft",                          # proposed by a planner, waiting for plan approval
@@ -52,6 +53,31 @@ REASON_RULES: dict[str, str] = {
     "error": "Error",                          # failed; needs a retry or another action
     "finished": "Finished",                    # done, rejected or cancelled
 }
+
+
+# Ranking rules, in the order candidates() applies them. A starting task's reason names the rule that put
+# it ahead of the first task left waiting for a slot (detail ``ranked_by``/``ranked_against``), and a
+# task waiting for a slot names the rule that put the last starter ahead of it.
+RANK_RULES: dict[str, str] = {
+    "human_first": "needs you, and attended mode runs those first",
+    "plan_priority": "higher plan priority",
+    "priority": "higher task priority",
+    "deadline": "overdue deadline",
+    "critical_path": "longer remaining critical path",
+    "unblocks": "more unfinished work waits on it",
+    "age": "created earlier",
+}
+# A task this short (estimate) with unfinished work waiting on it may use a slot reserved by
+# ``limits.reserve_for_unblockers``.
+UNBLOCKER_MAX_ESTIMATE = 1.0
+
+
+def deciding_rule(ahead: tuple[Any, ...], behind: tuple[Any, ...]) -> str:
+    """The RANK_RULES name of the first rank-key component that tells two candidates apart."""
+    for name, a, b in zip(RANK_RULES, ahead, behind):
+        if a != b:
+            return name
+    return "age"
 
 
 def sched_reason(rule: str, text: str, tasks: list[str] | None = None, inbox: list[int] | None = None,
@@ -162,10 +188,13 @@ class Engine:
                 self.store.insert_task(t)
             else:
                 changes = {k: getattr(t, k) for k in ("title", "body", "depends_on", "priority", "estimate", "kind",
-                                                      "scope", "model", "effort", "agent")
+                                                      "scope", "model", "effort", "agent", "deadline")
                            if getattr(cur, k) != getattr(t, k)}
                 if changes:
                     self.store.update_task(t.id, **changes)
+        for t in tasks:
+            if t.deadline and specs.deadline_ts(t.deadline) is None:
+                self.warnings.append(f"task {t.id}: deadline {t.deadline!r} is not an ISO date or date-time; ignored")
         try:
             dag.validate(self.store.tasks())
         except ValueError as e:
@@ -428,22 +457,24 @@ class Engine:
     def _new_task(self, plan_id: str, title: str, kind: Kind | str, body: str = "",
                   depends_on: list[str] | None = None, estimate: float = 1.0, priority: int = 0,
                   status: Status = Status.BLOCKED, scope: list[str] | None = None, model: str = "",
-                  effort: str = "", agent: str = "") -> Task:
+                  effort: str = "", agent: str = "", deadline: Any = "") -> Task:
         _check_model_fields({"effort": effort, "agent": agent}, self.config)
+        deadline = specs.normalise_deadline(deadline)
         t = Task(id=self.store.next_id("T"), plan_id=plan_id, title=title, kind=Kind(kind), status=status,
                  body=body, depends_on=list(depends_on or []), estimate=estimate, priority=priority,
                  scope=scopes.normalise_patterns(scope), model=model.strip(), effort=effort.strip(),
-                 agent=agent.strip())
+                 agent=agent.strip(), deadline=deadline)
         dag.validate([*self.store.tasks(), t])
         return self.store.insert_task(t)
 
     def create_task(self, plan_id: str, title: str, kind: Kind | str, body: str = "",
                     depends_on: list[str] | None = None, estimate: float = 1.0, priority: int = 0,
-                    scope: list[str] | None = None, model: str = "", effort: str = "", agent: str = "") -> Task:
+                    scope: list[str] | None = None, model: str = "", effort: str = "", agent: str = "",
+                    deadline: Any = "") -> Task:
         if self.store.plan(plan_id) is None:
             raise ValueError(f"unknown plan {plan_id}")
         t = self._new_task(plan_id, title, kind, body, depends_on, estimate, priority, scope=scope, model=model,
-                           effort=effort, agent=agent)
+                           effort=effort, agent=agent, deadline=deadline)
         self._commit_main([specs.write_task(self.repo, t)], f"workgang: add task {t.id} {title}")
         self.poke()
         return t
@@ -451,8 +482,10 @@ class Engine:
     def edit_task(self, task_id: str, **fields: Any) -> Task:
         allowed = {k: v for k, v in fields.items()
                    if k in ("title", "body", "depends_on", "estimate", "priority", "kind", "scope", "model",
-                            "effort", "agent")}
+                            "effort", "agent", "deadline")}
         _check_model_fields(allowed, self.config)
+        if "deadline" in allowed:
+            allowed["deadline"] = specs.normalise_deadline(allowed["deadline"])
         if "scope" in allowed:
             allowed["scope"] = scopes.normalise_patterns(allowed["scope"])
         t = self.store.task(task_id)
@@ -492,11 +525,19 @@ class Engine:
                 self.store.add_inbox(t.id, InboxType.EXTERNAL, {"title": t.title, "body": t.body})
 
     def candidates(self) -> list[Task]:
+        return self._ranked()[0]
+
+    def _ranked(self) -> tuple[list[Task], dict[str, tuple[Any, ...]], dict[str, int]]:
+        """Ready candidates in start order, their rank keys (one component per RANK_RULES entry) and
+        downstream counts. Order: human tasks first (attended), plan priority, task priority, overdue
+        deadline (earliest first), critical path, downstream count, age."""
         mode = self.mode
         if mode == Mode.PAUSED:
-            return []
+            return [], {}, {}
         tasks = self.store.tasks()
         cp = dag.critical_path_lengths(tasks)
+        down = dag.downstream_counts(tasks)
+        now = time.time()
         plan_pri = {p.id: p.priority for p in self.store.plans()}
         ready = [t for t in tasks if t.status == Status.READY and t.id not in self.running and not t.taken_over
                  and t.kind != Kind.EXTERNAL]
@@ -506,9 +547,22 @@ class Engine:
 
         def key(t: Task) -> tuple[Any, ...]:
             human = 1 if (attended and t.kind in HUMAN_KINDS) else 0
-            return (-human, -plan_pri.get(t.plan_id, 0), -t.priority, -cp.get(t.id, 0.0), t.created_at)
+            due = specs.deadline_ts(t.deadline)
+            overdue = (0, due) if due is not None and due <= now else (1, 0.0)
+            return ((-human,), (-plan_pri.get(t.plan_id, 0),), (-t.priority,), overdue, (-cp.get(t.id, 0.0),),
+                    (-down.get(t.id, 0),), (t.created_at, specs.numeric_suffix(t.id)))
 
-        return sorted(ready, key=key)
+        keys = {t.id: key(t) for t in ready}
+        return sorted(ready, key=lambda t: keys[t.id]), keys, down
+
+    def reserved_slots(self) -> int:
+        """Slots ``limits.reserve_for_unblockers`` keeps for unblockers (true = 1); always leaves one general slot."""
+        raw = self.config.get("limits.reserve_for_unblockers", False)
+        try:
+            n = int(raw or 0)
+        except (TypeError, ValueError):
+            n = 0
+        return max(0, min(n, self.max_parallel - 1))
 
     def auth_problem(self) -> str | None:
         if self.config.get("claude.runner", "claude") != "claude":
@@ -613,7 +667,7 @@ class Engine:
                 if t.kind not in UNATTENDED_KINDS:
                     sch.reasons[t.id] = sched_reason("mode_kind", f"unattended mode does not start {t.kind} tasks",
                                                      mode=str(mode), kind=str(t.kind))
-        cands = self.candidates()
+        cands, keys, down = self._ranked()
         if mode == Mode.PAUSED:
             for t in ready:
                 sch.reasons[t.id] = sched_reason("paused", "scheduling is paused")
@@ -622,6 +676,32 @@ class Engine:
         busy: list[tuple[str, list[str]]] = [(i, self.effective_scope(by_id[i])) for i in running if i in by_id]
         max_tasks = self.caps(str(mode))["max_tasks"]
         counted = self._window_task_ids(str(mode)) if max_tasks else set()
+        def unblocker(t: Task) -> bool:
+            return t.estimate <= UNBLOCKER_MAX_ESTIMATE and down.get(t.id, 0) > 0
+
+        def hold(t: Task, pos: int) -> dict[str, Any] | None:
+            """Why ``t`` may not start in a free slot (cap, budget, scope), or None."""
+            if max_tasks and t.id not in counted and len(counted) >= max_tasks:
+                return sched_reason(
+                    "cap_reached", f"{mode} task cap reached ({len(counted)} of {max_tasks} tasks)",
+                    cap="mode_tasks", limit=max_tasks, mode=str(mode), queue_position=pos)
+            budget = self.budget_for(t)
+            if budget is not None and budget < 0.01:
+                return sched_reason("budget_reached", "no spending budget left for its next session",
+                                    budget_usd=budget, queue_position=pos)
+            mine = self.effective_scope(t)
+            clash = [i for i, other in busy if mine and other and scopes.overlap(mine, other)] if avoid else []
+            if clash:
+                return sched_reason("scope_overlap", f"write scope overlaps {', '.join(clash)}",
+                                    tasks=clash, queue_position=pos)
+            return None
+
+        # slots still kept for unblockers: the reserve, less the unblockers already running
+        need = self.reserved_slots()
+        if need:
+            need -= sum(1 for i in running if i in by_id and unblocker(by_id[i]))
+        held_for_reserve = False
+        reserved_starts: set[str] = set()
         for pos, t in enumerate(cands, 1):
             if block:
                 sch.reasons[t.id] = {**block, "detail": {**block["detail"], "queue_position": pos}}
@@ -632,27 +712,58 @@ class Engine:
                     "concurrency_limit", f"all {self.max_parallel} session slots are busy (#{pos} in the queue)",
                     tasks=[*running, *sch.start], limit=self.max_parallel, queue_position=pos)
                 continue
-            if max_tasks and t.id not in counted and len(counted) >= max_tasks:
-                sch.reasons[t.id] = sched_reason(
-                    "cap_reached", f"{mode} task cap reached ({len(counted)} of {max_tasks} tasks)",
-                    cap="mode_tasks", limit=max_tasks, mode=str(mode), queue_position=pos)
-                continue
-            budget = self.budget_for(t)
-            if budget is not None and budget < 0.01:
-                sch.reasons[t.id] = sched_reason("budget_reached", "no spending budget left for its next session",
-                                                 budget_usd=budget, queue_position=pos)
-                continue
-            mine = self.effective_scope(t)
-            clash = [i for i, other in busy if mine and other and scopes.overlap(mine, other)] if avoid else []
-            if clash:
-                sch.reasons[t.id] = sched_reason("scope_overlap", f"write scope overlaps {', '.join(clash)}",
-                                                 tasks=clash, queue_position=pos)
+            if need > 0 and self.max_parallel - used <= need and not unblocker(t):
+                waiting = [u.id for u in cands[pos:] if unblocker(u) and hold(u, pos) is None][:need]
+                if waiting:
+                    held_for_reserve = True
+                    sch.reasons[t.id] = sched_reason(
+                        "reserved_slot", "the free slot is reserved for a short task that unblocks others "
+                        f"({', '.join(waiting)}; limits.reserve_for_unblockers)",
+                        tasks=waiting, reserved=self.reserved_slots(), queue_position=pos)
+                    continue
+            if (r := hold(t, pos)) is not None:
+                sch.reasons[t.id] = r
                 continue
             sch.start.append(t.id)
-            busy.append((t.id, mine))
+            busy.append((t.id, self.effective_scope(t)))
             counted.add(t.id)
-            sch.reasons[t.id] = sched_reason("starting", "starts on the next scheduler pass", queue_position=pos)
+            if unblocker(t):
+                need -= 1
+            if held_for_reserve:
+                reserved_starts.add(t.id)
+                sch.reasons[t.id] = sched_reason(
+                    "starting", "starts on the next scheduler pass, in the slot reserved for unblockers "
+                    f"({down.get(t.id, 0)} unfinished tasks wait on it)", queue_position=pos, reserved=True,
+                    unblocks=down.get(t.id, 0))
+            else:
+                sch.reasons[t.id] = sched_reason("starting", "starts on the next scheduler pass",
+                                                 queue_position=pos)
+        self._explain_ranking(sch, keys, reserved_starts)
         return sch
+
+    @staticmethod
+    def _explain_ranking(sch: Schedule, keys: dict[str, tuple[Any, ...]], reserved: set[str]) -> None:
+        """Name the ranking rule that decided who got the slots: each ranked starter versus the first task
+        left waiting for a slot, and each task waiting for a slot versus the last ranked starter."""
+        waiting = [i for i in keys if sch.reasons.get(i, {}).get("rule") in ("concurrency_limit", "reserved_slot")]
+        waiting.sort(key=lambda i: keys[i])
+        ranked = [i for i in sch.start if i not in reserved]
+        if waiting:
+            first = waiting[0]
+            for i in ranked:
+                rule = deciding_rule(keys[i], keys[first])
+                r = sch.reasons[i]
+                r["text"] += f"; ahead of {first}: {RANK_RULES[rule]}"
+                r["detail"].update(ranked_by=rule, ranked_against=first)
+        if ranked:
+            last = ranked[-1]
+            for i in waiting:
+                r = sch.reasons[i]
+                if r["rule"] != "concurrency_limit":
+                    continue
+                rule = deciding_rule(keys[last], keys[i])
+                r["text"] += f"; {last} goes first: {RANK_RULES[rule]}"
+                r["detail"].update(ranked_by=rule, ranked_against=last)
 
     def schedule_reason(self, task_id: str) -> dict[str, Any] | None:
         return self.schedule().reasons.get(task_id)
@@ -1641,6 +1752,7 @@ class Engine:
         tasks = self.store.tasks()
         by_id = {t.id: t for t in tasks}
         cp = dag.critical_path_lengths(tasks)
+        down = dag.downstream_counts(tasks)
         plans = self.store.plans()
         goals = []
         for g in self.store.goals():
@@ -1652,6 +1764,7 @@ class Engine:
         for t in tasks:
             d = t.to_dict()
             d["critical_path"] = cp.get(t.id, 0)
+            d["unblocks"] = down.get(t.id, 0)
             d["blocked_by_rejected"] = dag.blocked_by_rejection(t, by_id)
             d["is_running"] = t.id in self.running
             d["live_question"] = t.id in live_tasks

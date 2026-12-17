@@ -55,12 +55,13 @@ CREATE INDEX IF NOT EXISTS commits_landed ON commits(landed_at);
 
 TASK_COLS = ["id", "plan_id", "title", "kind", "status", "body", "depends_on", "priority", "estimate",
              "session_id", "outcome", "fix_attempts", "cost_usd", "error", "taken_over",
-             "pending_message", "created_at", "updated_at", "context_tokens", "handoffs", "scope", "model", "effort", "agent", "tier", "pr_number", "pr_url"]
+             "pending_message", "created_at", "updated_at", "context_tokens", "handoffs", "scope", "model", "effort", "agent", "tier", "pr_number", "pr_url", "deadline"]
 
 # columns added after the first release: (name, DDL) applied with ALTER TABLE when missing
 MIGRATIONS = [("context_tokens", "INTEGER DEFAULT 0"), ("handoffs", "INTEGER DEFAULT 0"), ("scope", "TEXT DEFAULT '[]'"),
               ("model", "TEXT DEFAULT ''"), ("effort", "TEXT DEFAULT ''"), ("agent", "TEXT DEFAULT ''"),
-              ("tier", "INTEGER DEFAULT 0"), ("pr_number", "INTEGER DEFAULT 0"), ("pr_url", "TEXT DEFAULT ''")]
+              ("tier", "INTEGER DEFAULT 0"), ("pr_number", "INTEGER DEFAULT 0"), ("pr_url", "TEXT DEFAULT ''"),
+              ("deadline", "TEXT DEFAULT ''")]
 PLAN_MIGRATIONS = [("scope", "TEXT DEFAULT '[]'")]
 RUN_MIGRATIONS = [("model", "TEXT DEFAULT ''")]
 
@@ -76,6 +77,7 @@ def _row_to_task(r: sqlite3.Row) -> Task:
         context_tokens=r["context_tokens"] or 0, handoffs=r["handoffs"] or 0,
         scope=json.loads(r["scope"] or "[]"), model=r["model"] or "", effort=r["effort"] or "",
         agent=r["agent"] or "", tier=r["tier"] or 0, pr_number=r["pr_number"] or 0, pr_url=r["pr_url"] or "",
+        deadline=r["deadline"] or "",
     )
 
 

@@ -34,7 +34,7 @@ extra = ["Bash(cargo test*)", "Bash(dotnet test*)"]
 | `[git]` | Main branch name, worktree location, optional push after each merge, `land = "merge"` or `"pr"` |
 | `[gate]` | Merge-gate commands, timeouts, fix attempts, the optional `reviewer`, and [`[[gate.scoped]]`](write-scopes.md#per-package-gate-checks) per-package checks |
 | `[scope]` | Paths every task may write, and whether overlapping scopes may run together |
-| `[limits]` | Concurrency, watchdogs and USD caps |
+| `[limits]` | Concurrency, watchdogs and USD caps; `reserve_for_unblockers` keeps a slot for short tasks that unblock others (see [Concepts](concepts.md#modes)) |
 | `[caps.attended]`, `[caps.unattended]` | Starting caps per mode; see [Ledger and caps](ledger-and-caps.md) |
 | `[claude]` | Authentication, model, path to the `claude` CLI |
 | `[permissions.<kind>]` | `extra` patterns appended to a task kind's allowlist |
