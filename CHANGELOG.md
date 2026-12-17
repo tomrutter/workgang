@@ -17,6 +17,7 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 
 ### Changed
 
+- The README, the documentation home page and the PyPI description now lead with what Workgang guarantees today (persistent plans, scoped execution, human decisions in one inbox, a merge gate in front of main) instead of running sessions in parallel, and list what is still on the roadmap (evidence-based acceptance checks, integration validation, crash-safe merges, security profiles), linking to [Production readiness](https://tomrutter.github.io/workgang/production-readiness/).
 - A new [Production readiness](https://tomrutter.github.io/workgang/production-readiness/) page gives the status of crash recovery, git idempotency, database migration and backup, worktree cleanup, secret handling, sandboxing, network restrictions, rate limits, CI and pull-request recovery, platforms, upgrade compatibility, and data export and deletion: not started, partial or done, with the tests and docs behind each and the planned task that will change it.
 - The documentation now says plainly that write scopes are change governance, not a sandbox: they check the branch's diff at the merge gate and send out-of-scope Edit-tool writes to the inbox, but don't stop reads, network calls, writes outside the worktree through shell commands, or other side effects. `SECURITY.md` has a new threat-model section. See [Write scopes](https://tomrutter.github.io/workgang/write-scopes/#what-a-write-scope-doesnt-do).
 

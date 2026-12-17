@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "workgang"
 version = "0.1.0"
-description = "Orchestrate Claude Code sessions over a DAG of plans and tasks, with a live local web GUI."
+description = "A controlled, reviewable workflow for Claude Code sessions: approved plans, one worktree per task, your decisions in one inbox, and a merge gate that runs your checks."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]

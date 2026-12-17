@@ -1,6 +1,6 @@
 ---
 title: Workgang
-description: Many Claude Code sessions. One inbox. Nothing merges without your tests.
+description: A controlled, reviewable workflow for Claude Code sessions. Plans you approve, one inbox for your decisions, and a merge gate that runs your checks.
 hide:
   - navigation
   - toc
@@ -11,11 +11,11 @@ hide:
 
 <div class="wg-hero__copy" markdown>
 
-<p class="wg-kicker"><span class="wg-lamp wg-lamp--amber"></span>Open source orchestrator for Claude Code</p>
+<p class="wg-kicker"><span class="wg-lamp wg-lamp--amber"></span>Open source workflow for Claude Code sessions</p>
 
-# Many Claude Code sessions. One inbox. Nothing merges without your tests. { .wg-title }
+# Plans you approve. Decisions in one inbox. A gate in front of main. { .wg-title }
 
-<p class="wg-lede">Give Workgang a goal. It plans the work as a graph of tasks, runs them in parallel in their own git worktrees, merges what passes your checks, and saves every question for you instead of stopping.</p>
+<p class="wg-lede">Workgang turns a goal into a reviewable workflow for Claude Code: a plan committed to your repository, each task in its own git worktree under the rules you set, every decision that needs you in one inbox, and a merge gate that runs your own checks before anything reaches main.</p>
 
 [Get started](installation.md){ .md-button .md-button--primary }
 [View on GitHub](https://github.com/tomrutter/workgang){ .md-button }
@@ -76,6 +76,17 @@ Finished work is rebased, checked with your own test commands, tagged as a rollb
 
 </div>
 
+## What it guarantees today { .wg-section }
+
+<p class="wg-section-lede">Only what ships now. The rest is on the roadmap.</p>
+
+- **Persistent plans.** Goals, plans, task specs and the decision log are markdown under `.workgang/`, committed with your code. Nothing runs until you approve the plan.
+- **Scoped execution.** One worktree and branch per task. Claude sessions' tool calls are checked against a per-kind allowlist, and write scopes decide which changes can land without you.
+- **Human decisions.** Questions, reviews, permissions and errors park the task in your inbox; your answers are logged for later sessions.
+- **A gate in front of main.** Rebase, your gate commands, the write-scope check, an optional reviewer, a rollback tag, then a fast-forward (or a pull request).
+
+**Not built yet:** evidence-based acceptance checks with audited waivers (T13–T17), validation of several tasks' combined changes before they land (T19), crash-safe merge operations (T5–T7), and restricted or sandboxed security profiles (T33–T36). Today, verification means your gate commands pass, and sessions are not sandboxed: they run as your user, with your files and network. See [What a write scope doesn't do](write-scopes.md#what-a-write-scope-doesnt-do), and [Production readiness](production-readiness.md) for the state of each area and the task that will change it.
+
 ## Built for leaving it running { .wg-section }
 
 <div class="grid cards wg-features" markdown>
@@ -104,7 +115,7 @@ Finished work is rebased, checked with your own test commands, tagged as a rollb
 
     [:lucide-arrow-right: Ledger and caps](ledger-and-caps.md)
 
--   :lucide-git-merge:{ .lg .middle } __A merge gate you trust__
+-   :lucide-git-merge:{ .lg .middle } __A merge gate in front of main__
 
     ---
 
@@ -229,7 +240,7 @@ Workgang installs from [PyPI](https://pypi.org/project/workgang/). You need Git,
 
 ??? question "Is it safe to let it merge to main?"
 
-    Every merge must pass your own gate commands after a rebase, and every merge is tagged so you can roll it back from the GUI. Claude sessions can only run the tools you've allowed for their kind of task.
+    Every merge must pass your own gate commands after a rebase (by default, changes that touch only docs skip them), and every merge is tagged so you can roll it back from the GUI. Claude sessions can only run the tools you've allowed for their kind of task.
 
     What the gate protects is main, not your machine. Sessions run as your user, without a sandbox: an allowed command can read files, reach the network and write outside the worktree, and the gate can't undo that. See [What a write scope doesn't do](write-scopes.md#what-a-write-scope-doesnt-do).
 

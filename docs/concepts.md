@@ -1,5 +1,7 @@
 # Concepts
 
+Workgang runs Claude Code sessions as a workflow you can review: plans persist as files in your repository ([goals, plans and tasks](#goals-plans-and-tasks)), each task runs in its own worktree under a per-kind allowlist and an optional [write scope](write-scopes.md), decisions that need you wait in the inbox, and work reaches main only through [the merge gate](#the-merge-gate). Verification today means your gate commands pass. Sessions are not sandboxed; what is and isn't built yet is tracked in [Production readiness](production-readiness.md).
+
 ## Goals, plans and tasks
 
 A **goal** is what you want. A **plan** is one way of getting there, made of **tasks** that depend on each other. A planning session proposes the tasks as drafts plus a review document; when you approve, the drafts become live.
