@@ -6,25 +6,82 @@ import { QuestionDeck } from "../components/QuestionDeck";
 import { KindTag, TaskLink, ago } from "../components/bits";
 import { Markdown } from "../components/Markdown";
 
+/** Live questions first, then urgent blockers, then the items holding up the most work, oldest first. */
+function triageOrder(a: InboxItem, b: InboxItem): number {
+  const live = Number(!!b.payload?.live) - Number(!!a.payload?.live);
+  if (live) return live;
+  const urgent = Number(!!b.triage?.urgent) - Number(!!a.triage?.urgent);
+  if (urgent) return urgent;
+  return (b.triage?.held_tasks || 0) - (a.triage?.held_tasks || 0) || a.id - b.id;
+}
+
 export function Inbox() {
   const [items, setItems] = useState<InboxItem[] | null>(null);
   const [err, setErr] = useState("");
+  const [picked, setPicked] = useState<number[]>([]);
   const load = () => api.get<InboxItem[]>("/api/inbox").then(setItems).catch((e) => setErr(String(e.message)));
   useEffect(() => { load(); }, []);
-  useLiveMessages((m) => { if (m.type === "inbox") load(); });
+  useLiveMessages((m) => { if (m.type === "inbox" || m.type === "inbox_links" || m.type === "inbox_escalated") load(); });
+  const toggle = (id: number) => setPicked((p) => p.includes(id) ? p.filter((x) => x !== id) : [...p, id]);
+  const link = async (ids: number[]) => {
+    setErr("");
+    try { await api.post("/api/inbox/link", { items: ids }); setPicked([]); load(); }
+    catch (e) { setErr(String((e as Error).message)); }
+  };
 
-  if (err) return <p className="error-text">{err}</p>;
-  if (!items) return <p className="muted">Loading…</p>;
+  if (!items) return err ? <p className="error-text">{err}</p> : <p className="muted">Loading…</p>;
+  const open = new Set(items.map((i) => i.id));
+  const sel = picked.filter((id) => open.has(id));
   return (
     <div className="inbox">
       <h2>Inbox</h2>
+      {err && <p className="error-text">{err}</p>}
       {items.length === 0 && <p className="empty">Nothing needs you. In unattended mode, anything that needs you collects here.</p>}
-      {[...items].sort((a, b) => Number(!!b.payload?.live) - Number(!!a.payload?.live)).map((it) => <Item key={it.id} it={it} onDone={() => { load(); live.scheduleRefresh(0); }} />)}
+      {items.length > 1 && (
+        <p className="muted inbox-linkbar">
+          Tick related or duplicate items to link them; linking only groups them, nothing is answered for you.
+          {sel.length > 0 && <> <button className="quiet" disabled={sel.length < 2} onClick={() => link(sel)}>Link {sel.length} selected</button>
+            <button className="quiet" onClick={() => setPicked([])}>Clear</button></>}
+        </p>
+      )}
+      {[...items].sort(triageOrder).map((it) => (
+        <Item key={it.id} it={it} onDone={() => { load(); live.scheduleRefresh(0); }}
+          picked={items.length > 1 ? sel.includes(it.id) : undefined} onPick={() => toggle(it.id)}
+          onLink={(other) => link([it.id, other])} />
+      ))}
     </div>
   );
 }
 
-export function Item({ it, onDone }: { it: InboxItem; onDone: () => void }) {
+/** Which tasks the item blocks and how much work waits behind it; its links and likely duplicates. */
+function Triage({ it, onLink, onUnlink }: { it: InboxItem; onLink?: (other: number) => void; onUnlink: () => void }) {
+  const tr = it.triage;
+  const links = it.links || tr?.links || [];
+  if (!tr && links.length === 0) return null;
+  const est = tr ? Math.round(tr.held_estimate * 10) / 10 : 0;
+  return (
+    <div className="item-triage muted">
+      {tr && tr.blocks.length > 0 && (
+        <span>Blocks {tr.blocks.map((id, n) => <span key={id}>{n > 0 && ", "}<TaskLink id={id} /></span>)}
+          {tr.downstream.length > 0 && <>; holds up {tr.downstream.map((id, n) => <span key={id}>{n > 0 && ", "}<TaskLink id={id} /></span>)}</>}
+          {" "}({tr.held_tasks} task{tr.held_tasks === 1 ? "" : "s"}, estimate {est})</span>
+      )}
+      {links.length > 0 && (
+        <span> · Linked with {links.map((id) => `#${id}`).join(", ")}{" "}
+          <button className="link-button" onClick={onUnlink}>Unlink</button></span>
+      )}
+      {tr && onLink && tr.suggested_links.length > 0 && (
+        <span> · Looks like {tr.suggested_links.map((id) => (
+          <button key={id} className="link-button" title="Link these items (nothing is answered)" onClick={() => onLink(id)}>#{id}</button>
+        ))}</span>
+      )}
+    </div>
+  );
+}
+
+export function Item({ it, onDone, picked, onPick, onLink }: {
+  it: InboxItem; onDone: () => void; picked?: boolean; onPick?: () => void; onLink?: (other: number) => void;
+}) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const respond = async (body: unknown) => {
@@ -41,13 +98,23 @@ export function Item({ it, onDone }: { it: InboxItem; onDone: () => void }) {
     external: "Waiting for external data",
     error: it.payload?.kind === "blocked" ? "Blocked" : it.payload?.kind === "budget" ? "Spending cap reached" : "Failed",
   };
+  const unlink = async () => {
+    setErr("");
+    try { await api.post(`/api/inbox/${it.id}/unlink`, {}); onDone(); }
+    catch (e) { setErr(String((e as Error).message)); }
+  };
+  const urgent = !!it.triage?.urgent;
   return (
-    <article className={`item item-${it.type}`}>
+    <article className={`item item-${it.type}${urgent ? " item-urgent" : ""}`}>
       <header>
+        {picked !== undefined && <input type="checkbox" aria-label={`Select item ${it.id} to link`} checked={picked} onChange={onPick} />}
         <span className="item-type">{heading[it.type]}</span>
+        {urgent && <span className="badge" title="Enough work waits on this to escalate it (notify.urgent_downstream)">Urgent</span>}
+        <span className="muted">#{it.id}</span>
         {it.task && <><TaskLink id={it.task.id} /> <span className="item-task">{it.task.title}</span> <KindTag kind={it.task.kind} /></>}
         <span className="muted right">{ago(it.created_at)}</span>
       </header>
+      <Triage it={it} onLink={onLink} onUnlink={unlink} />
       {it.type === "question" && <QuestionDeck payload={it.payload} busy={busy} onSubmit={respond} />}
       {it.type === "review" && <ReviewBox it={it} busy={busy} onSubmit={respond} />}
       {it.type === "permission" && <PermissionBox payload={it.payload} busy={busy} onSubmit={respond} />}

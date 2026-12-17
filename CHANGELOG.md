@@ -13,6 +13,7 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 - `workgang skills install|list|path`: copy the plugin's skills into `~/.claude/skills` (or a project's `.claude/skills`).
 - Every task that is not running now says why: blocked by named dependencies, write scope overlaps a running task, concurrency limit, waiting for your decision, the mode does not start this kind of task, a cap or budget reached, paused, and so on. Each reason has a stable rule name (`blocked_by`, `scope_overlap`, `concurrency_limit`, `needs_human`, `mode_kind`, `cap_reached`, ...), a sentence, and the tasks or inbox items it waits on. It appears as `schedule_reason` in `GET /api/state` and `GET /api/tasks/<id>`, under each task in `workgang status`, and on the board and task page. The scheduler starts exactly the tasks these reasons mark `starting`, so the explanation and the behaviour cannot drift apart.
 - Smarter scheduling. Among tasks of equal priority and critical path, the one that more unfinished work waits on starts first. Tasks can have an optional `deadline` (ISO date or date-time) in their front matter; overdue tasks rank first within a priority. `limits.reserve_for_unblockers` keeps a slot for short tasks that unblock others. When tasks compete for slots, their scheduling reason names the ranking rule that decided (`ranked_by`), and a task held back by the reserve shows the new `reserved_slot` reason. The `deadline` field is part of schema 1, so no migration is needed. See [Concepts](https://tomrutter.github.io/workgang/concepts/#modes).
+- Inbox triage. Each open inbox item shows the tasks it blocks and the work held up behind them (tasks and total estimate), and the inbox lists the items holding up the most work first. Related or duplicate items can be linked by hand (suggestions are shown, nothing is linked or answered automatically); links are kept after an item is answered. An item that at least `notify.urgent_downstream` tasks (default 3) wait behind is marked urgent and escalated with one extra notification, once, also across restarts and across linked items. `GET /api/inbox` adds `triage` and `links`; new `POST /api/inbox/link` and `POST /api/inbox/<id>/unlink`. See [Messages, notes and notifications](https://tomrutter.github.io/workgang/messages-and-notes/#inbox-triage).
 
 ### Changed
 
@@ -21,6 +22,7 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 
 ### Fixed
 
+- After a restart, an update to an open inbox item no longer sends its notification a second time.
 - `workgang doctor` exits with status 1 when a check fails, instead of crashing on a missing import.
 
 ## [0.1.0] - 2026-12-17

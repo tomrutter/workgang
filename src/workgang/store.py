@@ -64,6 +64,9 @@ MIGRATIONS = [("context_tokens", "INTEGER DEFAULT 0"), ("handoffs", "INTEGER DEF
               ("deadline", "TEXT DEFAULT ''")]
 PLAN_MIGRATIONS = [("scope", "TEXT DEFAULT '[]'")]
 RUN_MIGRATIONS = [("model", "TEXT DEFAULT ''")]
+# link_group: inbox items the user linked as related or duplicate share a group id (the group's smallest
+# item id); 0 = not linked
+INBOX_MIGRATIONS = [("link_group", "INTEGER DEFAULT 0")]
 
 
 def _row_to_task(r: sqlite3.Row) -> Task:
@@ -102,6 +105,10 @@ class Store:
         for col, ddl in RUN_MIGRATIONS:
             if col not in have:
                 self.db.execute(f"ALTER TABLE runs ADD COLUMN {col} {ddl}")
+        have = {r["name"] for r in self.db.execute("PRAGMA table_info(inbox)")}
+        for col, ddl in INBOX_MIGRATIONS:
+            if col not in have:
+                self.db.execute(f"ALTER TABLE inbox ADD COLUMN {col} {ddl}")
         self.listeners: list[Callable[[str, dict[str, Any]], None]] = []
 
     # ---- events -------------------------------------------------------------------------------
@@ -250,7 +257,7 @@ class Store:
                                   (task_id, str(type_), json.dumps(payload), now))
             item_id = cur.lastrowid
         item = InboxItem(int(item_id), task_id, type_, payload, True, None, now)
-        self.emit("inbox", {"item": item.to_dict()}, task_id=task_id)
+        self.emit("inbox", {"item": item.to_dict(), "new": True}, task_id=task_id)
         return item
 
     def _row_to_inbox(self, r: sqlite3.Row) -> InboxItem:
@@ -282,7 +289,7 @@ class Store:
             self.db.execute("UPDATE inbox SET payload=? WHERE id=?", (json.dumps(payload), item_id))
         item = self.inbox_item(item_id)
         assert item is not None
-        self.emit("inbox", {"item": item.to_dict()}, task_id=item.task_id)
+        self.emit("inbox", {"item": item.to_dict(), "new": False}, task_id=item.task_id)
         return item
 
     def resolve_inbox(self, item_id: int, response: dict[str, Any]) -> InboxItem:
@@ -291,12 +298,72 @@ class Store:
                             (json.dumps(response), time.time(), item_id))
         item = self.inbox_item(item_id)
         assert item is not None
-        self.emit("inbox", {"item": item.to_dict()}, task_id=item.task_id)
+        self.emit("inbox", {"item": item.to_dict(), "new": False}, task_id=item.task_id)
         return item
 
     def close_inbox_for(self, task_id: str, reason: str = "superseded") -> None:
         for it in self.inbox(task_id=task_id):
             self.resolve_inbox(it.id, {"closed": reason})
+
+    # ---- inbox links (related or duplicate items, linked by the user) ---------------------------
+    def link_inbox(self, item_ids: list[int]) -> list[int]:
+        """Link items into one group (merging any groups they are already in); returns the group's items.
+        Links only record that items belong together: nothing is answered or closed."""
+        ids = sorted({int(i) for i in item_ids})
+        if len(ids) < 2:
+            raise ValueError("link at least two inbox items")
+        marks = ",".join("?" * len(ids))
+        with self._lock:
+            rows = self.db.execute(f"SELECT id, link_group FROM inbox WHERE id IN ({marks})", ids).fetchall()
+            missing = set(ids) - {r["id"] for r in rows}
+            if missing:
+                raise KeyError(f"no inbox item {', '.join(str(m) for m in sorted(missing))}")
+            groups = sorted({r["link_group"] for r in rows if r["link_group"]})
+            members = set(ids)
+            if groups:
+                gm = ",".join("?" * len(groups))
+                members |= {r["id"] for r in self.db.execute(
+                    f"SELECT id FROM inbox WHERE link_group IN ({gm})", groups)}
+            group = min(members)
+            mm = ",".join("?" * len(members))
+            self.db.execute(f"UPDATE inbox SET link_group=? WHERE id IN ({mm})", [group, *sorted(members)])
+        self.emit("inbox_links", {"group": group, "items": sorted(members)})
+        return sorted(members)
+
+    def unlink_inbox(self, item_id: int) -> list[int]:
+        """Take one item out of its group; a group left with one item dissolves. Returns the rest of the group."""
+        with self._lock:
+            r = self.db.execute("SELECT link_group FROM inbox WHERE id=?", (item_id,)).fetchone()
+            if r is None:
+                raise KeyError(f"no inbox item {item_id}")
+            old = r["link_group"]
+            if not old:
+                return []
+            self.db.execute("UPDATE inbox SET link_group=0 WHERE id=?", (item_id,))
+            rest = [x["id"] for x in self.db.execute("SELECT id FROM inbox WHERE link_group=? ORDER BY id", (old,))]
+            if len(rest) <= 1:
+                self.db.execute("UPDATE inbox SET link_group=0 WHERE link_group=?", (old,))
+                rest = []
+            elif old not in rest:   # keep the group id equal to its smallest member
+                self.db.execute("UPDATE inbox SET link_group=? WHERE link_group=?", (min(rest), old))
+        self.emit("inbox_links", {"group": min(rest) if rest else 0, "items": rest, "unlinked": item_id})
+        return rest
+
+    def inbox_link_groups(self) -> dict[int, int]:
+        """Item id -> link group id, for every linked item (open or resolved)."""
+        with self._lock:
+            rows = self.db.execute("SELECT id, link_group FROM inbox WHERE link_group != 0").fetchall()
+        return {r["id"]: r["link_group"] for r in rows}
+
+    def linked_inbox(self, item_id: int, open_only: bool = False) -> list[InboxItem]:
+        """The other items in ``item_id``'s link group, oldest first (for "answer once, apply to linked items")."""
+        with self._lock:
+            r = self.db.execute("SELECT link_group FROM inbox WHERE id=?", (item_id,)).fetchone()
+            if r is None or not r["link_group"]:
+                return []
+            q = "SELECT * FROM inbox WHERE link_group=? AND id!=?" + (" AND open=1" if open_only else "")
+            rows = self.db.execute(q + " ORDER BY id", (r["link_group"], item_id)).fetchall()
+        return [self._row_to_inbox(x) for x in rows]
 
     # ---- review comments ----------------------------------------------------------------------
     def add_comment(self, task_id: str, body: str, quote: str = "") -> dict[str, Any]:

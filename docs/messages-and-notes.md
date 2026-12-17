@@ -39,3 +39,32 @@ base_url = "http://127.0.0.1:8765"     # adds a link to the inbox
 `format = "ntfy"` posts plain text to an [ntfy](https://ntfy.sh) topic URL, which gets you phone
 notifications without an account. The GUI can also show browser notifications when its tab isn't in front
 (**Settings → Notifications**).
+
+Each inbox item notifies once, when it arrives; later updates to it never notify again, also after a restart.
+
+## Inbox triage
+
+Each open item in the inbox says what it holds up: the tasks it **blocks** (its own task, waiting for you),
+the tasks held up **behind** those (their dependencies wait on a blocked task, directly or further down the
+chain), and the total: how many tasks and how much estimate. The inbox lists live questions first, then
+urgent items, then the items holding up the most work.
+
+**Urgent blockers escalate once.** An item becomes urgent when at least `notify.urgent_downstream` other
+tasks wait behind it (default 3; 0 turns it off). Workgang then sends one more notification saying how much
+waits on it (whatever `notify.on` says; `notify.escalate = false` turns it off), records an
+`inbox_escalated` event, and marks the item so it is never escalated again, not on later scheduler passes
+and not after a restart. Items linked together escalate once between them.
+
+```toml
+[notify]
+urgent_downstream = 3    # tasks waiting behind an item to call it urgent (0 = never)
+escalate = true          # notify once when an item becomes urgent
+```
+
+**Linking related or duplicate items.** When two sessions ask the same thing, tick the items and choose
+**Link selected** (or click a suggested item under *Looks like*). Linking only groups the items; you still
+answer each one, and nothing is ever linked, merged or answered automatically. Suggestions are items of the
+same type whose wording mostly overlaps. **Unlink** takes an item out of its group. Over HTTP:
+`POST /api/inbox/link` with `{"items": [3, 7]}` and `POST /api/inbox/<id>/unlink`; `GET /api/inbox` gives
+each item its `links` and, for open items, a `triage` object (`blocks`, `downstream`, `held_tasks`,
+`held_estimate`, `urgent`, `escalated_at`, `links`, `suggested_links`).

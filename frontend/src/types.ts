@@ -98,6 +98,24 @@ export interface InboxItem {
   response: any;
   created_at: number;
   task?: { id: string; title: string; kind: Kind; status: Status } | null;
+  /** Open items in GET /api/inbox: what the item holds up. */
+  triage?: InboxTriage | null;
+  /** Link group id (0 = not linked) and the other items in it. */
+  link_group?: number;
+  links?: number[];
+}
+
+export interface InboxTriage {
+  item: number;
+  blocks: string[];        // tasks waiting on this item itself
+  downstream: string[];    // tasks held up behind those, directly or transitively
+  held_tasks: number;
+  held_estimate: number;
+  urgent: boolean;
+  escalated_at?: number | null;
+  link_group: number;
+  links: number[];
+  suggested_links: number[];
 }
 
 export interface TaskEvent { id: number; type: string; data: any; ts: number }

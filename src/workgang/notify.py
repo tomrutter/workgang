@@ -121,8 +121,8 @@ class Notifier:
         data = payload.get("data") or {}
         if type_ == "inbox":
             item = data.get("item") or {}
-            if not item.get("open", True) or item.get("id") in self._seen:
-                return    # updates and resolutions of an item already notified
+            if not item.get("open", True) or item.get("id") in self._seen or data.get("new") is False:
+                return    # updates and resolutions of an item (already notified when it arrived)
             self._seen.add(item.get("id"))
             kind = str(item.get("type", ""))
             item_payload = item.get("payload") or {}
@@ -135,8 +135,19 @@ class Notifier:
         task_id = str(payload.get("task_id") or "")
         self.notify(kind, task_id, item_payload)
 
-    def notify(self, kind: str, task_id: str, payload: dict[str, Any]) -> None:
-        head, detail = describe(kind, task_id, self.task_title(task_id), payload)
+    def escalate(self, kind: str, task_id: str, payload: dict[str, Any], held: list[str]) -> bool:
+        """Escalate an urgent blocker: one notification saying how much work waits on it, sent whatever
+        ``notify.on`` says (``notify.escalate = false`` turns it off). The engine calls this once per item."""
+        if not self.config.get("notify.escalate", True) or not self.enabled():
+            return False
+        _, detail = describe(kind, task_id, self.task_title(task_id), payload)
+        head = f"Urgent: {task_id} {TITLES.get(kind, kind)} and {len(held)} tasks wait on it".replace("  ", " ")
+        self.notify("urgent", task_id, payload, head=head, detail=f"{detail}"[:400])
+        return True
+
+    def notify(self, kind: str, task_id: str, payload: dict[str, Any], head: str = "", detail: str = "") -> None:
+        if not head:
+            head, detail = describe(kind, task_id, self.task_title(task_id), payload)
         base = str(self.config.get("notify.base_url") or "").rstrip("/")
         link = f"{base}/#/inbox" if base and kind != "pr" else (str(payload.get("url") or "") if kind == "pr" else "")
         msg = {"kind": kind, "task_id": task_id, "head": head, "detail": detail, "link": link}

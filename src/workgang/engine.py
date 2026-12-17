@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,10 @@ log = logging.getLogger("workgang")
 
 GITIGNORE_LINES = [".workgang/state.db", ".workgang/state.db-*", ".workgang/STATUS.md", ".workgang/uploads/"]
 UNATTENDED_KINDS = {Kind.BUILD, Kind.PLAN}
+URGENT_DOWNSTREAM_DEFAULT = 3     # notify.urgent_downstream: tasks waiting behind an inbox item to call it urgent
+DUPLICATE_SIMILARITY = 0.5        # word overlap (Jaccard) above which two open items are suggested as duplicates
+_STOPWORDS = {"the", "and", "for", "should", "which", "what", "with", "this", "that", "use", "you", "are",
+              "can", "how", "does", "from", "will", "into", "our", "its", "there", "they", "have", "has"}
 
 # ---- scheduling reasons -----------------------------------------------------------------------
 # Every task that is not running carries one machine-readable reason saying why (see Engine.schedule).
@@ -768,6 +773,102 @@ class Engine:
     def schedule_reason(self, task_id: str) -> dict[str, Any] | None:
         return self.schedule().reasons.get(task_id)
 
+    # ==== inbox triage =========================================================================
+    def urgent_threshold(self) -> int:
+        """``notify.urgent_downstream``: an open item is urgent when this many other tasks wait on it (0 = never)."""
+        try:
+            return max(0, int(self.config.get("notify.urgent_downstream", URGENT_DOWNSTREAM_DEFAULT) or 0))
+        except (TypeError, ValueError):
+            return URGENT_DOWNSTREAM_DEFAULT
+
+    def inbox_triage(self, sch: Schedule | None = None) -> dict[int, dict[str, Any]]:
+        """Per open inbox item: the tasks it blocks, the work held up behind them, its links and likely duplicates.
+
+        ``blocks``: the unfinished tasks waiting on the item itself (its own task, plus any task whose
+        scheduling reason names it). ``downstream``: tasks held up by those, directly or transitively
+        (``Schedule.waiting_on``). ``held_tasks``/``held_estimate``: how many tasks and how much estimate
+        that is, blocks included. ``urgent``: ``downstream`` reaches ``notify.urgent_downstream``.
+        ``links``: the other items in its link group (``link_group`` is the group id, 0 = unlinked).
+        ``suggested_links``: open items that look like duplicates; only a suggestion, nothing is linked.
+        """
+        items = self.store.inbox()
+        if not items:
+            return {}
+        sch = sch or self.schedule()
+        by_id = {t.id: t for t in self.store.tasks()}
+        named: dict[int, set[str]] = {}
+        for tid, r in sch.reasons.items():
+            for iid in r.get("inbox") or []:
+                named.setdefault(iid, set()).add(tid)
+        groups = self.store.inbox_link_groups()
+        members: dict[int, list[int]] = {}
+        for iid, g in groups.items():
+            members.setdefault(g, []).append(iid)
+        words = {i.id: _item_words(i) for i in items}
+        threshold = self.urgent_threshold()
+        out: dict[int, dict[str, Any]] = {}
+        for it in items:
+            blocks = sorted(tid for tid in {it.task_id} | named.get(it.id, set())
+                            if tid in by_id and by_id[tid].status not in TERMINAL)
+            down: set[str] = set()
+            for tid in blocks:
+                down.update(sch.waiting_on(tid))
+            downstream = sorted(down - set(blocks), key=lambda t: (specs.numeric_suffix(t), t))
+            held = [*blocks, *downstream]
+            group = groups.get(it.id, 0)
+            links = sorted(i for i in members.get(group, []) if i != it.id) if group else []
+            mine = words[it.id]
+            suggested = []
+            for other in items:
+                if other.id == it.id or other.type != it.type or (group and groups.get(other.id) == group):
+                    continue
+                theirs = words[other.id]
+                if mine and theirs and len(mine & theirs) / len(mine | theirs) >= DUPLICATE_SIMILARITY:
+                    suggested.append(other.id)
+            out[it.id] = {
+                "item": it.id, "blocks": blocks, "downstream": downstream, "held_tasks": len(held),
+                "held_estimate": round(sum(by_id[t].estimate for t in held), 2),
+                "urgent": bool(threshold) and len(downstream) >= threshold,
+                "escalated_at": it.payload.get("escalated_at"),
+                "link_group": group, "links": links, "suggested_links": suggested[:5],
+            }
+        return out
+
+    def link_inbox(self, item_ids: list[int]) -> list[int]:
+        """Link related or duplicate inbox items (the user's explicit choice). Returns the whole group."""
+        return self.store.link_inbox(item_ids)
+
+    def unlink_inbox(self, item_id: int) -> list[int]:
+        return self.store.unlink_inbox(item_id)
+
+    def _escalate_urgent(self, sch: Schedule) -> list[int]:
+        """Escalate each urgent blocker once: mark it (``payload.escalated_at``, which survives restarts),
+        emit ``inbox_escalated`` and send one notification. An item linked to one already escalated is not
+        escalated again. Returns the items escalated now."""
+        if not self.urgent_threshold():
+            return []
+        triage = self.inbox_triage(sch)
+        fresh = [tr for tr in triage.values() if tr["urgent"] and not tr["escalated_at"]]
+        if not fresh:
+            return []
+        groups = self.store.inbox_link_groups()
+        done_groups = {groups[i.id] for i in self.store.inbox(open_only=False)
+                       if i.id in groups and i.payload.get("escalated_at")}
+        out: list[int] = []
+        for tr in sorted(fresh, key=lambda tr: (-len(tr["downstream"]), tr["item"])):
+            if tr["link_group"] and tr["link_group"] in done_groups:
+                continue
+            item = self.store.update_inbox_payload(tr["item"], escalated_at=time.time())
+            if tr["link_group"]:
+                done_groups.add(tr["link_group"])
+            held = [*tr["blocks"], *tr["downstream"]]
+            self.store.emit("inbox_escalated", {"item": item.id, "blocks": tr["blocks"],
+                                                "downstream": tr["downstream"], "held_estimate": tr["held_estimate"]},
+                            task_id=item.task_id)
+            self.notifier.escalate(str(item.type), item.task_id, item.payload, tr["downstream"] or held)
+            out.append(item.id)
+        return out
+
     async def tick(self) -> list[str]:
         self.refresh()
         try:
@@ -775,7 +876,12 @@ class Engine:
         except Exception:
             log.exception("polling pull requests failed")
         started: list[str] = []
-        for tid in self.schedule(for_tick=True).start:
+        sch = self.schedule(for_tick=True)
+        try:
+            self._escalate_urgent(sch)
+        except Exception:  # triage must never stop scheduling
+            log.exception("escalating urgent inbox items failed")
+        for tid in sch.start:
             if self.capacity_reason():
                 break
             await self.start(tid)
@@ -1856,6 +1962,14 @@ class Engine:
             if p.is_file() and str(p).startswith(str(base.resolve())):
                 return p.read_text(encoding="utf-8", errors="replace")
         raise FileNotFoundError(path)
+
+
+def _item_words(item: Any) -> set[str]:
+    """Content words of an inbox item (its questions, summary, command or reason), for duplicate suggestions."""
+    p = item.payload or {}
+    parts = [str(q.get("question", "")) for q in p.get("questions") or [] if isinstance(q, dict)]
+    parts += [str(p.get(k) or "") for k in ("summary", "describe", "reason", "body", "path")]
+    return {w for w in re.findall(r"[a-z0-9_./-]{3,}", " ".join(parts).lower()) if w not in _STOPWORDS}
 
 
 def _run_label(bridge: Bridge, result: Any) -> str:
