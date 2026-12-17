@@ -56,3 +56,9 @@ workgang mode paused
 ```
 
 Run `workgang --help` or `workgang <command> --help` for every option.
+
+## From Claude Code
+
+Install the [Claude Code skills](claude-code-skills.md) (`workgang skills install`) and you can ask a Claude Code
+session in your repository to do the same: report on the board, plan new work into tasks, or walk you
+through the inbox.

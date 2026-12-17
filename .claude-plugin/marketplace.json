@@ -1,0 +1,14 @@
+{
+  "name": "workgang",
+  "description": "Claude Code plugins for Workgang, the orchestrator for parallel Claude Code sessions.",
+  "owner": {
+    "name": "Tom Rutter"
+  },
+  "plugins": [
+    {
+      "name": "workgang",
+      "source": "./src/workgang/claude_plugin",
+      "description": "Skills for working with a Workgang-led project: data model, planning and orchestration."
+    }
+  ]
+}

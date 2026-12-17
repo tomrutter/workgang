@@ -7,6 +7,7 @@ import json
 import logging
 import secrets
 import subprocess
+import sys
 import tempfile
 import webbrowser
 from pathlib import Path
@@ -138,6 +139,30 @@ def cmd_run(args: argparse.Namespace) -> None:
     cmd_status(argparse.Namespace(**{**vars(args), "json": False}))
 
 
+def cmd_skills(args: argparse.Namespace) -> None:
+    """List, locate or install the Claude Code skills for working with a Workgang project."""
+    from . import skills
+
+    if args.action == "list":
+        for name in skills.available():
+            print(name)
+        return
+    if args.action == "path":
+        print(skills.PLUGIN_DIR)
+        return
+    dest = skills.target_dir(Path(args.repo).resolve() if args.project else None)
+    try:
+        results = skills.install(dest, args.names or None, force=args.force)
+    except ValueError as e:
+        sys.exit(f"error: {e}")
+    for r in results:
+        note = " (differs from the bundled copy; use --force to replace it)" if r.action == "skipped" else ""
+        print(f"{r.action:>9}  {r.path}{note}")
+    if args.project:
+        print("Commit .claude/skills/ to share them. Workgang's own task sessions load project skills too; "
+              "the skills tell those sessions to follow their briefing instead.")
+
+
 def cmd_demo(args: argparse.Namespace) -> None:
     """Spin up a throwaway repo with the fake runner and sample tasks, then serve it."""
     root = Path(tempfile.mkdtemp(prefix="workgang-demo-"))
@@ -249,6 +274,15 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--mode", choices=[m.value for m in Mode])
     p.add_argument("--timeout", type=float, default=3600)
     p.add_argument("--fake", action="store_true")
+    p = sub.add_parser("skills", help="install the Claude Code skills for working with a Workgang project")
+    p.add_argument("action", choices=["install", "list", "path"],
+                   help="install: copy the skills into ~/.claude/skills (or the repo with --project); "
+                        "list: show their names; path: print the Claude Code plugin folder")
+    p.add_argument("names", nargs="*", help="skills to install (default: all)")
+    p.add_argument("--project", action="store_true", help="install into <repo>/.claude/skills instead")
+    p.add_argument("--repo", default=".", help="the repo for --project (default: .)")
+    p.add_argument("--force", action="store_true", help="replace skill folders that differ from the bundled copy")
+    p.set_defaults(fn=cmd_skills)
     p = sub.add_parser("demo", help="serve a throwaway demo repo using the fake runner")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)

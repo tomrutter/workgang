@@ -30,6 +30,7 @@ nav = [
     "review-and-pull-requests.md",
     "messages-and-notes.md",
     "remote-access.md",
+    "claude-code-skills.md",
   ] },
   { "Project" = [
     { "Design decisions" = "PLAN.md" },

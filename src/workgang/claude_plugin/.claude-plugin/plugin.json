@@ -1,0 +1,17 @@
+{
+  "name": "workgang",
+  "version": "0.1.0",
+  "description": "Skills that teach Claude Code how a Workgang-managed repository works: the goal, plan and task data model, how to plan work into a task graph, and how to inspect and drive a running project through its CLI and HTTP API.",
+  "author": {
+    "name": "Tom Rutter"
+  },
+  "homepage": "https://tomrutter.github.io/workgang/claude-code-skills/",
+  "repository": "https://github.com/tomrutter/workgang",
+  "license": "MIT",
+  "keywords": [
+    "workgang",
+    "orchestration",
+    "agents",
+    "worktrees"
+  ]
+}
