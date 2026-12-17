@@ -6,6 +6,8 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 
 ### Added
 
+- Versioned `.workgang/` file formats. Goal, plan and task files now record `schema: 1` in their front matter, and `config.toml` a top-level `schema = 1`; files without it are schema 0 (Workgang 0.1.0) and are still read. Starting Workgang on files from a newer Workgang refuses with a clear message; older files print a warning. See [Compatibility and upgrades](https://tomrutter.github.io/workgang/compatibility/).
+- `workgang upgrade [--dry-run]`: migrates older `.workgang/` files to the current schema. It shows exactly which files change and how, backs up `.workgang/` (with `state.db`) into `.git/workgang-backups/`, validates the result, restores the backup if anything fails, and commits the upgraded files on main in one commit.
 - A Claude Code plugin for working with a Workgang project from an ordinary Claude Code session. Its skills teach the data model (`workgang-model`), planning a task graph (`workgang-plan`) and driving a project (`workgang-orchestrate`); its MCP server gives Claude tools for the board, tasks, the inbox and planning. Install it from this repository's marketplace (`/plugin marketplace add tomrutter/workgang`); it starts the server with `uvx`, so it can also serve as a way to get Workgang. See [Claude Code plugin](https://tomrutter.github.io/workgang/claude-code-plugin/).
 - `workgang mcp`: the stdio MCP server, usable without the plugin (`claude mcp add --scope user workgang -- workgang mcp`). It talks to a running `workgang serve` over HTTP when there is one, and to the project directly otherwise.
 - `workgang skills install|list|path`: copy the plugin's skills into `~/.claude/skills` (or a project's `.claude/skills`).

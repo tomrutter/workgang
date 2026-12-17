@@ -136,6 +136,8 @@ DEFAULTS: dict[str, Any] = {
 
 DEFAULT_TOML = """# Workgang configuration. Anything omitted falls back to built-in defaults.
 
+schema = 1               # .workgang/ file format version; `workgang upgrade` updates it
+
 [git]
 main_branch = "main"
 push_after_merge = false

@@ -9,6 +9,11 @@ Layout inside the managed repo::
 Files are the source of truth for *spec* fields (title, kind, deps, body ...). Runtime state lives
 in SQLite. A task's outcome is written back into its file under ``## Outcome`` when it finishes, so
 the repo carries a durable record of what was done and decided.
+
+Every file Workgang writes carries ``schema: <n>`` in its front matter (``schema = <n>`` in
+``config.toml``). A file without it is schema 0, the format of Workgang 0.1.0. Older files are still
+read; ``workgang upgrade`` (see :mod:`workgang.upgrade`) rewrites them. Files newer than
+:data:`SCHEMA_VERSION` are refused.
 """
 from __future__ import annotations
 
@@ -21,8 +26,45 @@ import yaml
 from .models import Goal, Kind, Plan, Task
 from .scopes import normalise_patterns
 
+# The .workgang/ file format this Workgang writes and understands. Bump it only together with a new
+# migration in upgrade.MIGRATIONS (see docs/compatibility.md).
+SCHEMA_VERSION = 1
+
 FM = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n?(.*)\Z", re.S)
 OUTCOME_HDR = "\n## Outcome\n"
+
+
+class SchemaError(ValueError):
+    """A .workgang/ file is in a format this Workgang cannot read."""
+
+
+def schema_of(meta: dict[str, Any], where: str = "") -> int:
+    """The schema version recorded in a file's metadata (0 when absent)."""
+    raw = meta.get("schema", 0) if isinstance(meta, dict) else 0
+    if raw is None or raw == "":
+        return 0
+    try:
+        if isinstance(raw, bool):
+            raise ValueError
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise SchemaError(f"{where or 'file'}: schema must be a whole number, not {raw!r}") from None
+    if value < 0:
+        raise SchemaError(f"{where or 'file'}: schema must not be negative ({value})")
+    return value
+
+
+def check_readable(meta: dict[str, Any], where: str) -> int:
+    """Return the file's schema, refusing one newer than this Workgang understands."""
+    value = schema_of(meta, where)
+    if value > SCHEMA_VERSION:
+        raise SchemaError(too_new_message(where, value))
+    return value
+
+
+def too_new_message(where: str, value: int) -> str:
+    return (f"{where} uses .workgang/ schema {value}, but this Workgang understands schema "
+            f"{SCHEMA_VERSION} at most. Upgrade Workgang (pip install -U workgang) to work on this project.")
 
 
 def parse(text: str) -> tuple[dict[str, Any], str]:
@@ -61,18 +103,19 @@ def _write(path: Path, text: str) -> Path:
 
 
 def write_goal(repo: Path, g: Goal) -> Path:
-    return _write(goal_path(repo, g.id), render({"id": g.id, "title": g.title}, g.body))
+    return _write(goal_path(repo, g.id), render({"schema": SCHEMA_VERSION, "id": g.id, "title": g.title}, g.body))
 
 
 def write_plan(repo: Path, p: Plan) -> Path:
-    meta: dict[str, Any] = {"id": p.id, "goal": p.goal_id, "title": p.title, "priority": p.priority}
+    meta: dict[str, Any] = {"schema": SCHEMA_VERSION, "id": p.id, "goal": p.goal_id, "title": p.title,
+                            "priority": p.priority}
     if p.scope:
         meta["scope"] = list(p.scope)
     return _write(plan_path(repo, p.id), render(meta, p.body))
 
 
 def write_task(repo: Path, t: Task) -> Path:
-    meta: dict[str, Any] = {"id": t.id, "title": t.title, "kind": str(t.kind)}
+    meta: dict[str, Any] = {"schema": SCHEMA_VERSION, "id": t.id, "title": t.title, "kind": str(t.kind)}
     if t.depends_on:
         meta["depends_on"] = list(t.depends_on)
     if t.priority:
@@ -97,21 +140,31 @@ def _split_outcome(body: str) -> tuple[str, str]:
     return body[:idx].strip(), body[idx + len(OUTCOME_HDR.strip()):].strip()
 
 
+def _read(f: Path, repo: Path) -> tuple[dict[str, Any], str]:
+    meta, body = parse(f.read_text(encoding="utf-8"))
+    try:
+        where = f.relative_to(repo).as_posix()
+    except ValueError:
+        where = str(f)
+    check_readable(meta, where)
+    return meta, body
+
+
 def load_all(repo: Path) -> tuple[list[Goal], list[Plan], list[Task]]:
     root = workgang_dir(repo)
     goals: list[Goal] = []
     plans: list[Plan] = []
     tasks: list[Task] = []
     for f in sorted((root / "goals").glob("*.md")):
-        meta, body = parse(f.read_text(encoding="utf-8"))
+        meta, body = _read(f, repo)
         goals.append(Goal(str(meta.get("id", f.stem)), str(meta.get("title", f.stem)), body.strip()))
     for f in sorted((root / "plans").glob("*/plan.md")):
-        meta, body = parse(f.read_text(encoding="utf-8"))
+        meta, body = _read(f, repo)
         pid = str(meta.get("id", f.parent.name))
         plans.append(Plan(pid, str(meta.get("goal", "")), str(meta.get("title", pid)), body.strip(),
                           int(meta.get("priority", 0) or 0), normalise_patterns(meta.get("scope"))))
     for f in sorted((root / "plans").glob("*/tasks/*.md")):
-        meta, body = parse(f.read_text(encoding="utf-8"))
+        meta, body = _read(f, repo)
         spec, outcome = _split_outcome(body)
         try:
             kind = Kind(str(meta.get("kind", "build")))

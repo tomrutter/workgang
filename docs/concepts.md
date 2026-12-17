@@ -16,6 +16,8 @@ A **goal** is what you want. A **plan** is one way of getting there, made of **t
 
 You can edit task files by hand; Workgang picks up the changes on its next start.
 
+Each of these files records its format version as `schema:` in its front matter (`schema =` in `config.toml`). After upgrading Workgang, `workgang upgrade` brings older files up to date; see [Compatibility and upgrades](compatibility.md).
+
 **Task kinds:**
 
 | Kind | What the session does |
