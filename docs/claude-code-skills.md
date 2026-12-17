@@ -1,6 +1,6 @@
 # Claude Code skills
 
-Workgang ships three [Claude Code skills](https://code.claude.com/docs/en/skills) that teach an ordinary
+Workgang ships four [Claude Code skills](https://code.claude.com/docs/en/skills) that teach an ordinary
 Claude Code session how a Workgang project works. With them installed, you can open Claude Code in your
 repository and ask things like "what's waiting on me?", "plan the CSV export as Workgang tasks" or
 "why did T12 fail?", and the session knows where to look and how to act through Workgang rather than
@@ -10,6 +10,7 @@ around it.
 |---|---|
 | `workgang-model` | Goals, plans and tasks; task kinds and statuses, with the legal transitions; the dependency graph; write scopes; the inbox; notes; the ledger and caps; where everything lives under `.workgang/` |
 | `workgang-plan` | Turning what you want into a good task graph (small tasks, acceptance criteria, scopes, decisions before building), creating it with the CLI or API, and checking a plan that Workgang's own planner proposed |
+| `workgang-migrate` | Moving a repository's existing plans and tasks (Task Master, Backlog.md, spec-kit, TODO.md, roadmaps ...) into Workgang with `workgang migrate`; see [Migrating existing work](migrating.md) |
 | `workgang-orchestrate` | Reading the board, routing inbox items, task actions (retry, message, reopen, ...), modes, caps and rollback, through the CLI or the HTTP API of a running `workgang serve`, with a full API reference |
 
 The skills are additive: they change nothing about how Workgang runs. Claude loads one when your request

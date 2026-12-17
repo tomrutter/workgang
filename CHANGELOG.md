@@ -7,9 +7,11 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 ### Added
 
 - Claude Code skills for working with a Workgang project from an ordinary Claude Code session: `workgang-model` (the data model), `workgang-plan` (planning a task graph) and `workgang-orchestrate` (driving a running project through the CLI or HTTP API). Install them as a plugin from this repository's marketplace (`/plugin marketplace add tomrutter/workgang`), or with the new `workgang skills install` command. See [Claude Code skills](https://tomrutter.github.io/workgang/claude-code-skills/).
+- `workgang migrate` brings a repository's existing plans and tasks into Workgang. Local parsing handles Task Master, Backlog.md, spec-kit, Kiro specs, superpowers plans, Matt Pocock's `.scratch` issues, CCPM epics, BMAD stories, `.claude/plans` todo lists, TODO-style checklists and, with `--github-issues`, open GitHub issues, keeping their dependencies. Roadmaps, PRDs and other prose become a planning task whose Claude Code session proposes draft tasks for you to approve. It is a dry run unless you pass `--apply`, never changes the source files, and records what it imported in `.workgang/migrated.json` so later runs only add new work. A new `workgang-migrate` skill walks a Claude Code session through it. See [Migrating existing work](https://tomrutter.github.io/workgang/migrating/).
 
 ### Fixed
 
+- `workgang run` (and `Engine.wait_idle`) no longer returns while a task whose session has ended is still being reviewed or merged, which could leave tasks stuck in `merging`.
 - `workgang doctor` exits with status 1 when a check fails, instead of crashing on a missing import.
 
 ## [0.1.0] - 2026-12-17

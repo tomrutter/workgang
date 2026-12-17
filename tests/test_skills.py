@@ -28,7 +28,7 @@ def front_matter(text: str) -> dict:
 
 def test_bundled_skills_are_well_formed():
     names = skills.available()
-    assert names == ["workgang-model", "workgang-orchestrate", "workgang-plan"]
+    assert names == ["workgang-migrate", "workgang-model", "workgang-orchestrate", "workgang-plan"]
     for name in names:
         text = skill_text(name)
         meta = front_matter(text)
