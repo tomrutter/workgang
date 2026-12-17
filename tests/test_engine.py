@@ -64,6 +64,23 @@ def test_unattended_skips_human_tasks(engine):
     assert engine.store.task(g.id).status == Status.READY
 
 
+def test_schedule_reasons_follow_a_fake_run(engine):
+    p = plan_of(engine)
+    a = engine.create_task(p.id, "A", "build", "fake: write src/a.txt a\nfake: commit a",
+                           scope=["src/**"])
+    b = engine.create_task(p.id, "B", "build", depends_on=[a.id])
+    g = engine.create_task(p.id, "Ask", "grill", "fake: ask Q?")
+    engine.set_mode(Mode.UNATTENDED)
+    engine.refresh()
+    before = engine.schedule().reasons
+    assert before[a.id]["rule"] == "starting" and before[b.id]["tasks"] == [a.id]
+    assert before[g.id]["rule"] == "mode_kind"
+    run(engine.wait_idle())
+    after = engine.schedule().reasons
+    assert after[a.id]["rule"] == after[b.id]["rule"] == "finished"
+    assert after[g.id]["rule"] == "mode_kind"
+
+
 def test_attended_prefers_human_tasks(engine):
     p = plan_of(engine)
     engine.create_task(p.id, "Build", "build")
@@ -539,6 +556,140 @@ def test_cli_agent_runs_and_reports(engine, repo, tmp_path):
     assert not (repo / ".workgang-briefing.md").exists()   # excluded from git, never merged
     assert "Added agent.txt." in task.outcome
     assert engine.store.notes(task_id=t.id)[0]["text"] == "files are UTF-8"
+
+
+# ---- inbox triage --------------------------------------------------------------------------------
+def test_inbox_triage_blocked_tasks_and_downstream_impact(engine):
+    p = plan_of(engine)
+    g = engine.create_task(p.id, "Ask", "grill", "fake: ask Which database?")
+    b = engine.create_task(p.id, "Schema", "build", depends_on=[g.id], estimate=2)
+    c = engine.create_task(p.id, "API", "build", depends_on=[b.id], estimate=0.5)
+    engine.create_task(p.id, "Unrelated", "build", "fake: ask Unrelated thing here?", estimate=4)
+    run(engine.wait_idle())
+    (item,) = [i for i in engine.store.inbox() if i.task_id == g.id]
+    tr = engine.inbox_triage()[item.id]
+    assert tr["blocks"] == [g.id] and tr["downstream"] == [b.id, c.id]
+    assert tr["held_tasks"] == 3 and tr["held_estimate"] == 3.5
+    assert not tr["urgent"] and tr["links"] == [] and tr["link_group"] == 0
+    # the scheduling reason of the blocked task names the item (T28), and triage agrees with it
+    assert engine.schedule_reason(g.id)["inbox"] == [item.id]
+    # answering it clears the impact
+    run(engine.respond(item.id, {"answers": {"q1": "SQLite"}}))
+    run(engine.wait_idle())
+    assert item.id not in engine.inbox_triage()
+
+
+def test_inbox_links_duplicates_explicitly(engine):
+    p = plan_of(engine)
+    a = engine.create_task(p.id, "A", "grill", "fake: ask Which database engine should we use for storage?")
+    b = engine.create_task(p.id, "B", "grill", "fake: ask Which database engine should we use for storage now?")
+    c = engine.create_task(p.id, "C", "grill", "fake: ask What colour is the logo?")
+    run(engine.wait_idle())
+    ia, ib, ic = (next(i.id for i in engine.store.inbox() if i.task_id == t.id) for t in (a, b, c))
+    tri = engine.inbox_triage()
+    # similar questions are suggested, never linked or answered automatically
+    assert tri[ia]["suggested_links"] == [ib] and tri[ic]["suggested_links"] == []
+    assert tri[ia]["links"] == [] and len(engine.store.inbox()) == 3
+    assert engine.link_inbox([ib, ia]) == [ia, ib]
+    tri = engine.inbox_triage()
+    assert tri[ia]["links"] == [ib] and tri[ib]["links"] == [ia] and tri[ia]["link_group"] == ia
+    assert tri[ia]["suggested_links"] == []          # already linked
+    # linking into an existing group merges groups; linked items stay open and unanswered
+    assert engine.link_inbox([ic, ib]) == [ia, ib, ic]
+    assert [i.id for i in engine.store.linked_inbox(ib, open_only=True)] == [ia, ic]
+    assert all(i.open for i in engine.store.inbox()) and engine.store.task(a.id).status == Status.NEEDS_INPUT
+    # unlinking the group's first item keeps the rest linked under the next id
+    assert engine.unlink_inbox(ia) == [ib, ic]
+    assert engine.store.inbox_link_groups() == {ib: ib, ic: ib}
+    assert engine.unlink_inbox(ic) == [] and engine.store.inbox_link_groups() == {}
+    # links survive answering: a resolved item still lists its linked items
+    engine.link_inbox([ia, ib])
+    run(engine.respond(ia, {"answers": {"q1": "SQLite"}}))
+    assert [i.id for i in engine.store.linked_inbox(ib)] == [ia]
+    assert engine.store.linked_inbox(ib, open_only=True) == []
+    import pytest
+    with pytest.raises(ValueError):
+        engine.link_inbox([ib])
+    with pytest.raises(KeyError):
+        engine.link_inbox([ib, 999])
+
+
+def test_answer_applies_only_to_selected_linked_items(engine, repo):
+    import pytest
+    p = plan_of(engine)
+    a = engine.create_task(p.id, "A", "grill", "fake: ask Which database engine?")
+    b = engine.create_task(p.id, "B", "grill", "fake: ask Which database engine?")
+    c = engine.create_task(p.id, "C", "grill", "fake: ask Which database, again?")
+    d = engine.create_task(p.id, "D", "grill", "fake: ask Unrelated question?")
+    e = engine.create_task(p.id, "E", "build", "fake: permission Bash(rm -rf build)")
+    run(engine.wait_idle())
+    ia, ib, ic, id_, ie = (next(i.id for i in engine.store.inbox() if i.task_id == t.id) for t in (a, b, c, d, e))
+    engine.link_inbox([ia, ib, ic, ie])
+    # refused before anything is answered: an unlinked item, a permission, an empty answer
+    for bad in ([id_], [ie]):
+        with pytest.raises(ValueError):
+            run(engine.respond(ia, {"answers": {"q1": "SQLite"}}, apply_to=bad))
+    with pytest.raises(ValueError):
+        run(engine.respond(ia, {"answers": {}}, apply_to=[ib]))
+    with pytest.raises(ValueError):            # a permission answer never propagates
+        run(engine.respond(ie, {"decision": "once"}, apply_to=[ia]))
+    assert all(i.open for i in engine.store.inbox()) and len(engine.store.inbox()) == 5
+    out = run(engine.respond(ia, {"answers": {"q1": "SQLite"}}, apply_to=[ib],
+                             standing="Use SQLite for local storage."))
+    assert out["applied"] == [ib] and out["skipped"] == [] and out["standing"]
+    open_ids = {i.id for i in engine.store.inbox()}
+    assert ia not in open_ids and ib not in open_ids
+    assert {ic, id_, ie} <= open_ids                 # linked but not selected: still the user's to answer
+    rb = engine.store.inbox_item(ib).response
+    assert rb["answers"] == {"q1": "SQLite"} and rb["propagated_from"] == ia
+    entries = __import__("workgang.context", fromlist=["x"]).decision_entries(repo)
+    by_task = {e_["task_id"]: e_["text"] for e_ in entries}
+    assert "SQLite" in by_task[a.id] and "SQLite" in by_task[b.id] and f"#{ia}" in by_task[b.id]
+    assert c.id not in by_task and d.id not in by_task
+    standing = (repo / ".workgang/context/standing.md").read_text()
+    assert "Use SQLite for local storage." in standing and a.id in standing
+    assert git(repo, "status", "--porcelain", "--", ".workgang/context") == ""
+    run(engine.wait_idle())
+    assert engine.store.task(b.id).status == Status.DONE
+
+
+def test_urgent_blocker_escalates_once(engine, repo, monkeypatch):
+    from workgang import notify
+    from workgang.engine import Engine
+    from workgang.runner.fake import FakeRunner
+    monkeypatch.setattr(notify.urllib.request, "urlopen", lambda req, timeout=0: type("R", (), {"close": lambda s: None})())
+    _reload(engine, repo, '[notify]\nwebhook_url = "https://hooks.example.com/x"\nurgent_downstream = 0\n')
+    engine.notifier.synchronous = True
+    p = plan_of(engine)
+    g = engine.create_task(p.id, "Ask", "grill", "fake: ask Which database?")
+    g2 = engine.create_task(p.id, "Ask again", "grill", "fake: ask Which database please?")
+    b = engine.create_task(p.id, "Schema", "build", depends_on=[g.id, g2.id])
+    engine.create_task(p.id, "API", "build", depends_on=[b.id])
+    run(engine.wait_idle())
+    i1, i2 = (next(i.id for i in engine.store.inbox() if i.task_id == t.id) for t in (g, g2))
+    assert not any(m["kind"] == "urgent" for m in engine.notifier.sent)   # 0 = never urgent
+    engine.link_inbox([i1, i2])
+    engine.config.data["notify"]["urgent_downstream"] = 2
+    for _ in range(3):
+        run(engine.tick())
+    kinds = [m["kind"] for m in engine.notifier.sent]
+    assert kinds.count("question") == 2                  # one per item when it arrived
+    assert kinds.count("urgent") == 1                    # the linked pair escalates once, not on every tick
+    urgent = next(m for m in engine.notifier.sent if m["kind"] == "urgent")
+    assert "2 tasks wait on it" in urgent["head"]
+    tri = engine.inbox_triage()
+    assert tri[i1]["urgent"] and tri[i2]["urgent"]
+    assert sum(1 for t in (tri[i1], tri[i2]) if t["escalated_at"]) == 1
+    assert len([e for e in engine.store.events(g.id) + engine.store.events(g2.id)
+                if e["type"] == "inbox_escalated"]) == 1
+    # a restart neither re-notifies the open items nor escalates again
+    again = Engine(repo, runner=FakeRunner())
+    again.notifier.synchronous = True
+    again.config.data["notify"]["urgent_downstream"] = 2
+    assert again.inbox_triage()[i1]["urgent"]
+    run(again.tick())
+    again.store.update_inbox_payload(i2, note="x")
+    assert again.notifier.sent == []
 
 
 

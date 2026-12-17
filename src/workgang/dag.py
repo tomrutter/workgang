@@ -57,6 +57,26 @@ def critical_path_lengths(tasks: list[Task]) -> dict[str, float]:
     return {t.id: length(t.id) for t in tasks}
 
 
+FINISHED = (Status.DONE, Status.REJECTED, Status.CANCELLED)
+
+
+def downstream_counts(tasks: list[Task]) -> dict[str, int]:
+    """How many unfinished tasks (transitively) wait on each task: the work finishing it helps unblock."""
+    by_id = {t.id: t for t in tasks}
+    deps = dependants(tasks)
+
+    @lru_cache(maxsize=None)
+    def below(tid: str) -> frozenset[str]:
+        out: set[str] = set()
+        for c in deps.get(tid, []):
+            if c in by_id and by_id[c].status not in FINISHED:
+                out.add(c)
+            out |= below(c)
+        return frozenset(out)
+
+    return {t.id: len(below(t.id)) for t in tasks}
+
+
 def deps_satisfied(task: Task, by_id: dict[str, Task]) -> bool:
     return all(d in by_id and by_id[d].status == Status.DONE for d in task.depends_on)
 

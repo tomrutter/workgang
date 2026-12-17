@@ -1,0 +1,81 @@
+# Workgang configuration. Anything omitted falls back to built-in defaults.
+
+[git]
+main_branch = "main"
+push_after_merge = false
+land = "merge"           # or "pr": push the branch and open a pull request once the gate passes (needs gh)
+
+# [pr]
+# ci_retries = 2               # failing CI goes back to the session this many times, then to your inbox
+# review_comments = "agent"    # or "inbox"
+
+[models]
+# Default model / effort per task kind; a task's own `model:` / `effort:` wins.
+# kinds = { plan = "opus", grill = "haiku" }
+# efforts = { plan = "high" }
+tiers = ["haiku", "sonnet", "opus"]   # after a failed fix attempt, retry one tier up
+escalate = true
+
+[notify]
+# webhook_url_env = "WORKGANG_WEBHOOK"   # env var holding a webhook URL (Slack, Discord, ntfy, anything)
+# format = "slack"                       # json | slack | discord | ntfy
+desktop = false                          # desktop notification when something needs you
+
+# Agent profiles a task can use with `agent: <name>` in its front matter, e.g.
+# [agents.codex]
+# type = "cli"
+# preset = "codex"
+
+[gate]
+# Commands run in the task worktree (after rebasing onto main) before a fast-forward merge.
+commands = ["python -m pytest -q"]
+skip_for_docs_only = true
+
+# Monorepo: commands that run only when a task changed files under `paths`
+[[gate.scoped]]
+name = "frontend"
+paths = ["frontend/**"]
+commands = ["python scripts/build_frontend.py", "npm --prefix frontend run typecheck"]
+
+[scope]
+# Paths every task may write, whatever its write scope
+always = [".workgang/reviews/**", "CHANGELOG.md"]
+# Don't run two tasks at once whose write scopes overlap
+avoid_overlap = true
+
+[limits]
+max_parallel = 2
+session_budget_usd = 0.0 # cap per Claude session run, 0 = none
+task_budget_usd = 0.0    # cap per task across its sessions, 0 = none
+daily_budget_usd = 0.0   # cap per calendar day, 0 = none
+
+# Starting caps per mode, counted from the last reset (the GUI's Ledger page can change and reset them)
+[caps.unattended]
+max_tasks = 0            # distinct tasks; 0 = none
+max_usd = 0.0
+
+[claude]
+# "api_key": sessions use ANTHROPIC_API_KEY (and won't start without it).
+# "subscription": your own claude.ai login, for your personal use only. Anthropic doesn't allow tools
+# offered to other people to use claude.ai login without its approval.
+# "endpoint": any Anthropic-compatible endpoint (LiteLLM, OpenRouter, a company gateway):
+#   base_url = "https://gateway.example.com"   # without /v1
+#   api_key_env = "MY_GATEWAY_KEY"             # the variable's name; the key itself stays out of this file
+#   auth_header = "bearer"                     # or "x-api-key"
+# "local": a local Anthropic-compatible server such as Ollama (the default base_url, http://localhost:11434),
+#   LM Studio or llama.cpp. Needs model, e.g. model = "qwen3-coder". Costs are recorded as $0.
+auth = "api_key"
+model = ""
+
+[context]
+decisions_chars = 12000           # decision-log budget per briefing (newest relevant entries win)
+handoff_after_fix_attempts = 2    # this fix attempt and later ones start a fresh session from a handoff summary
+handoff_context_tokens = 120000   # hand off to a fresh session once a session's context grows past this
+
+[questions]
+live_wait_min_attended = 10       # minutes a session waits for a live answer before parking
+live_wait_min_unattended = 0
+
+# Extra permissions per task kind are appended to the defaults, e.g.
+# [permissions.build]
+# extra = ["Bash(cargo test*)"]

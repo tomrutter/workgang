@@ -124,6 +124,18 @@ def append_decision(repo: Path, task: Task, text: str) -> Path:
     return p
 
 
+def append_standing(repo: Path, task: Task, text: str) -> Path:
+    """Save the user's answer as standing guidance: every later session is briefed with standing.md."""
+    p = repo / ".workgang" / "context" / "standing.md"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if not p.exists():
+        p.write_text(STANDING_TEMPLATE, encoding="utf-8", newline="\n")
+    stamp = time.strftime("%Y-%m-%d")
+    with p.open("a", encoding="utf-8", newline="\n") as f:
+        f.write(f"\n## {stamp} · from {task.id} · {task.title}\n\n{text.strip()}\n")
+    return p
+
+
 def _read(p: Path, limit: int = 20_000) -> str:
     try:
         text = p.read_text(encoding="utf-8")

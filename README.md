@@ -5,7 +5,7 @@
 <h1 align="center">Workgang</h1>
 
 <p align="center">
-  <strong>Give it a goal. It plans the work, runs Claude Code sessions in parallel, merges what passes your tests, and saves the questions for you.</strong>
+  <strong>A controlled, reviewable workflow for Claude Code sessions: plans you approve, one worktree per task, your decisions in one inbox, and a merge gate in front of main that runs your checks.</strong>
 </p>
 
 <p align="center">
@@ -32,15 +32,24 @@
 
 ## Why Workgang
 
-One Claude Code session is easy to watch. Five at once, on the same repo, each stopping to ask you something, is not. Workgang is the crew boss for that work:
+Running several Claude Code sessions on one repository is easy to start and hard to control: who decided what, which changes reached `main`, and what was checked before they did. Workgang turns a goal into a workflow you can review at every step. What it guarantees today:
 
-- **It plans.** A planning session turns your goal into a **graph of tasks** (build, grill me, write a doc for review, wait for external data). Nothing runs until you approve the plan.
-- **It runs work in parallel, safely.** Each task gets its **own git worktree and branch**. Finished work goes through a **merge gate**: rebase, run your tests, tag a rollback point, fast-forward `main`.
-- **It never blocks on you.** When a session needs you (a question, a review, a permission, an error) it **parks cleanly** and Workgang carries on with everything else. Your answers land in one **inbox**.
-- **It respects your budget.** Every run gets a spending cap, and a **ledger** shows cost by day, task and area of the codebase.
-- **You stay in charge.** A local web GUI shows the board, the task graph and live session activity, and lets you **take over** any session in a real terminal.
+- **Persistent plans.** A planning session turns your goal into a **graph of tasks** (build, grill me, write a doc for review, wait for external data). Goals, plans, task specs and the decision log are markdown files committed under `.workgang/`, so they survive restarts and show up in your history. Nothing runs until you approve the plan.
+- **Scoped execution.** Each task gets its **own git worktree and branch**. Every tool call a Claude session makes is checked against an **allowlist** for its kind of task, and a task's **write scope** decides which of its changes can land without you. These rules govern what happens and what lands; they are not a sandbox (see below).
+- **Human decisions.** When a session needs you (a question, a review, a permission, an error) it **parks** and Workgang carries on with everything else. Your answers land in one **inbox** and are recorded in `.workgang/context/decisions.md` for later sessions.
+- **A gate in front of main.** Finished work is rebased onto `main`, checked with **your own gate commands** (skipped by default when only docs changed) and the write-scope check, optionally read by a reviewer session, tagged as a **rollback point** and fast-forwarded. Failures go back to the session that made them. With `git.land = "pr"` it opens a pull request instead.
+- **Bounded spend.** Every run gets a spending cap, and a **ledger** shows cost by day, task and area of the codebase.
 
-Workgang is built for native Windows, and works on macOS and Linux too.
+A local web GUI shows the board, the task graph and live session activity, and lets you **take over** any session in a real terminal. Workgang is built for native Windows, and works on macOS and Linux too.
+
+**What these guarantees don't cover yet.** Sessions are not sandboxed: they run as your user, and an allowed command can read files, reach the network and write outside its worktree. Verification today means your gate commands passing; acceptance criteria in a task spec guide the session and the optional reviewer, but nothing checks them mechanically. On the roadmap:
+
+- evidence-based acceptance: structured checks in task specs, commit-bound evidence and audited waivers required before merge (T13–T17);
+- integration validation: gating several tasks' combined changes before they land (T19);
+- landing with a compare-and-swap ref update, and merge operations recorded durably and reconciled after a crash (T5–T7);
+- restricted and sandboxed security profiles (T33–T36).
+
+[Production readiness](https://github.com/tomrutter/workgang/blob/main/docs/production-readiness.md) gives the current state of each area, with the tests behind it and the task that will change it.
 
 ## Quickstart
 
@@ -92,6 +101,7 @@ flowchart LR
 - **Attended mode** puts the work that needs you first. **Unattended mode** runs only work that doesn't, and collects the rest in your inbox, so you can leave it running overnight with a cap on tasks and spend.
 - Plans and task specs are markdown files committed to your repo under `.workgang/`. Runtime state lives in a gitignored SQLite file.
 - Sessions talk to Workgang through an in-process MCP server (`ask_user`, `request_review`, `propose_tasks`, `complete_task`, `report_blocked`, `share_note`), and every tool call is checked against a per-kind allowlist. You can message a running session, or all of them, without stopping it.
+- Sessions are not sandboxed. They run as your user, and an allowed tool or command can read files, reach the network and write outside its worktree. Write scopes govern which changes can land on `main`; they don't isolate a session. See the threat model in [SECURITY.md](https://github.com/tomrutter/workgang/blob/main/SECURITY.md#threat-model).
 - Optional: a read-only **reviewer** session before the gate, **pull requests** instead of local merges (CI failures and review comments go back to the session), a **model per task** with escalation after a failed fix, other agent CLIs (**Codex, Gemini, Copilot**), and **webhook or desktop notifications**.
 - `workgang doctor` checks git, Claude Code, authentication, your gate commands and the UI, and says how to fix what's missing.
 - A **Claude Code plugin** (skills plus an MCP server) lets any Claude Code session read, plan and drive a Workgang project: `/plugin install workgang --marketplace tomrutter/workgang`.
@@ -109,7 +119,7 @@ The same pages make up the [website](https://tomrutter.github.io/workgang/), wit
 | [Getting started](https://github.com/tomrutter/workgang/blob/main/docs/getting-started.md) | The demo, your first goal, the headless CLI |
 | [Concepts](https://github.com/tomrutter/workgang/blob/main/docs/concepts.md) | Goals, plans, tasks, modes, the merge gate, lean sessions, live questions, permissions |
 | [Configuration](https://github.com/tomrutter/workgang/blob/main/docs/configuration.md) | `config.toml`, authentication modes, limits, the SDK pin |
-| [Write scopes](https://github.com/tomrutter/workgang/blob/main/docs/write-scopes.md) | Keeping tasks to their part of a monorepo |
+| [Write scopes](https://github.com/tomrutter/workgang/blob/main/docs/write-scopes.md) | Keeping tasks to their part of a monorepo, and what scopes don't do |
 | [Ledger and caps](https://github.com/tomrutter/workgang/blob/main/docs/ledger-and-caps.md) | Tracking spend and making unattended mode safe |
 | [Models, effort and other agents](https://github.com/tomrutter/workgang/blob/main/docs/models-and-agents.md) | Per-task models, escalation after failed fixes, Codex / Gemini / Copilot CLIs |
 | [Reviewer and pull requests](https://github.com/tomrutter/workgang/blob/main/docs/review-and-pull-requests.md) | A read-only reviewer before the gate; landing work as PRs with CI feedback |
@@ -117,11 +127,13 @@ The same pages make up the [website](https://tomrutter.github.io/workgang/), wit
 | [Remote access](https://github.com/tomrutter/workgang/blob/main/docs/remote-access.md) | Checking in from your phone |
 | [Migrating existing work](https://github.com/tomrutter/workgang/blob/main/docs/migrating.md) | Import plans and tasks from Task Master, Backlog.md, spec-kit, TODO.md and more |
 | [Claude Code plugin](https://github.com/tomrutter/workgang/blob/main/docs/claude-code-plugin.md) | Skills and an MCP server that let any Claude Code session read, plan and drive a Workgang project |
+| [Compatibility and upgrades](https://github.com/tomrutter/workgang/blob/main/docs/compatibility.md) | Versioned `.workgang/` formats and `workgang upgrade` |
+| [Production readiness](https://github.com/tomrutter/workgang/blob/main/docs/production-readiness.md) | An honest status of crash recovery, sandboxing, secrets, platforms and more, with the tests behind each |
 | [Design decisions](https://github.com/tomrutter/workgang/blob/main/docs/PLAN.md) | Why Workgang is built the way it is |
 
 ## Status
 
-Workgang is **alpha** (0.x). The core loop is covered by 100+ tests on Windows and Linux, and the file formats under `.workgang/` may still change between minor versions. See the [changelog](https://github.com/tomrutter/workgang/blob/main/CHANGELOG.md).
+Workgang is **alpha** (0.x). The core loop is covered by 100+ tests on Windows and Linux, and the file formats under `.workgang/` may still change between minor versions. See [Production readiness](https://github.com/tomrutter/workgang/blob/main/docs/production-readiness.md) for what is and isn't ready, and the [changelog](https://github.com/tomrutter/workgang/blob/main/CHANGELOG.md).
 
 ## Contributing
 

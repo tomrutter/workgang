@@ -99,6 +99,7 @@ class Task:
     tier: int = 0               # model tiers escalated after failed fix attempts (runtime)
     pr_number: int = 0          # pull request, when the task landed as one (git.land = "pr")
     pr_url: str = ""
+    deadline: str = ""          # optional ISO date or date-time; overdue tasks rank first within a priority
     created_at: float = 0.0
     updated_at: float = 0.0
 
