@@ -6,20 +6,37 @@
 - **Python 3.11 or newer**
 - **[Claude Code](https://docs.claude.com/en/docs/claude-code)**, with `claude` on your PATH
 - **An Anthropic API key** in `ANTHROPIC_API_KEY`, or one of the other [authentication modes](configuration.md#authentication)
-- **Node.js 20.19 or newer**, only if you build the web UI from source
+- **Node.js 20.19 or newer**, only if you install from source
 
 Workgang is developed on native Windows and tested on Windows and Linux in CI. macOS works too.
 
-## From a release wheel (no Node needed)
+## From PyPI (recommended)
 
-Each [GitHub release](https://github.com/tomrutter/workgang/releases) has a wheel with the web UI already built:
+Workgang is on [PyPI](https://pypi.org/project/workgang/), with the web UI already built, so you don't need Node.js:
 
-```powershell
-pip install https://github.com/tomrutter/workgang/releases/download/v0.1.0/workgang-0.1.0-py3-none-any.whl
-workgang --version
-```
+=== "uv (recommended)"
 
-Replace the version with the latest one. `pipx install` or `uv tool install` work the same way and keep Workgang out of your project environments.
+    ```powershell
+    uv tool install workgang
+    ```
+
+=== "pipx"
+
+    ```powershell
+    pipx install workgang
+    ```
+
+=== "pip"
+
+    ```powershell
+    pip install workgang
+    ```
+
+`uv tool` and `pipx` give Workgang its own environment and put `workgang` on your PATH, which keeps it out of your projects' environments. Check it worked with `workgang --version`.
+
+To upgrade, run `uv tool upgrade workgang`, `pipx upgrade workgang` or `pip install -U workgang`. If you don't have uv yet, see [installing uv](https://docs.astral.sh/uv/getting-started/installation/).
+
+Each [GitHub release](https://github.com/tomrutter/workgang/releases) also has the same wheel attached, if you'd rather install from a file.
 
 ## From source
 

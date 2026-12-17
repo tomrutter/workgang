@@ -186,10 +186,7 @@ You need Git, Python 3.11+, [Claude Code](https://docs.claude.com/en/docs/claude
 === "Try the demo"
 
     ```powershell
-    git clone https://github.com/tomrutter/workgang
-    cd workgang
-    python scripts/build_frontend.py   # needs Node.js 20.19+
-    pip install -e .
+    uv tool install workgang   # or: pipx install workgang
     workgang demo --open
     ```
 
