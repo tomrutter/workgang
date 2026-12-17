@@ -127,6 +127,9 @@ class Engine:
         self.store = Store(self.fdir / "state.db")
         self.runner: Runner = runner or make_runner(self.config.get("claude.runner", "claude"))
         self.running: dict[str, asyncio.Task[Any]] = {}
+        # every run coroutine until it fully ends: a run leaves `running` when its session ends, but goes on
+        # to review and merge its work, which wait_idle must also wait for
+        self.inflight: set[asyncio.Task[Any]] = set()
         self.merge_lock = asyncio.Lock()
         self.wake = asyncio.Event()
         self.warnings: list[str] = []
@@ -921,8 +924,8 @@ class Engine:
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             started = await self.tick()
-            if self.running:
-                await asyncio.gather(*list(self.running.values()), return_exceptions=True)
+            if self.running or self.inflight:
+                await asyncio.gather(*list(self.running.values()), *list(self.inflight), return_exceptions=True)
                 continue
             if not started:
                 return
@@ -959,8 +962,8 @@ class Engine:
             self._fail(t.id, f"could not start: {e}" if isinstance(e, ValueError) else f"could not create worktree: {e}")
             return
         if reason and getattr(runner, "supports_resume", True):
-            self.running[t.id] = asyncio.create_task(self._handoff_then_run(t.id, cwd, pending, reason),
-                                                     name=f"handoff-{t.id}")
+            self.running[t.id] = self._track(asyncio.create_task(self._handoff_then_run(t.id, cwd, pending, reason),
+                                                                 name=f"handoff-{t.id}"))
             return
         resumes = bool(t.session_id) and getattr(runner, "supports_resume", True)
         if pending and not resumes:   # nothing to resume: a full briefing, then what happened
@@ -970,7 +973,12 @@ class Engine:
         model, effort = self.model_for(t)
         self.store.emit("run_start", {"message": message[:4000], "resume": resumes, "model": model,
                                       "effort": effort, "agent": t.agent}, task_id=t.id)
-        self.running[t.id] = asyncio.create_task(self._run(t.id, cwd, message), name=f"run-{t.id}")
+        self.running[t.id] = self._track(asyncio.create_task(self._run(t.id, cwd, message), name=f"run-{t.id}"))
+
+    def _track(self, task: asyncio.Task[Any]) -> asyncio.Task[Any]:
+        self.inflight.add(task)
+        task.add_done_callback(self.inflight.discard)
+        return task
 
     async def _handoff_then_run(self, task_id: str, cwd: Path, pending: str, reason: str) -> None:
         """Summarise the old session, then continue the task in a fresh one."""

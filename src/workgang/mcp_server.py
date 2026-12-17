@@ -326,6 +326,37 @@ def t_init_project(p: Project, a: dict[str, Any]) -> Any:
             "next": "Review .workgang/config.toml (gate.commands especially), then the user starts `workgang serve`."}
 
 
+def _migrate_args(a: dict[str, Any]) -> dict[str, Any]:
+    return {"only": [str(x) for x in a.get("only") or []] or None, "github": bool(a.get("github_issues"))}
+
+
+def t_migrate_inventory(p: Project, a: dict[str, Any]) -> Any:
+    from . import migrate
+    inv = migrate.inventory(p.repo, **_migrate_args(a))
+    d = inv.to_dict()
+    for s in d["sources"]:                # keep the answer small: titles and refs, bodies trimmed
+        for plan in s["plans"]:
+            plan["body"] = plan["body"][:500]
+            for t in plan["tasks"]:
+                t["body"] = t["body"][:300]
+    d["report"] = migrate.render(inv)
+    return d
+
+
+def t_migrate_apply(p: Project, a: dict[str, Any]) -> Any:
+    from . import migrate
+    if not p.initialised:
+        raise ToolError(f"{p.repo} is not a Workgang project yet. Ask the user whether to set it up, then call "
+                        "init_project.")
+    if p.http() is not None:
+        raise ToolError(migrate.SERVING_ERROR)
+    inv = migrate.inventory(p.repo, **_migrate_args(a))
+    return _local(lambda: migrate.apply(p.engine(), inv, goal_id=a.get("goal_id") or None))
+
+
+MIGRATE_PROPS = {"only": {**STRS, "description": "format ids to limit to, e.g. ['spec-kit', 'checklist']"},
+                 "github_issues": {"type": "boolean", "description": "also read open GitHub issues through gh"}}
+
 KINDS = [str(k) for k in Kind]
 TOOLS = [
     Tool("status", "Overview of the Workgang project: mode, what is running, inbox count, task counts by status, "
@@ -375,6 +406,15 @@ TOOLS = [
          _obj({"mode": {"type": "string", "enum": [str(m) for m in Mode]}}, ["mode"]), t_set_mode),
     Tool("init_project", "Set up Workgang in this repository (.workgang/ folder, config, context files), committed "
          "on main. Only when the user asks.", _obj(), t_init_project),
+    Tool("migrate_inventory", "Find the repository's existing plans and tasks (Task Master, Backlog.md, spec-kit, "
+         "Kiro, superpowers plans, .scratch issues, CCPM, BMAD, .claude/plans, TODO.md checklists, roadmaps and "
+         "PRDs; GitHub issues with github_issues) and show what migrate_apply would import. Changes nothing.",
+         _obj(MIGRATE_PROPS), t_migrate_inventory, read_only=True),
+    Tool("migrate_apply", "Import what migrate_inventory found: plans and tasks for the structured sources, and a "
+         "planning task for prose, in one commit on main. Additive; source files are untouched and re-runs only add "
+         "new work. Only on the user's go-ahead, and not while workgang serve is running.",
+         _obj({**MIGRATE_PROPS, "goal_id": {**STR, "description": "existing goal to put the plans under"}}),
+         t_migrate_apply),
 ]
 BY_NAME = {t.name: t for t in TOOLS}
 

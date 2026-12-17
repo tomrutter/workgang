@@ -690,3 +690,22 @@ def test_urgent_blocker_escalates_once(engine, repo, monkeypatch):
     run(again.tick())
     again.store.update_inbox_payload(i2, note="x")
     assert again.notifier.sent == []
+
+
+
+def test_wait_idle_waits_for_merges_of_finished_sessions(engine):
+    """A run leaves `running` when its session ends but then merges; wait_idle must wait for that too,
+    or `workgang run` exits with tasks stuck in merging."""
+    p = plan_of(engine)
+    a = engine.create_task(p.id, "First", "build")
+    b = engine.create_task(p.id, "Second", "build")
+    proposal = [{"key": "s", "title": "Later", "kind": "build"}]
+    engine.create_task(p.id, "Plan more", "plan", f"fake: propose {json.dumps(proposal)}\n"
+                                                  "fake: review .workgang/reviews/plan.md")
+
+    async def go():
+        await engine.wait_idle()
+        return {t.id: t.status for t in engine.store.tasks()}
+
+    statuses = run(go())
+    assert statuses[a.id] == Status.DONE and statuses[b.id] == Status.DONE, statuses

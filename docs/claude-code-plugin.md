@@ -17,6 +17,7 @@ parts:
 |---|---|
 | `workgang-model` | Goals, plans and tasks; task kinds and statuses, with the legal transitions; the dependency graph; write scopes; the inbox; notes; the ledger and caps; where everything lives under `.workgang/` |
 | `workgang-plan` | Turning what you want into a good task graph (small tasks, acceptance criteria, scopes, decisions before building), creating it, and checking a plan that Workgang's own planner proposed |
+| `workgang-migrate` | Moving a repository's existing plans and tasks (Task Master, Backlog.md, spec-kit, TODO.md, roadmaps ...) into Workgang with `workgang migrate`; see [Migrating existing work](migrating.md) |
 | `workgang-orchestrate` | Reading the board, routing inbox items, task actions (retry, message, reopen, ...), modes, caps and rollback, through the MCP tools, the CLI or the HTTP API, with a full API reference |
 
 | MCP tool | Does |
@@ -28,6 +29,7 @@ parts:
 | `create_goal`, `create_plan`, `create_task`, `edit_task` | Plan work |
 | `task_action` | Message, retry, restart, resolve, widen, reopen, reject or cancel a task |
 | `set_mode`, `init_project` | Attended, unattended or paused; set up Workgang in a repo |
+| `migrate_inventory`, `migrate_apply` | Find a repo's existing plans and tasks, then import them ([Migrating existing work](migrating.md)) |
 
 Each tool call goes to the running `workgang serve` over its HTTP API when there is one, since that process
 holds the live sessions, and otherwise opens the project directly, like the CLI. So the tools work whether
