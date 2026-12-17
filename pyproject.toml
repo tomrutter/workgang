@@ -39,7 +39,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://tomrutter.github.io/workgang/"
-Documentation = "https://github.com/tomrutter/workgang/tree/main/docs"
+Documentation = "https://tomrutter.github.io/workgang/"
 Repository = "https://github.com/tomrutter/workgang"
 Issues = "https://github.com/tomrutter/workgang/issues"
 Changelog = "https://github.com/tomrutter/workgang/blob/main/CHANGELOG.md"

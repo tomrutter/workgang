@@ -76,4 +76,6 @@ By contributing, you agree that your contributions are licensed under the projec
 
 1. Move the "Unreleased" entries in `CHANGELOG.md` under a new version heading, and set the same version in `pyproject.toml` and `src/workgang/__init__.py`.
 2. Commit, then tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
-3. The [release workflow](.github/workflows/release.yml) builds the wheel with the UI included, checks that the tag matches the package version, and publishes a GitHub release with the changelog section as its notes.
+3. The [release workflow](.github/workflows/release.yml) checks that the tag matches the package version, runs the tests, builds the wheel with the UI included, publishes a GitHub release with the changelog section as its notes, and uploads the wheel to [PyPI](https://pypi.org/project/workgang/).
+
+PyPI uploads use [trusted publishing](https://docs.pypi.org/trusted-publishers/), so no API token is stored in the repository. They run only in `tomrutter/workgang`, through the `pypi` environment. To try a release first, run the Release workflow by hand (Actions > Release > Run workflow), which uploads the current version to [TestPyPI](https://test.pypi.org/project/workgang/) through the `testpypi` environment. PyPI never accepts the same version twice, so bump the version if a release needs redoing.
