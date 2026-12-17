@@ -122,6 +122,9 @@ def cmd_status(args: argparse.Namespace) -> None:
     for t in snap["tasks"]:
         dep = f" <- {','.join(t['depends_on'])}" if t["depends_on"] else ""
         print(f"  {t['id']:>5} {t['status']:<17} {t['kind']:<9} {t['title']}{dep}")
+        why = t.get("schedule_reason")
+        if why and why["rule"] != "finished":
+            print(f"  {'':>5} why: {why['text']} [{why['rule']}]")
 
 
 def cmd_doctor(args: argparse.Namespace) -> None:

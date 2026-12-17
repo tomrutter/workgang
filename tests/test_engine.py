@@ -64,6 +64,23 @@ def test_unattended_skips_human_tasks(engine):
     assert engine.store.task(g.id).status == Status.READY
 
 
+def test_schedule_reasons_follow_a_fake_run(engine):
+    p = plan_of(engine)
+    a = engine.create_task(p.id, "A", "build", "fake: write src/a.txt a\nfake: commit a",
+                           scope=["src/**"])
+    b = engine.create_task(p.id, "B", "build", depends_on=[a.id])
+    g = engine.create_task(p.id, "Ask", "grill", "fake: ask Q?")
+    engine.set_mode(Mode.UNATTENDED)
+    engine.refresh()
+    before = engine.schedule().reasons
+    assert before[a.id]["rule"] == "starting" and before[b.id]["tasks"] == [a.id]
+    assert before[g.id]["rule"] == "mode_kind"
+    run(engine.wait_idle())
+    after = engine.schedule().reasons
+    assert after[a.id]["rule"] == after[b.id]["rule"] == "finished"
+    assert after[g.id]["rule"] == "mode_kind"
+
+
 def test_attended_prefers_human_tasks(engine):
     p = plan_of(engine)
     engine.create_task(p.id, "Build", "build")

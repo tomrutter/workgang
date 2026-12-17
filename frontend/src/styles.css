@@ -542,3 +542,9 @@ blockquote { margin: 0 0 0.3rem; padding: 0.2rem 0.5rem; border-left: 2px solid 
 .doctor td.st-ok { color: var(--teal); }
 .doctor td.st-warn { color: #8A6400; }
 .doctor td.st-fail { color: #B3261E; font-weight: 600; }
+
+/* scheduling reason: why a task is not running */
+.why { display: block; font-size: 0.8rem; color: var(--muted); margin-top: 0.2rem; }
+.task-meta .why { display: inline; margin-top: 0; }
+.why-starting { color: #1F6F3F; }
+.why-needs_human, .why-error, .why-cap_reached, .why-budget_reached, .why-auth, .why-not_on_main { color: #8A6400; }

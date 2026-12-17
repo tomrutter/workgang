@@ -25,6 +25,65 @@ log = logging.getLogger("workgang")
 GITIGNORE_LINES = [".workgang/state.db", ".workgang/state.db-*", ".workgang/STATUS.md", ".workgang/uploads/"]
 UNATTENDED_KINDS = {Kind.BUILD, Kind.PLAN}
 
+# ---- scheduling reasons -----------------------------------------------------------------------
+# Every task that is not running carries one machine-readable reason saying why (see Engine.schedule).
+# A reason is a plain dict: {"rule", "label", "text", "tasks", "inbox", "detail"}. ``rule`` is a stable
+# name from REASON_RULES; ``tasks`` names the tasks it waits on (dependencies, overlapping scopes) and
+# ``inbox`` the open inbox items it waits on. New scheduling policies add a rule here and return
+# reasons built with ``sched_reason``; clients fall back to ``text`` for rules they don't know.
+REASON_RULES: dict[str, str] = {
+    "starting": "Starting",                    # picked by the scheduler; starts on its next pass
+    "blocked_by": "Blocked",                   # dependencies not done (tasks = the unfinished ones)
+    "scope_overlap": "Scope overlap",          # a running/starting task may write the same files
+    "concurrency_limit": "Concurrency limit",  # all max_parallel slots are taken
+    "needs_human": "Needs you",                # an open question, review or permission (inbox = items)
+    "waiting_external": "Waiting for data",    # an external task waiting to be resolved by hand
+    "draft": "Draft",                          # proposed by a planner, waiting for plan approval
+    "mode_kind": "Not in this mode",           # the current mode does not start this kind of task
+    "cap_reached": "Cap reached",              # mode task/spending cap or daily budget reached
+    "budget_reached": "No budget left",        # the task's own spending budget is used up
+    "paused": "Paused",                        # the scheduler is in paused mode
+    "usage_limit": "Usage limit",              # waiting out a provider usage limit
+    "auth": "Sign-in problem",                 # the runner has no usable credentials / model
+    "not_on_main": "Checkout off main",        # the primary checkout is not on the main branch
+    "taken_over": "Taken over",                # the user is driving the task in a terminal
+    "merging": "Merging",                      # in the merge gate
+    "pr_open": "Pull request open",            # landed as a pull request; waiting for it to merge
+    "error": "Error",                          # failed; needs a retry or another action
+    "finished": "Finished",                    # done, rejected or cancelled
+}
+
+
+def sched_reason(rule: str, text: str, tasks: list[str] | None = None, inbox: list[int] | None = None,
+                 **detail: Any) -> dict[str, Any]:
+    """Build a scheduling reason. ``rule`` must be a key of REASON_RULES."""
+    assert rule in REASON_RULES, rule
+    return {"rule": rule, "label": REASON_RULES[rule], "text": text, "tasks": list(tasks or []),
+            "inbox": list(inbox or []), "detail": detail}
+
+
+class Schedule:
+    """One scheduling decision: which tasks start now, and why every other non-running task does not."""
+
+    def __init__(self) -> None:
+        self.start: list[str] = []                     # in start order
+        self.reasons: dict[str, dict[str, Any]] = {}   # task id -> reason (running tasks have none)
+        self.running: list[str] = []                   # tasks counted as running
+        self.capacity: str | None = None               # why no new session can start at all, if so
+
+    def waiting_on(self, task_id: str) -> list[str]:
+        """Tasks that are (transitively) held up by ``task_id``: their reason names it, or a task that does."""
+        out: list[str] = []
+        frontier = [task_id]
+        while frontier:
+            cur = frontier.pop()
+            for tid, r in self.reasons.items():
+                if r["rule"] in ("blocked_by", "scope_overlap") and cur in r["tasks"] and tid not in out \
+                        and tid != task_id:
+                    out.append(tid)
+                    frontier.append(tid)
+        return sorted(out)
+
 
 class Engine:
     def __init__(self, repo: Path | str, runner: Runner | None = None, config: Config | None = None):
@@ -456,24 +515,147 @@ class Engine:
             return None
         return auth.problem(self.config)
 
-    def capacity_reason(self) -> str | None:
+    def _global_block(self) -> dict[str, Any] | None:
+        """Why no task may start at all right now (ignoring free slots), as a scheduling reason."""
         if self.mode == Mode.PAUSED:
-            return "paused"
+            return sched_reason("paused", "scheduling is paused")
         if problem := self.auth_problem():
-            return problem
+            return sched_reason("auth", problem)
         if time.time() < self.paused_until:
-            return f"usage limit: waiting until {time.strftime('%H:%M', time.localtime(self.paused_until))}"
+            return sched_reason("usage_limit", "usage limit: waiting until "
+                                f"{time.strftime('%H:%M', time.localtime(self.paused_until))}", until=self.paused_until)
         daily = float(self.config.get("limits.daily_budget_usd") or 0)
         if daily > 0 and self.store.spend_today() >= daily:
-            return f"daily budget of ${daily:.2f} reached"
+            return sched_reason("cap_reached", f"daily budget of ${daily:.2f} reached", cap="daily_usd", limit=daily)
         st = self.caps_status(self.mode)
         if st["max_usd"] and st["used_usd"] >= st["max_usd"]:
-            return st["reached"]
+            return sched_reason("cap_reached", st["reached"], cap="mode_usd", limit=st["max_usd"], mode=st["mode"])
         if self.git.current_branch() != self.git.main:
-            return f"primary checkout is not on {self.git.main}"
-        if len(self.running) >= self.max_parallel:
+            return sched_reason("not_on_main", f"primary checkout is not on {self.git.main}")
+        return None
+
+    def capacity_reason(self, running: int | None = None, block: dict[str, Any] | None | bool = True) -> str | None:
+        """Why no new session can start at all, as text (``paused`` and ``at max parallel sessions`` are fixed)."""
+        if block is True:
+            block = self._global_block()
+        if block:
+            return "paused" if block["rule"] == "paused" else block["text"]
+        if (len(self.running) if running is None else running) >= self.max_parallel:
             return "at max parallel sessions"
         return None
+
+    def _status_reason(self, t: Task, by_id: dict[str, Task], inbox: dict[str, list[Any]]) -> dict[str, Any] | None:
+        """The reason implied by a task's own state; None for a ready task the scheduler must weigh."""
+        items = inbox.get(t.id, [])
+        ids = [i.id for i in items]
+        if t.status in TERMINAL:
+            return sched_reason("finished", f"{t.status}")
+        if t.taken_over:
+            return sched_reason("taken_over", "taken over: the user is working on it in a terminal")
+        if t.status == Status.DRAFT:
+            return sched_reason("draft", "proposed by a planner; waiting for the plan review")
+        if t.status == Status.BLOCKED:
+            waiting = [d for d in t.depends_on if d not in by_id or by_id[d].status != Status.DONE]
+            if not waiting:
+                return sched_reason("blocked_by", "dependencies are done; becomes ready on the next scheduler pass")
+            statuses = {d: str(by_id[d].status) if d in by_id else "missing" for d in waiting}
+            dead = dag.blocked_by_rejection(t, by_id)
+            text = "blocked by " + ", ".join(f"{d} ({statuses[d].replace('_', ' ')})" for d in waiting)
+            if dead:
+                text += "; re-plan or edit its dependencies"
+            return sched_reason("blocked_by", text, tasks=waiting, statuses=statuses, rejected=dead)
+        if t.status == Status.NEEDS_INPUT:
+            kinds = sorted({str(i.type) for i in items})
+            what = " and ".join(kinds) if kinds else "a response"
+            return sched_reason("needs_human", f"waiting for your {what}", inbox=ids, types=kinds)
+        if t.status == Status.WAITING_EXTERNAL or (t.status == Status.READY and t.kind == Kind.EXTERNAL):
+            return sched_reason("waiting_external", "waiting for external data; resolve it by hand", inbox=ids)
+        if t.status == Status.MERGING:
+            return sched_reason("merging", "in the merge gate")
+        if t.status == Status.PR_OPEN:
+            return sched_reason("pr_open", f"waiting for pull request #{t.pr_number} to merge", pr=t.pr_number)
+        if t.status == Status.ERROR:
+            first = (t.error.strip().splitlines() or ["failed"])[0][:200]
+            return sched_reason("error", f"failed: {first}; retry, restart or reject it", inbox=ids)
+        return None
+
+    def schedule(self, for_tick: bool = False) -> Schedule:
+        """Decide which ready tasks start now and record why every other non-running task does not.
+
+        ``tick`` starts exactly ``schedule().start``; views show ``reasons``. The order of the checks for a
+        ready task is: mode, global blocks (paused, sign-in, usage limit, daily/mode caps, checkout),
+        free slots, mode task cap, task budget, scope overlap. Candidates are weighed in ``candidates()`` order.
+        Views also count tasks marked running by another process (``workgang status`` next to ``workgang run``);
+        ``tick`` (``for_tick``) counts only this process's sessions, so a stale status can never wedge it.
+        """
+        sch = Schedule()
+        tasks = self.store.tasks()
+        by_id = {t.id: t for t in tasks}
+        inbox: dict[str, list[Any]] = {}
+        for item in self.store.inbox():
+            inbox.setdefault(item.task_id, []).append(item)
+        ready: list[Task] = []
+        elsewhere = set() if for_tick else {t.id for t in tasks if t.status == Status.RUNNING}
+        running = sch.running = sorted(set(self.running) | elsewhere)
+        for t in tasks:
+            if t.id in self.running or t.status == Status.RUNNING:
+                continue
+            r = self._status_reason(t, by_id, inbox)
+            if r is None:
+                ready.append(t)
+            else:
+                sch.reasons[t.id] = r
+        mode = self.mode
+        block = self._global_block()
+        sch.capacity = self.capacity_reason(len(running), block)
+        if mode == Mode.UNATTENDED:
+            for t in ready:
+                if t.kind not in UNATTENDED_KINDS:
+                    sch.reasons[t.id] = sched_reason("mode_kind", f"unattended mode does not start {t.kind} tasks",
+                                                     mode=str(mode), kind=str(t.kind))
+        cands = self.candidates()
+        if mode == Mode.PAUSED:
+            for t in ready:
+                sch.reasons[t.id] = sched_reason("paused", "scheduling is paused")
+            return sch
+        avoid = bool(self.config.get("scope.avoid_overlap", True))
+        busy: list[tuple[str, list[str]]] = [(i, self.effective_scope(by_id[i])) for i in running if i in by_id]
+        max_tasks = self.caps(str(mode))["max_tasks"]
+        counted = self._window_task_ids(str(mode)) if max_tasks else set()
+        for pos, t in enumerate(cands, 1):
+            if block:
+                sch.reasons[t.id] = {**block, "detail": {**block["detail"], "queue_position": pos}}
+                continue
+            used = len(running) + len(sch.start)
+            if used >= self.max_parallel:
+                sch.reasons[t.id] = sched_reason(
+                    "concurrency_limit", f"all {self.max_parallel} session slots are busy (#{pos} in the queue)",
+                    tasks=[*running, *sch.start], limit=self.max_parallel, queue_position=pos)
+                continue
+            if max_tasks and t.id not in counted and len(counted) >= max_tasks:
+                sch.reasons[t.id] = sched_reason(
+                    "cap_reached", f"{mode} task cap reached ({len(counted)} of {max_tasks} tasks)",
+                    cap="mode_tasks", limit=max_tasks, mode=str(mode), queue_position=pos)
+                continue
+            budget = self.budget_for(t)
+            if budget is not None and budget < 0.01:
+                sch.reasons[t.id] = sched_reason("budget_reached", "no spending budget left for its next session",
+                                                 budget_usd=budget, queue_position=pos)
+                continue
+            mine = self.effective_scope(t)
+            clash = [i for i, other in busy if mine and other and scopes.overlap(mine, other)] if avoid else []
+            if clash:
+                sch.reasons[t.id] = sched_reason("scope_overlap", f"write scope overlaps {', '.join(clash)}",
+                                                 tasks=clash, queue_position=pos)
+                continue
+            sch.start.append(t.id)
+            busy.append((t.id, mine))
+            counted.add(t.id)
+            sch.reasons[t.id] = sched_reason("starting", "starts on the next scheduler pass", queue_position=pos)
+        return sch
+
+    def schedule_reason(self, task_id: str) -> dict[str, Any] | None:
+        return self.schedule().reasons.get(task_id)
 
     async def tick(self) -> list[str]:
         self.refresh()
@@ -482,26 +664,11 @@ class Engine:
         except Exception:
             log.exception("polling pull requests failed")
         started: list[str] = []
-        avoid = bool(self.config.get("scope.avoid_overlap", True))
-        busy = [self.effective_scope(x) for x in (self.store.task(i) for i in self.running) if x]
-        mode = str(self.mode)
-        max_tasks = self.caps(mode)["max_tasks"] if self.mode != Mode.PAUSED else 0
-        counted = self._window_task_ids(mode) if max_tasks else set()
-        for t in self.candidates():
+        for tid in self.schedule(for_tick=True).start:
             if self.capacity_reason():
                 break
-            if max_tasks and t.id not in counted and len(counted) >= max_tasks:
-                continue    # task cap reached: only tasks already counted in this window may resume
-            budget = self.budget_for(t)
-            if budget is not None and budget < 0.01:
-                continue
-            mine = self.effective_scope(t)
-            if avoid and mine and any(scopes.overlap(mine, other) for other in busy):
-                continue    # another running task may write the same files; try the next candidate
-            await self.start(t.id)
-            started.append(t.id)
-            busy.append(mine)
-            counted.add(t.id)
+            await self.start(tid)
+            started.append(tid)
         if self._status_dirty:
             self._status_dirty = False
             try:
@@ -1480,6 +1647,7 @@ class Engine:
             gtasks = [t for t in tasks if any(p.id == t.plan_id and p.goal_id == g.id for p in plans)]
             goals.append({**g.to_dict(), "progress": dag.progress(gtasks)})
         live_tasks = {i.task_id for i in self.store.inbox() if i.payload.get("live") and i.id in self.live_waits}
+        sch = self.schedule()
         out_tasks = []
         for t in tasks:
             d = t.to_dict()
@@ -1490,10 +1658,12 @@ class Engine:
             d["effective_scope"] = self.effective_scope(t)
             d["scope_inherited"] = bool(d["effective_scope"]) and not t.scope
             d["effective_model"], d["effective_effort"] = self.model_for(t)
+            d["schedule_reason"] = sch.reasons.get(t.id)
             out_tasks.append(d)
         return {
             "repo": str(self.repo), "mode": str(self.mode), "max_parallel": self.max_parallel,
-            "running": sorted(self.running), "capacity": self.capacity_reason(),
+            "running": sorted(self.running), "capacity": sch.capacity,
+            "reason_rules": REASON_RULES,
             "paused_until": self.paused_until, "spend_today": self.store.spend_today(),
             "spend_total": self.store.spend_total(), "warnings": self.warnings,
             "handoff_context_tokens": int(self.config.get("context.handoff_context_tokens", 0) or 0),
@@ -1553,7 +1723,9 @@ class Engine:
         t = self.store.task(task_id)
         if t is None:
             raise KeyError(task_id)
-        return {"task": t.to_dict(), "events": self.store.events(task_id),
+        reason = self.schedule_reason(task_id)
+        return {"task": {**t.to_dict(), "schedule_reason": reason}, "schedule_reason": reason,
+                "events": self.store.events(task_id),
                 "inbox": [i.to_dict() for i in self.store.inbox(open_only=False, task_id=task_id)],
                 "comments": self.store.comments(task_id),
                 "worktree": str(self.git.worktree_path(task_id)) if self.git.worktree_exists(task_id) else None,

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNod
 import { api, taskAction } from "../api";
 import { live, useLiveMessages } from "../live";
 import type { Comment, Task, TaskDetail, TaskEvent } from "../types";
-import { KindTag, ScopeChips, StatusMark, TaskLink, ago, go, money } from "../components/bits";
+import { KindTag, ScopeChips, StatusMark, TaskLink, WhyNot, ago, go, money } from "../components/bits";
 import { Markdown } from "../components/Markdown";
 import { Terminal } from "../components/Terminal";
 import { Item } from "./Inbox";
@@ -62,6 +62,7 @@ export function TaskView({ id, tab }: { id: string; tab?: string }) {
           {t.session_id && <span className="muted">session {t.session_id.slice(0, 8)}</span>}
           {d.worktree && <span className="muted" title={d.worktree}>worktree kept</span>}
           {t.pr_url && <a href={t.pr_url} target="_blank" rel="noreferrer">Pull request #{t.pr_number}</a>}
+          <WhyNot reason={d.schedule_reason ?? t.schedule_reason} />
           <ContextMeter tokens={t.context_tokens} limit={live.snapshot?.handoff_context_tokens ?? 0} handoffs={t.handoffs} />
         </div>
         <div className="row wrap actions">
