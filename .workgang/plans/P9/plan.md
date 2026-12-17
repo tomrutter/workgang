@@ -1,7 +1,7 @@
 ---
 id: P9
 goal: G1
-title: Release 0.2 acceptance
+title: Release 0.3 acceptance
 priority: 5
 ---
 

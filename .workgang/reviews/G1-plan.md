@@ -22,7 +22,7 @@ tasks) come early in each phase so that build tasks don't start on undecided que
 | P6 | Phase E: Backend abstraction | 30 | 5.11, 5.12 | T38–T42 (5) |
 | P7 | Phase F: Operational insight | 20 | 5.15–5.17, 5.19 | T43–T50 (8) |
 | P8 | Phase G: Ecosystem and positioning | 10 | 5.13, 5.18, 5.20 | T51–T56 (6) |
-| P9 | Release 0.2 acceptance | 5 | §7 | T57–T63 (7) |
+| P9 | Release 0.3 acceptance | 5 | §7 | T57–T63 (7) |
 
 ## Tasks
 
@@ -89,8 +89,8 @@ tasks) come early in each phase so that build tasks don't start on undecided que
 | T59 | build | Release tests: security | T31, T34, T12, T30 | 1 |
 | T60 | build | Release tests: cost and limits | T43, T45 | 0.5 |
 | T61 | build | Release tests: backend compatibility | T41 | 0.5 |
-| T62 | build | Update readiness checklist, docs and CHANGELOG for 0.2 | T57, T58, T59, T60, T61, T56, T55 | 0.5 |
-| T63 | external | Tom signs off the 0.2 release | T62 | 0.2 |
+| T62 | build | Update readiness checklist, docs and CHANGELOG for 0.3 | T57, T58, T59, T60, T61, T56, T55 | 0.5 |
+| T63 | external | Tom signs off the 0.3 release | T62 | 0.2 |
 
 ## Dependency graph
 
@@ -168,14 +168,14 @@ flowchart LR
     T55["T55 Lead the product message with workflow guarantees"]
     T56["T56 Production-readiness checklist page"]
   end
-  subgraph P9["Release 0.2 acceptance"]
+  subgraph P9["Release 0.3 acceptance"]
     T57["T57 Release tests: workflow correctness"]
     T58["T58 Release tests: git correctness"]
     T59["T59 Release tests: security"]
     T60["T60 Release tests: cost and limits"]
     T61["T61 Release tests: backend compatibility"]
-    T62["T62 Update readiness checklist, docs and CHANGELOG for 0.2"]
-    T63["T63 Tom signs off the 0.2 release"]
+    T62["T62 Update readiness checklist, docs and CHANGELOG for 0.3"]
+    T63["T63 Tom signs off the 0.3 release"]
   end
   T1 --> T2
   T1 --> T3
@@ -282,4 +282,4 @@ flowchart LR
 - The sandbox (T36) is the largest task; it says to split itself with a planning task if it grows.
 - Benchmarks (T50) spend real tokens, so their budget is agreed first (T49).
 - Release tasks live in `tests/acceptance/`, one file per section-7 category, so they can run in parallel.
-- Tom pushes the `v0.2.0` tag (T63); this environment cannot.
+- Tom pushes the `v0.3.0` tag (T63); this environment cannot.
