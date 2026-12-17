@@ -1,6 +1,6 @@
 {
   "name": "workgang",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Work with a Workgang-led project from Claude Code: skills for the goal, plan and task data model, planning and orchestration, and an MCP server with tools for the board, tasks, the inbox and planning.",
   "author": {
     "name": "Tom Rutter"

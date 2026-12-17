@@ -2,7 +2,7 @@
   "mcpServers": {
     "workgang": {
       "command": "uvx",
-      "args": ["--from", "workgang==0.1.0", "workgang", "mcp", "--repo", "${CLAUDE_PROJECT_DIR}"]
+      "args": ["--from", "workgang==0.2.0", "workgang", "mcp", "--repo", "${CLAUDE_PROJECT_DIR}"]
     }
   }
 }

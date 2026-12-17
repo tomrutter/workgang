@@ -4,6 +4,15 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-17
+
+Workgang now fits into Claude Code from both sides: a plugin gives any Claude Code session skills and MCP tools for driving a Workgang project, and `workgang migrate` moves the plans and tasks a repository already keeps into Workgang.
+
+**Highlights**
+
+- Install the Claude Code plugin with `/plugin marketplace add tomrutter/workgang`, then `/plugin install workgang@workgang`. Claude can then read the board, answer the inbox with you, plan work and act on tasks. The plugin starts Workgang with `uvx`, so it doubles as an install path.
+- `workgang migrate` finds existing work in Task Master, Backlog.md, spec-kit, Kiro, superpowers, Matt Pocock's skills, CCPM, BMAD, TODO.md checklists, roadmaps and GitHub issues. It shows you what it found before importing anything.
+
 ### Added
 
 - A Claude Code plugin for working with a Workgang project from an ordinary Claude Code session. Its skills teach the data model (`workgang-model`), planning a task graph (`workgang-plan`) and driving a project (`workgang-orchestrate`); its MCP server gives Claude tools for the board, tasks, the inbox and planning. Install it from this repository's marketplace (`/plugin marketplace add tomrutter/workgang`); it starts the server with `uvx`, so it can also serve as a way to get Workgang. See [Claude Code plugin](https://tomrutter.github.io/workgang/claude-code-plugin/).
@@ -61,5 +70,6 @@ Read the [documentation](https://tomrutter.github.io/workgang/) to get started. 
 - **`workgang doctor`** (also under Settings in the GUI) checks Python, git, the repo, Claude Code and authentication, gate commands, agent CLIs, `gh` and the UI build.
 
 
-[Unreleased]: https://github.com/tomrutter/workgang/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/tomrutter/workgang/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/tomrutter/workgang/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/tomrutter/workgang/releases/tag/v0.1.0
