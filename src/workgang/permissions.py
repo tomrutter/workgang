@@ -18,6 +18,14 @@ from . import scopes
 FILE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit", "Read"}
 WRITE_TOOLS = FILE_TOOLS - {"Read"}
 SCOPE_REASON = "outside the task's write scope"
+# Claude Code built-ins that read or coordinate and that it runs without a permission prompt. Workgang's
+# PreToolUse gate leaves these to Claude Code as before; every other tool (Bash, file writes, web, other
+# MCP servers, and any tool not listed here) is checked against the allowlist first, so an allow rule in a
+# repository's .claude/settings.json can't approve it behind Workgang's back.
+NO_PROMPT_TOOLS = {"Read", "Glob", "Grep", "LS", "NotebookRead", "TodoWrite", "TodoRead", "Task", "Agent",
+                   "TaskOutput", "BashOutput", "KillShell", "KillBash", "ToolSearch", "ExitPlanMode",
+                   "EnterPlanMode", "ListMcpResourcesTool", "ReadMcpResourceTool", "TaskCreate", "TaskGet",
+                   "TaskList", "TaskUpdate", "TaskStop"}
 _SPLIT = re.compile(r"\s*(?:&&|\|\||;|\|)\s*")
 _PAT = re.compile(r"^(?P<tool>[\w*]+)(?:\((?P<arg>.*)\))?$")
 

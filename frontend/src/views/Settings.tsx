@@ -8,7 +8,8 @@ interface SettingsData {
   mode: string;
   max_parallel: number;
   paused_until: number;
-  config: any;
+  config: any;          // secrets (server.token, webhook URLs, keys) arrive as "***"
+  token_set: boolean;
   config_path: string;
   granted_permissions: Record<string, string[]>;
 }

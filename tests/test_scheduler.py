@@ -445,7 +445,7 @@ def test_reasons_in_snapshot_detail_and_api(engine):
     from starlette.testclient import TestClient
 
     from workgang.server import create_app
-    with TestClient(create_app(engine, start_engine=False)) as c:
+    with TestClient(create_app(engine, start_engine=False), base_url="http://127.0.0.1:8765") as c:
         assert c.get(f"/api/tasks/{b.id}").json()["schedule_reason"]["rule"] == "blocked_by"
         assert c.get("/api/state").json()["tasks"][1]["schedule_reason"]["tasks"] == [a.id]
 

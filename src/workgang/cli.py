@@ -79,13 +79,16 @@ def cmd_serve(args: argparse.Namespace) -> None:
         print(f"Listening beyond localhost: generated access token {token}")
     url = f"http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}/" + (f"?token={token}" if token else "")
     print(f"Workgang {__version__} · {e.repo} · {url}")
+    if host in ("0.0.0.0", "::") and not e.config.get("server.allowed_hosts"):
+        print("Reaching it by a host name rather than an IP address (e.g. a Tailscale name)? "
+              "Add the name to server.allowed_hosts.")
     for w in e.warnings:
         print(f"warning: {w}")
     if problem := e.auth_problem():
         print(f"warning: {problem}")
     if args.open:
         webbrowser.open(url)
-    uvicorn.run(create_app(e, token=token), host=host, port=port, log_level="warning")
+    uvicorn.run(create_app(e, token=token, host=host, port=port), host=host, port=port, log_level="warning")
 
 
 def cmd_goal(args: argparse.Namespace) -> None:

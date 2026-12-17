@@ -96,3 +96,15 @@ def test_workgang_builds_its_tools_and_options():
     from workgang.runner.claude import build_tools
 
     assert build_tools(Bridge()) is not None
+
+
+def test_settings_allow_rules_skip_can_use_tool():
+    """Why ClaudeRunner gates tools in a PreToolUse hook: the SDK documents that can_use_tool is not
+    invoked for calls a settings `permissions.allow` rule permits, and that PreToolUse hooks see every
+    call. If this wording goes away, re-check the precedence before relying on can_use_tool alone."""
+    src = inspect.getsource(sdk.types)
+    assert "``permissions.allow`` rules in settings" in src
+    assert "To observe or gate *every* tool call regardless of permission rules, use a" in src
+    assert {"hookEventName", "permissionDecision", "permissionDecisionReason"} <= \
+        fields(sdk.types.PreToolUseHookSpecificOutput)
+    assert {"continue_", "stopReason"} <= fields(sdk.types.SyncHookJSONOutput)

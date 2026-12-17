@@ -172,19 +172,51 @@ class ClaudeRunner:
             ok, reason = permissions.check(name, args, allow, ctx.cwd, ctx.write_scope, ctx.scope_always)
             if ok:
                 return PermissionResultAllow(updated_input=args)
+            message, interrupt = refuse(name, args, reason)
+            return PermissionResultDeny(message=message, interrupt=interrupt)
+
+        def refuse(name: str, args: dict[str, Any], reason: str) -> tuple[str, bool]:
+            """A refused call: (message for the model, whether to end its turn). Raises the permission request."""
             if reviewer:   # read-only: refuse quietly, no permission request
-                return PermissionResultDeny(message=f"Refused ({reason}). Reviewers are read-only.")
+                return f"Refused ({reason}). Reviewers are read-only.", False
             bridge.permission = permissions.request_payload(name, args, reason, ctx.cwd)
             ctx.emit("permission", bridge.permission)
-            return PermissionResultDeny(
-                message=f"Refused ({reason}). A permission request has gone to the user. End your turn now.",
-                interrupt=True)
+            return f"Refused ({reason}). A permission request has gone to the user. End your turn now.", True
+
+        async def gate(hook_input: Any, _tool_use_id: Any, _context: Any) -> dict[str, Any]:
+            """PreToolUse: Workgang's allowlist check, before Claude Code's own permission rules.
+
+            can_use_tool only runs for calls Claude Code would otherwise prompt for. `permissions.allow`
+            rules in the repository's .claude/settings.json (loaded through setting_sources=["project"],
+            which CLAUDE.md and project skills need) approve matching calls without asking it, and a
+            session could write such a rule into its own worktree. Hooks run before those rules, so the
+            check here keeps Workgang's allowlist authoritative. Allowed calls carry on unchanged (to
+            can_use_tool, which checks again, or to an allow rule); refused ones are denied here."""
+            data = hook_input if isinstance(hook_input, dict) else {}
+            name = str(data.get("tool_name") or "")
+            args = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
+            if (not name or name.startswith("mcp__workgang__") or name == "AskUserQuestion"
+                    or name in permissions.NO_PROMPT_TOOLS):
+                return {"continue_": True}    # Workgang's tools, questions, prompt-free built-ins: as before
+            ok, reason = permissions.check(name, args, allow, ctx.cwd, ctx.write_scope, ctx.scope_always)
+            if ok:
+                return {"continue_": True}
+            message, interrupt = refuse(name, args, reason)
+            out: dict[str, Any] = {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                                          "permissionDecision": "deny",
+                                                          "permissionDecisionReason": message}}
+            if interrupt:
+                out.update({"continue_": False, "stopReason": message})
+            else:
+                out["continue_"] = True
+            return out
 
         opts_kwargs: dict[str, Any] = dict(
             cwd=str(ctx.cwd),
             resume=ctx.session_id,
             mcp_servers={"workgang": build_tools(bridge, ctx.ask_live, ctx.role)},
-            hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[_keep_open])],
+            # gate also keeps the control stream open, which can_use_tool needs to fire reliably
+            hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[gate])],
                    "PostToolUse": [HookMatcher(matcher=None, hooks=[deliver_mail])]},
             can_use_tool=can_use_tool,
             permission_mode="default",
@@ -292,14 +324,21 @@ class ClaudeRunner:
         return result
 
     async def summarise(self, ctx: RunContext) -> str:
-        from claude_agent_sdk import (AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient,
+        from claude_agent_sdk import (AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, HookMatcher,
                                       PermissionResultDeny, ResultMessage, TextBlock)
         from ..context import HANDOFF_REQUEST
 
         async def no_tools(_n: str, _a: dict[str, Any], _c: Any):
             return PermissionResultDeny(message="No tools during handoff; just write the summary.")
 
+        async def no_tools_hook(_i: Any, _t: Any, _c: Any) -> dict[str, Any]:
+            # also refuses calls a repository's settings allow rule would approve without can_use_tool
+            return {"continue_": True, "hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "permissionDecision": "deny",
+                "permissionDecisionReason": "No tools during handoff; just write the summary."}}
+
         kwargs: dict[str, Any] = dict(cwd=str(ctx.cwd), resume=ctx.session_id, can_use_tool=no_tools,
+                                      hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[no_tools_hook])]},
                                       max_turns=2, setting_sources=["project"])
         if ctx.config.get("claude.cli_path"):
             kwargs["cli_path"] = ctx.config.get("claude.cli_path")
@@ -343,10 +382,6 @@ def followup(mailbox: Mailbox, bridge: Bridge) -> str:
 def auth_problem(cfg: Any) -> str | None:
     return auth.problem(cfg)
 
-
-async def _keep_open(_input: Any, _tool_use_id: Any, _context: Any) -> dict[str, Any]:
-    """No-op PreToolUse hook; keeps the control stream open so can_use_tool fires reliably."""
-    return {"continue_": True}
 
 
 def context_size(usage: Any) -> int:

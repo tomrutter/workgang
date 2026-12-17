@@ -132,7 +132,9 @@ DEFAULTS: dict[str, Any] = {
         "live_wait_min_attended": 10,
         "live_wait_min_unattended": 0,
     },
-    "server": {"host": "127.0.0.1", "port": 8765, "token": ""},
+    # allowed_hosts: extra names the server answers to (the Host header), e.g. a Tailscale MagicDNS name.
+    # localhost, loopback and IP addresses are always allowed; "*" turns the check off.
+    "server": {"host": "127.0.0.1", "port": 8765, "token": "", "allowed_hosts": []},
 }
 
 DEFAULT_TOML = """# Workgang configuration. Anything omitted falls back to built-in defaults.
@@ -229,6 +231,49 @@ def _merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
         else:
             out[k] = v
     return out
+
+
+REDACTED = "***"
+_SECRET_KEYS = {"token", "webhook_url", "password", "secret", "api_key", "apikey", "auth_token"}
+_SECRET_SUFFIXES = ("_token", "_secret", "_password", "_api_key")
+
+
+def _secret_key(key: str) -> bool:
+    k = key.lower()
+    return k in _SECRET_KEYS or k.endswith(_SECRET_SUFFIXES)
+
+
+def _redact_url(value: str) -> str:
+    """Hide the password in a URL's userinfo (https://user:pass@host)."""
+    if "://" not in value or "@" not in value:
+        return value
+    scheme, rest = value.split("://", 1)
+    netloc, sep, tail = rest.partition("/")
+    if "@" not in netloc:
+        return value
+    return f"{scheme}://{REDACTED}@{netloc.rsplit('@', 1)[1]}{sep}{tail}"
+
+
+def redact(data: Any, _key: str = "") -> Any:
+    """A copy of config data that is safe to show: secret values (the server token, webhook URLs,
+    keys, values of `env` tables) become "***", and passwords in URLs are hidden. Names of
+    environment variables (`*_env`) are kept: they aren't secrets."""
+    if isinstance(data, dict):
+        out: dict[str, Any] = {}
+        for k, v in data.items():
+            ks = str(k)
+            if ks.lower() == "env" and isinstance(v, dict):
+                out[k] = {ek: (REDACTED if ev not in ("", None) else ev) for ek, ev in v.items()}
+            elif _secret_key(ks) and not isinstance(v, (dict, list)):
+                out[k] = REDACTED if v not in ("", None) else v
+            else:
+                out[k] = redact(v, ks)
+        return out
+    if isinstance(data, list):
+        return [redact(v, _key) for v in data]
+    if isinstance(data, str):
+        return _redact_url(data)
+    return data
 
 
 class Config:
