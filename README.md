@@ -11,6 +11,7 @@
 <p align="center">
   <a href="https://github.com/tomrutter/workgang/actions/workflows/ci.yml"><img src="https://github.com/tomrutter/workgang/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/tomrutter/workgang/releases"><img src="https://img.shields.io/github/v/release/tomrutter/workgang?include_prereleases&sort=semver" alt="Latest release"></a>
+  <a href="https://pypi.org/project/workgang/"><img src="https://img.shields.io/pypi/v/workgang" alt="PyPI"></a>
   <img src="https://img.shields.io/badge/python-3.11%2B-1D2B36" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-1D2B36" alt="Windows, macOS, Linux">
   <a href="https://github.com/tomrutter/workgang/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-4C8A3F" alt="MIT license"></a>
@@ -19,6 +20,7 @@
 <p align="center">
   <a href="https://tomrutter.github.io/workgang/">Website</a> ·
   <a href="#quickstart">Quickstart</a> ·
+  <a href="https://pypi.org/project/workgang/">PyPI</a> ·
   <a href="https://tomrutter.github.io/workgang/">Docs</a> ·
   <a href="https://github.com/tomrutter/workgang/blob/main/CHANGELOG.md">Changelog</a> ·
   <a href="https://github.com/tomrutter/workgang/blob/main/CONTRIBUTING.md">Contributing</a>

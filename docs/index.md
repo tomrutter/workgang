@@ -19,6 +19,7 @@ hide:
 
 [Get started](installation.md){ .md-button .md-button--primary }
 [View on GitHub](https://github.com/tomrutter/workgang){ .md-button }
+[Get it on PyPI](https://pypi.org/project/workgang/){ .md-button }
 
 <ul class="wg-facts">
   <li>MIT licensed</li>
@@ -181,7 +182,7 @@ Finished work is rebased, checked with your own test commands, tagged as a rollb
 
 ## Get started in a minute { .wg-section }
 
-You need Git, Python 3.11+, [Claude Code](https://docs.claude.com/en/docs/claude-code) and an Anthropic API key. The demo uses a scripted runner, so you can try every screen without spending a token.
+Workgang installs from [PyPI](https://pypi.org/project/workgang/). You need Git, Python 3.11+, [Claude Code](https://docs.claude.com/en/docs/claude-code) and an Anthropic API key. The demo uses a scripted runner, so you can try every screen without spending a token.
 
 === "Try the demo"
 
