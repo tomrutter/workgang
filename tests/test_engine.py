@@ -614,6 +614,45 @@ def test_inbox_links_duplicates_explicitly(engine):
         engine.link_inbox([ib, 999])
 
 
+def test_answer_applies_only_to_selected_linked_items(engine, repo):
+    import pytest
+    p = plan_of(engine)
+    a = engine.create_task(p.id, "A", "grill", "fake: ask Which database engine?")
+    b = engine.create_task(p.id, "B", "grill", "fake: ask Which database engine?")
+    c = engine.create_task(p.id, "C", "grill", "fake: ask Which database, again?")
+    d = engine.create_task(p.id, "D", "grill", "fake: ask Unrelated question?")
+    e = engine.create_task(p.id, "E", "build", "fake: permission Bash(rm -rf build)")
+    run(engine.wait_idle())
+    ia, ib, ic, id_, ie = (next(i.id for i in engine.store.inbox() if i.task_id == t.id) for t in (a, b, c, d, e))
+    engine.link_inbox([ia, ib, ic, ie])
+    # refused before anything is answered: an unlinked item, a permission, an empty answer
+    for bad in ([id_], [ie]):
+        with pytest.raises(ValueError):
+            run(engine.respond(ia, {"answers": {"q1": "SQLite"}}, apply_to=bad))
+    with pytest.raises(ValueError):
+        run(engine.respond(ia, {"answers": {}}, apply_to=[ib]))
+    with pytest.raises(ValueError):            # a permission answer never propagates
+        run(engine.respond(ie, {"decision": "once"}, apply_to=[ia]))
+    assert all(i.open for i in engine.store.inbox()) and len(engine.store.inbox()) == 5
+    out = run(engine.respond(ia, {"answers": {"q1": "SQLite"}}, apply_to=[ib],
+                             standing="Use SQLite for local storage."))
+    assert out["applied"] == [ib] and out["skipped"] == [] and out["standing"]
+    open_ids = {i.id for i in engine.store.inbox()}
+    assert ia not in open_ids and ib not in open_ids
+    assert {ic, id_, ie} <= open_ids                 # linked but not selected: still the user's to answer
+    rb = engine.store.inbox_item(ib).response
+    assert rb["answers"] == {"q1": "SQLite"} and rb["propagated_from"] == ia
+    entries = __import__("workgang.context", fromlist=["x"]).decision_entries(repo)
+    by_task = {e_["task_id"]: e_["text"] for e_ in entries}
+    assert "SQLite" in by_task[a.id] and "SQLite" in by_task[b.id] and f"#{ia}" in by_task[b.id]
+    assert c.id not in by_task and d.id not in by_task
+    standing = (repo / ".workgang/context/standing.md").read_text()
+    assert "Use SQLite for local storage." in standing and a.id in standing
+    assert git(repo, "status", "--porcelain", "--", ".workgang/context") == ""
+    run(engine.wait_idle())
+    assert engine.store.task(b.id).status == Status.DONE
+
+
 def test_urgent_blocker_escalates_once(engine, repo, monkeypatch):
     from workgang import notify
     from workgang.engine import Engine

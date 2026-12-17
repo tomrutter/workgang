@@ -47,7 +47,8 @@ export function Inbox() {
       {[...items].sort(triageOrder).map((it) => (
         <Item key={it.id} it={it} onDone={() => { load(); live.scheduleRefresh(0); }}
           picked={items.length > 1 ? sel.includes(it.id) : undefined} onPick={() => toggle(it.id)}
-          onLink={(other) => link([it.id, other])} />
+          onLink={(other) => link([it.id, other])}
+          linked={it.type === "question" ? items.filter((o) => o.type === "question" && (it.links || []).includes(o.id)) : []} />
       ))}
     </div>
   );
@@ -79,17 +80,31 @@ function Triage({ it, onLink, onUnlink }: { it: InboxItem; onLink?: (other: numb
   );
 }
 
-export function Item({ it, onDone, picked, onPick, onLink }: {
+export function Item({ it, onDone, picked, onPick, onLink, linked = [] }: {
   it: InboxItem; onDone: () => void; picked?: boolean; onPick?: () => void; onLink?: (other: number) => void;
+  /** Open questions linked with this one: the user may tick some to receive the same answer. */
+  linked?: InboxItem[];
 }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [applyTo, setApplyTo] = useState<number[]>([]);
+  const [standingOn, setStandingOn] = useState(false);
+  const [standing, setStanding] = useState("");
+  const [confirming, setConfirming] = useState<Record<string, unknown> | null>(null);
   const respond = async (body: unknown) => {
     setBusy(true);
     setErr("");
     try { await api.post(`/api/inbox/${it.id}/respond`, body); onDone(); }
     catch (e) { setErr(String((e as Error).message)); }
     finally { setBusy(false); }
+  };
+  const targets = linked.filter((o) => applyTo.includes(o.id));
+  const answerQuestion = (body: Record<string, unknown>) => {
+    if (standingOn && !standing.trim()) { setErr("Write the standing guidance to save, or untick it."); return; }
+    const full = { ...body, ...(standingOn ? { standing } : {}) };
+    // propagating an answer is never silent: list the affected tasks and wait for a confirmation
+    if (targets.length > 0) setConfirming({ ...full, apply_to: targets.map((o) => o.id) });
+    else respond(full);
   };
   const heading: Record<InboxItem["type"], string> = {
     question: it.payload?.live ? "Claude is asking" : "Questions",
@@ -115,13 +130,63 @@ export function Item({ it, onDone, picked, onPick, onLink }: {
         <span className="muted right">{ago(it.created_at)}</span>
       </header>
       <Triage it={it} onLink={onLink} onUnlink={unlink} />
-      {it.type === "question" && <QuestionDeck payload={it.payload} busy={busy} onSubmit={respond} />}
+      {it.type === "question" && !confirming && <QuestionDeck payload={it.payload} busy={busy} onSubmit={answerQuestion} />}
+      {it.type === "question" && !confirming && (
+        <ApplyOptions linked={linked} applyTo={applyTo} setApplyTo={setApplyTo}
+          standingOn={standingOn} setStandingOn={setStandingOn} standing={standing} setStanding={setStanding} />
+      )}
+      {confirming && (
+        <div className="form apply-confirm">
+          <p>Apply this answer to {targets.length} more item{targets.length === 1 ? "" : "s"} as well as #{it.id}? Each gets its own decision-log entry, and its task resumes with your answer:</p>
+          <ul>
+            {targets.map((o) => (
+              <li key={o.id}>#{o.id} {o.task ? <><TaskLink id={o.task.id} /> {o.task.title}</> : o.task_id}</li>
+            ))}
+          </ul>
+          {standingOn && <p className="muted">Also saved as standing guidance (every later session reads it).</p>}
+          <div className="row">
+            <button disabled={busy} onClick={() => { const b = confirming; setConfirming(null); respond(b); }}>Apply to all listed</button>
+            <button className="quiet" disabled={busy} onClick={() => setConfirming(null)}>Back</button>
+          </div>
+        </div>
+      )}
       {it.type === "review" && <ReviewBox it={it} busy={busy} onSubmit={respond} />}
       {it.type === "permission" && <PermissionBox payload={it.payload} busy={busy} onSubmit={respond} />}
       {it.type === "external" && <ExternalBox payload={it.payload} busy={busy} onSubmit={respond} />}
       {it.type === "error" && <ErrorBox it={it} busy={busy} onSubmit={respond} />}
       {err && <p className="error-text">{err}</p>}
     </article>
+  );
+}
+
+/** Under a question: which linked questions get the same answer (none unless ticked), and standing guidance. */
+function ApplyOptions({ linked, applyTo, setApplyTo, standingOn, setStandingOn, standing, setStanding }: {
+  linked: InboxItem[]; applyTo: number[]; setApplyTo: (ids: number[]) => void;
+  standingOn: boolean; setStandingOn: (on: boolean) => void; standing: string; setStanding: (t: string) => void;
+}) {
+  const toggle = (id: number) => setApplyTo(applyTo.includes(id) ? applyTo.filter((x) => x !== id) : [...applyTo, id]);
+  return (
+    <div className="apply-options muted">
+      {linked.length > 0 && (
+        <div>
+          <span>Also apply this answer to linked questions (you confirm before anything is sent):</span>
+          {linked.map((o) => (
+            <label key={o.id} className="check">
+              <input type="checkbox" checked={applyTo.includes(o.id)} onChange={() => toggle(o.id)} />
+              #{o.id} {o.task ? `${o.task.id} · ${o.task.title}` : o.task_id}
+            </label>
+          ))}
+        </div>
+      )}
+      <label className="check">
+        <input type="checkbox" checked={standingOn} onChange={(e) => setStandingOn(e.target.checked)} />
+        Save as standing guidance for every session (context/standing.md)
+      </label>
+      {standingOn && (
+        <textarea rows={2} value={standing} onChange={(e) => setStanding(e.target.value)}
+          placeholder="The rule in your own words, e.g. Use SQLite for local storage." />
+      )}
+    </div>
   );
 }
 

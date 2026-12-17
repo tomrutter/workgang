@@ -223,11 +223,16 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True) -> St
 
     async def respond(r: Request) -> Response:
         b = await r.json()
+        # "apply_to" (linked items the user selected and confirmed) and "standing" (text for
+        # context/standing.md) ride along with the answer; the rest of the body is the response.
+        apply_to = b.pop("apply_to", None) or []
+        standing = str(b.pop("standing", "") or "")
         try:
-            await engine.respond(int(r.path_params["id"]), b)
-        except (KeyError, ValueError) as e:
+            out = await engine.respond(int(r.path_params["id"]), b, apply_to=[int(x) for x in apply_to],
+                                       standing=standing)
+        except (KeyError, ValueError, TypeError) as e:
             return _err(e)
-        return _json({"ok": True})
+        return _json(out)
 
     # ---- settings ---------------------------------------------------------------------------
     async def settings(r: Request) -> Response:

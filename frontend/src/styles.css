@@ -217,6 +217,9 @@ label.check { display: inline-flex; align-items: center; gap: 0.4rem; font-size:
 .item-urgent { border-top-color: var(--brick); box-shadow: 0 0 0 1px #E3B3AA; }
 .item-triage { font-size: 0.9rem; margin: -0.2rem 0 0.6rem; }
 .inbox-linkbar { font-size: 0.9rem; }
+.apply-options { font-size: 0.9rem; display: flex; flex-direction: column; gap: 0.3rem; margin-top: 0.5rem; }
+.apply-options > div { display: flex; flex-direction: column; gap: 0.2rem; }
+.apply-confirm ul { margin: 0.3rem 0 0.6rem 1.2rem; }
 .link-button { background: none; border: none; padding: 0 0.2rem; color: inherit; text-decoration: underline; cursor: pointer; font: inherit; }
 .item header { display: flex; align-items: baseline; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.5rem; }
 .item-type { font: 600 1.1rem/1.2 var(--narrow); }

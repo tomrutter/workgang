@@ -64,7 +64,21 @@ escalate = true          # notify once when an item becomes urgent
 **Linking related or duplicate items.** When two sessions ask the same thing, tick the items and choose
 **Link selected** (or click a suggested item under *Looks like*). Linking only groups the items; you still
 answer each one, and nothing is ever linked, merged or answered automatically. Suggestions are items of the
-same type whose wording mostly overlaps. **Unlink** takes an item out of its group. Over HTTP:
+same type whose wording mostly overlaps.
+
+**Answer once, apply to selected items.** Under a question that is linked with other open questions,
+tick the linked items that should get the same answer. Before anything is sent, the inbox lists the tasks
+that will receive it and waits for **Apply to all listed**. Each selected item is then answered with your
+answer (answers to identically worded questions carry over, and the full answer goes along as your note,
+marked as applied from the original item), gets its own decision-log entry, and its task resumes. Linked
+items you didn't tick stay open. Only questions propagate: reviews, permissions, external-data items and
+failures are consequential per task and are always answered one by one.
+
+**Standing guidance.** *Save as standing guidance* under a question appends the rule you write to
+`.workgang/context/standing.md` (committed on main), which every later session is briefed with.
+
+Over HTTP, add `"apply_to": [7, 9]` and/or `"standing": "..."` to the body of
+`POST /api/inbox/<id>/respond`; the reply lists the items `applied` and `skipped` (already answered). **Unlink** takes an item out of its group. Over HTTP:
 `POST /api/inbox/link` with `{"items": [3, 7]}` and `POST /api/inbox/<id>/unlink`; `GET /api/inbox` gives
 each item its `links` and, for open items, a `triage` object (`blocks`, `downstream`, `held_tasks`,
 `held_estimate`, `urgent`, `escalated_at`, `links`, `suggested_links`).

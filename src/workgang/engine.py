@@ -14,7 +14,7 @@ from . import auth, dag, ledger, scopes, specs
 from .config import DEFAULT_TOML, Config
 from .gitops import GateResult, Git, GitError
 from .models import (ACTIVE, HUMAN_KINDS, TERMINAL, Goal, InboxType, Kind, Mode, Plan, Status, Task)
-from .questions import format_answers
+from .questions import answer_of, format_answers
 from .github import GitHubCli, GitHubError
 from .models import EFFORTS
 from .notify import Notifier
@@ -1616,7 +1616,81 @@ class Engine:
             await asyncio.to_thread(self._commit_main, paths, message, task_id)
 
     # ==== human responses ======================================================================
-    async def respond(self, item_id: int, response: dict[str, Any]) -> None:
+    def propagation_targets(self, item_id: int, apply_to: list[int]) -> list[Any]:
+        """Validate "answer once, apply to selected items": every id must be an open question in
+        ``item_id``'s link group, and ``item_id`` itself a question. Nothing is chosen for the user:
+        only the ids given are returned. Approvals, permissions, external data and failures never
+        propagate, because each of those is a consequential, per-task decision."""
+        item = self.store.inbox_item(item_id)
+        if item is None or not item.open:
+            raise ValueError("no such open inbox item")
+        ids = sorted({int(i) for i in apply_to} - {item_id})
+        if not ids:
+            return []
+        if item.type != InboxType.QUESTION:
+            raise ValueError("only answers to questions can be applied to other items")
+        linked = {i.id: i for i in self.store.linked_inbox(item_id, open_only=True)}
+        out = []
+        for i in ids:
+            other = linked.get(i)
+            if other is None:
+                raise ValueError(f"inbox item #{i} is not an open item linked with #{item_id}")
+            if other.type != InboxType.QUESTION:
+                raise ValueError(f"inbox item #{i} is not a question; answer it on its own")
+            out.append(other)
+        return out
+
+    def _propagated_response(self, source: Any, target: Any, response: dict[str, Any]) -> dict[str, Any]:
+        """The answer to ``source`` as a response to ``target``: answers carried over to questions with
+        the same wording, and the whole original answer as the user's note, marked as applied."""
+        src_qs = source.payload.get("questions", [])
+        by_text = {" ".join(str(q.get("question", "")).lower().split()): q for q in src_qs}
+        answers: dict[str, Any] = {}
+        for q in target.payload.get("questions", []):
+            sq = by_text.get(" ".join(str(q.get("question", "")).lower().split()))
+            a = answer_of(sq, response) if sq else None
+            if a is not None:
+                answers[q["id"]] = a
+        src_task = self.store.task(source.task_id)
+        label = f"{source.task_id} · {src_task.title}" if src_task else source.task_id
+        note = (f"Answer to linked inbox item #{source.id} ({label}), applied here at the user's choice:\n"
+                + format_answers(src_qs, response))
+        return {"answers": answers, "text": note, "propagated_from": source.id}
+
+    async def respond(self, item_id: int, response: dict[str, Any], apply_to: list[int] | None = None,
+                      standing: str = "") -> dict[str, Any]:
+        """Act on the user's answer to an inbox item. ``apply_to``: open question items linked with it
+        that the user explicitly selected to receive the same answer (each gets its own decision-log
+        entry). ``standing``: text to append to ``context/standing.md`` as standing guidance."""
+        targets = self.propagation_targets(item_id, apply_to or [])
+        source = self.store.inbox_item(item_id)
+        assert source is not None
+        if targets and not (str(response.get("text", "")).strip()
+                            or any(answer_of(q, response) is not None for q in source.payload.get("questions", []))):
+            raise ValueError("nothing to apply: the answer is empty")
+        if standing.strip() and source.type != InboxType.QUESTION:
+            raise ValueError("only answers to questions can be saved as standing guidance")
+        await self._respond_one(item_id, response)
+        applied, skipped = [], []
+        for other in targets:
+            try:
+                await self._respond_one(other.id, self._propagated_response(source, other, response))
+                applied.append(other.id)
+            except ValueError:            # answered meanwhile, e.g. by the session's own timeout
+                skipped.append(other.id)
+        if applied:
+            self.store.emit("inbox_propagated", {"item": item_id, "applied": applied, "skipped": skipped},
+                            task_id=source.task_id)
+        saved = False
+        if standing.strip():
+            t = self.store.task(source.task_id)
+            assert t is not None
+            await self._main_commit_async([ctxmod.append_standing(self.repo, t, standing)],
+                                          f"workgang: standing guidance from {t.id}")
+            saved = True
+        return {"ok": True, "applied": applied, "skipped": skipped, "standing": saved}
+
+    async def _respond_one(self, item_id: int, response: dict[str, Any]) -> None:
         item = self.store.inbox_item(item_id)
         if item is None or not item.open:
             raise ValueError("no such open inbox item")
