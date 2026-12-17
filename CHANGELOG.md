@@ -6,7 +6,24 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 
 ## [0.1.0] - 2026-12-17
 
-First public version.
+The first public release of Workgang: run a crew of Claude Code sessions on one repository, each in its own git worktree, with a merge gate that keeps main green and an inbox that brings you only the decisions that need you.
+
+**Highlights**
+
+- Plan a goal into a task graph, approve it, and let the scheduler run tasks in parallel by priority and critical path.
+- Every task merges through a gate that rebases, runs your checks and tags a rollback point before main moves.
+- Questions, reviews, permission requests and budget stops land in one inbox. You can take over any session in a browser terminal.
+- Per-task model and effort with automatic escalation, a cost ledger with caps and budgets, write scopes for monorepos, and optional pull-request landing.
+- Built for native Windows (no WSL needed), and works on macOS and Linux too.
+
+**Install**
+
+```bash
+uv tool install workgang     # or: pipx install workgang
+workgang demo                # a token-free tour of the GUI
+```
+
+Read the [documentation](https://tomrutter.github.io/workgang/) to get started. Workgang is 0.x, so file formats under `.workgang/` may still change between minor releases. Any such change will be called out here.
 
 ### Added
 - **Planning and tasks:** goals, plans and a task DAG with five kinds (`plan`, `build`, `grill`, `review`, `external`); planner sessions propose tasks for your approval; task specs are markdown committed under `.workgang/`.
