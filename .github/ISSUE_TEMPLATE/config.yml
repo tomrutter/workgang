@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation
+    url: https://github.com/tomrutter/workgang/tree/main/docs
+    about: Installation, getting started, concepts and configuration.
+  - name: Security vulnerability
+    url: https://github.com/tomrutter/workgang/security/advisories/new
+    about: Report security issues privately, not as a public issue.
+  - name: Claude Code support
+    url: https://docs.claude.com/en/docs/claude-code
+    about: Problems with the claude CLI, sign-in or model behaviour.

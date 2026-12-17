@@ -1,0 +1,77 @@
+# Configuration
+
+Each project's settings live in `.workgang/config.toml`, created by `workgang init`. Anything you leave out falls back to the defaults in [`src/workgang/config.py`](https://github.com/tomrutter/workgang/blob/main/src/workgang/config.py), which documents every key. Some settings (concurrency, caps, per-session budget) can also be changed live in the GUI.
+
+## Common settings
+
+```toml
+[gate]
+commands = ["uv run pytest -q", "uv run ruff check ."]   # what every task must pass before it merges
+skip_for_docs_only = true                                # docs-only changes skip the commands
+max_fix_attempts = 2
+
+[limits]
+max_parallel = 3
+task_timeout_min = 90
+stall_timeout_min = 15
+session_budget_usd = 0.0   # 0 = no cap
+task_budget_usd = 0.0
+daily_budget_usd = 0.0
+
+[claude]
+auth = "api_key"           # or "subscription", "endpoint", "local"
+model = ""                 # blank = Claude Code default; required for "local"
+
+[questions]
+live_wait_min_attended = 10
+
+[permissions.build]
+extra = ["Bash(cargo test*)", "Bash(dotnet test*)"]
+```
+
+| Section | What it controls |
+|---|---|
+| `[git]` | Main branch name, worktree location, optional push after each merge, `land = "merge"` or `"pr"` |
+| `[gate]` | Merge-gate commands, timeouts, fix attempts, the optional `reviewer`, and [`[[gate.scoped]]`](write-scopes.md#per-package-gate-checks) per-package checks |
+| `[scope]` | Paths every task may write, and whether overlapping scopes may run together |
+| `[limits]` | Concurrency, watchdogs and USD caps |
+| `[caps.attended]`, `[caps.unattended]` | Starting caps per mode; see [Ledger and caps](ledger-and-caps.md) |
+| `[claude]` | Authentication, model, path to the `claude` CLI |
+| `[permissions.<kind>]` | `extra` patterns appended to a task kind's allowlist |
+| `[context]` | Briefing budgets and when sessions hand off to fresh ones |
+| `[questions]` | How long a session waits for a live answer before it parks |
+| `[models]` | Model and effort per task kind, and the tiers a task climbs after a failed fix; see [Models, effort and other agents](models-and-agents.md) |
+| `[agents.<name>]` | Agent profiles a task can run on (other CLIs, or Claude with its own model) |
+| `[notify]` | Webhook and desktop notifications; see [Messages, notes and notifications](messages-and-notes.md) |
+| `[notes]` | Who gets shared notes, and how much goes in a briefing |
+| `[pr]` | Pull-request landing (`git.land = "pr"`); see [Reviewer and pull requests](review-and-pull-requests.md) |
+| `[server]` | Host, port and token for `workgang serve` |
+
+Run `workgang doctor` after editing: it checks the gate commands, agent CLIs, `gh` for PR mode and notification settings.
+
+Permission patterns are `"Tool"` or `"Tool(glob)"`, where the glob matches a Bash command or a file path.
+
+## Authentication
+
+| `claude.auth` | Sessions use | Notes |
+|---|---|---|
+| `api_key` (default) | `ANTHROPIC_API_KEY` | If it's missing, nothing starts and the GUI says why. Workgang never falls back to a claude.ai login on its own. |
+| `subscription` | Your own claude.ai login | For your personal use on your own machine only. Make sure `ANTHROPIC_API_KEY` isn't set, or Claude Code bills the key instead. |
+| `endpoint` | Any Anthropic-compatible endpoint (LiteLLM, OpenRouter, a company gateway) | Set `base_url` and `api_key_env`, the *name* of the variable that holds the key. The key itself never goes in config.toml. |
+| `local` | A local Anthropic-compatible server such as [Ollama](https://docs.ollama.com/api/anthropic-compatibility) (the default `base_url`, `http://localhost:11434`), LM Studio or llama.cpp | Needs `model`. Costs are recorded as $0. |
+
+```toml
+[claude]
+auth = "endpoint"
+base_url = "https://gateway.example.com"   # without /v1
+api_key_env = "MY_GATEWAY_KEY"
+auth_header = "bearer"                     # or "x-api-key"
+```
+
+**About `subscription`.** [Anthropic doesn't allow](https://code.claude.com/docs/en/agent-sdk/overview) tools offered to other people to use claude.ai login without its approval. Keep the API-key default if you share Workgang or run it for others.
+
+**About local models.** Small local models often struggle with tool-heavy agent work. Pick a capable coding model with a large context window (64k or more).
+
+## The Claude Agent SDK pin
+
+Workgang pins `claude-agent-sdk` to an exact version, because the SDK is pre-1.0 and Workgang relies on its details. `tests/test_sdk_contract.py` checks every part of the SDK that Workgang uses. A weekly "SDK canary" CI job runs that test, and the runner tests, against the newest SDK release. When it's green on a new version, bump the pin in `pyproject.toml`. When it's red, the failing assertion names what changed.

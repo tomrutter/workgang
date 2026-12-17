@@ -1,0 +1,264 @@
+"""Command line interface: `workgang serve` for the GUI, plus headless commands."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import secrets
+import subprocess
+import tempfile
+import webbrowser
+from pathlib import Path
+
+from . import __version__
+from .engine import Engine
+from .models import Mode
+
+
+def _engine(args: argparse.Namespace) -> Engine:
+    repo = Path(args.repo).resolve()
+    runner = None
+    if getattr(args, "fake", False):
+        from .runner.fake import FakeRunner
+        runner = FakeRunner()
+    e = Engine(repo, runner=runner)
+    if getattr(args, "fake", False):
+        e.config.data["claude"]["runner"] = "fake"
+    e.init_project()
+    e.sync_from_files()
+    return e
+
+
+def cmd_init(args: argparse.Namespace) -> None:
+    e = _engine(args)
+    print(f"Initialised Workgang in {e.repo / '.workgang'}")
+    for w in e.warnings:
+        print(f"warning: {w}")
+
+
+def cmd_serve(args: argparse.Namespace) -> None:
+    import uvicorn
+
+    from .server import create_app
+
+    e = _engine(args)
+    e.recover()
+    host = args.host or e.config.get("server.host", "127.0.0.1")
+    port = args.port or int(e.config.get("server.port", 8765))
+    token = args.token or e.config.get("server.token", "")
+    if host not in ("127.0.0.1", "localhost", "::1") and not token:
+        token = secrets.token_urlsafe(16)
+        print(f"Listening beyond localhost: generated access token {token}")
+    url = f"http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}/" + (f"?token={token}" if token else "")
+    print(f"Workgang {__version__} · {e.repo} · {url}")
+    for w in e.warnings:
+        print(f"warning: {w}")
+    if problem := e.auth_problem():
+        print(f"warning: {problem}")
+    if args.open:
+        webbrowser.open(url)
+    uvicorn.run(create_app(e, token=token), host=host, port=port, log_level="warning")
+
+
+def cmd_goal(args: argparse.Namespace) -> None:
+    g = _engine(args).create_goal(args.title, args.body or "", auto_plan=not args.no_plan)
+    print(f"{g.id} created" + ("" if args.no_plan else " with a planning task"))
+
+
+def cmd_plan(args: argparse.Namespace) -> None:
+    p = _engine(args).create_plan(args.goal, args.title, args.body or "", with_planner=not args.no_plan,
+                                  scope=args.scope or None)
+    print(f"{p.id} created")
+
+
+def cmd_task(args: argparse.Namespace) -> None:
+    deps = [d.strip() for d in (args.after or "").split(",") if d.strip()]
+    t = _engine(args).create_task(args.plan, args.title, args.kind, args.body or "", deps, args.estimate,
+                                  scope=args.scope or None, model=args.model, effort=args.effort,
+                                  agent=args.agent)
+    print(f"{t.id} created ({t.kind})")
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    e = _engine(args)
+    e.refresh()
+    snap = e.snapshot()
+    if args.json:
+        print(json.dumps(snap, indent=2, default=str))
+        return
+    print(f"mode={snap['mode']} running={snap['running']} inbox={snap['inbox_count']} "
+          f"spend_today=${snap['spend_today']:.2f}")
+    for g in snap["goals"]:
+        print(f"\n{g['id']} {g['title']}  {g['progress']['fraction']:.0%}")
+    print()
+    for t in snap["tasks"]:
+        dep = f" <- {','.join(t['depends_on'])}" if t["depends_on"] else ""
+        print(f"  {t['id']:>5} {t['status']:<17} {t['kind']:<9} {t['title']}{dep}")
+
+
+def cmd_doctor(args: argparse.Namespace) -> None:
+    from .doctor import render, run_checks
+
+    checks = run_checks(Path(args.repo))
+    if args.json:
+        print(json.dumps([c.to_dict() for c in checks], indent=2))
+    else:
+        print(render(checks))
+    if any(c.status == "fail" for c in checks):
+        sys.exit(1)
+
+
+def cmd_inbox(args: argparse.Namespace) -> None:
+    for i in _engine(args).store.inbox():
+        print(f"#{i.id} {i.task_id} {i.type}: {json.dumps(i.payload, default=str)[:200]}")
+
+
+def cmd_respond(args: argparse.Namespace) -> None:
+    e = _engine(args)
+    asyncio.run(e.respond(args.item, json.loads(args.response)))
+    print("ok")
+
+
+def cmd_mode(args: argparse.Namespace) -> None:
+    _engine(args).set_mode(Mode(args.mode))
+    print(f"mode set to {args.mode}")
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    """Headless: run the scheduler until nothing more can start."""
+    e = _engine(args)
+    e.recover()
+    if args.mode:
+        e.set_mode(Mode(args.mode))
+
+    async def go() -> None:
+        await e.wait_idle(timeout=args.timeout)
+    asyncio.run(go())
+    cmd_status(argparse.Namespace(**{**vars(args), "json": False}))
+
+
+def cmd_demo(args: argparse.Namespace) -> None:
+    """Spin up a throwaway repo with the fake runner and sample tasks, then serve it."""
+    root = Path(tempfile.mkdtemp(prefix="workgang-demo-"))
+    repo = root / "demo"
+    repo.mkdir()
+    for c in (["init", "-b", "main"], ["config", "user.email", "demo@example.com"], ["config", "user.name", "Demo"]):
+        subprocess.run(["git", *c], cwd=repo, check=True, capture_output=True)
+    (repo / "README.md").write_text("# Demo project\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
+    (repo / ".workgang").mkdir()
+    (repo / ".workgang" / "config.toml").write_text(
+        f'[git]\nworktree_root = "{(root / "wt").as_posix()}"\n[gate]\ncommands = []\n[claude]\nrunner = "fake"\n'
+        '[questions]\nlive_wait_min_attended = 30\n',
+        encoding="utf-8")
+    e = Engine(repo)
+    e.init_project()
+    g = e.create_goal("Demo goal", "A sample goal driven by the fake runner.", auto_plan=False)
+    p = e.create_plan(g.id, "Demo plan", "Shows each kind of task.", with_planner=False,
+                      scope=["src/**", "docs/**"])
+    questions = [
+        {"question": "Where should task data be stored?", "header": "Storage",
+         "options": [
+             {"label": "SQLite", "description": "One file, transactions, easy queries",
+              "preview": "```python\ndb = sqlite3.connect('app.db')\ndb.execute('SELECT * FROM items')\n```"},
+             {"label": "JSON files", "description": "Human-readable, diff-friendly, no queries",
+              "preview": "```json\n{\n  \"items\": [{\"id\": 1, \"name\": \"first\"}]\n}\n```"},
+             {"label": "Postgres", "description": "Server process; overkill for one user",
+              "preview": "```\npostgresql://localhost:5432/app\n```"}]},
+        {"question": "Which exports do you need in the first version?", "header": "Exports", "multiSelect": True,
+         "options": [{"label": "CSV", "description": "Opens in Excel"},
+                     {"label": "Parquet", "description": "Fast columnar, for pandas/xarray"},
+                     {"label": "Excel", "description": "Formatted workbook"}]},
+        {"question": "How should dates be shown?", "header": "Dates",
+         "options": [{"label": "14.12.2026", "description": "Day first"},
+                     {"label": "2026-12-14", "description": "ISO 8601"}]},
+    ]
+    a = e.create_task(p.id, "Decide the storage format", "grill", "fake: cost 0.12\nfake: askuq " + json.dumps(questions))
+    b = e.create_task(p.id, "Write the design doc", "review", "fake: sleep 2\nfake: review .workgang/reviews/design.md",
+                      [a.id])
+    c = e.create_task(p.id, "Implement storage", "build",
+                      "fake: sleep 3\nfake: edit src/storage/db.py print('stored')\nfake: commit storage", [b.id],
+                      scope=["src/storage/**"])
+    e.create_task(p.id, "Receive sample data", "external", "Waiting for the sample CSV from finance.")
+    e.create_task(p.id, "Run a risky command", "build", "fake: sleep 1\nfake: permission rm -rf build", [c.id])
+    e.create_task(p.id, "Wire the API to shared config", "build",
+                  "fake: sleep 1\nfake: edit packages/shared/config.py TIMEOUT = 30", scope=["packages/api/**"])
+    e.create_task(p.id, "Independent build", "build",
+                  "fake: sleep 4\nfake: context 96000\nfake: cost 0.84\nfake: write packages/api/src/client.py import x\n"
+                  "fake: write packages/api/src/models.py class M: pass\nfake: commit api client\n"
+                  "fake: write packages/api/README.md # API\nfake: commit api docs", scope=["packages/api/**"])
+    e.set_caps("unattended", max_tasks=10, max_usd=5.0)
+    e.set_session_budget(1.5)
+    print(f"Demo repo at {repo}")
+    cmd_serve(argparse.Namespace(repo=str(repo), host=args.host, port=args.port, token="", open=args.open, fake=True))
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(prog="workgang", description="Orchestrate Claude Code sessions over a task DAG.")
+    ap.add_argument("--version", action="version", version=__version__)
+    ap.add_argument("-v", "--verbose", action="store_true")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def add(name: str, fn, help_: str) -> argparse.ArgumentParser:
+        p = sub.add_parser(name, help=help_)
+        p.add_argument("--repo", default=".", help="path to the managed git repo (default: .)")
+        p.set_defaults(fn=fn)
+        return p
+
+    add("init", cmd_init, "set up .workgang/ in a repo")
+    p = add("serve", cmd_serve, "run the scheduler and the web GUI")
+    p.add_argument("--host", default="")
+    p.add_argument("--port", type=int, default=0)
+    p.add_argument("--token", default="")
+    p.add_argument("--open", action="store_true", help="open the browser")
+    p.add_argument("--fake", action="store_true", help="use the fake runner (no Claude)")
+    p = add("goal", cmd_goal, "create a goal (with a planning task)")
+    p.add_argument("title")
+    p.add_argument("--body", default="")
+    p.add_argument("--no-plan", action="store_true")
+    p = add("plan", cmd_plan, "create a plan under a goal")
+    p.add_argument("goal")
+    p.add_argument("title")
+    p.add_argument("--body", default="")
+    p.add_argument("--no-plan", action="store_true")
+    p.add_argument("--scope", default="", help="default write scope for the plan's tasks, e.g. 'packages/api/**'")
+    p = add("task", cmd_task, "create a task in a plan")
+    p.add_argument("plan")
+    p.add_argument("title")
+    p.add_argument("--kind", default="build", choices=["build", "grill", "review", "external", "plan"])
+    p.add_argument("--after", default="", help="comma-separated task ids this depends on")
+    p.add_argument("--body", default="")
+    p.add_argument("--estimate", type=float, default=1.0)
+    p.add_argument("--scope", default="", help="write scope: comma-separated globs, e.g. 'packages/api/**,docs/api/**'")
+    p.add_argument("--model", default="", help="model for this task's sessions, e.g. 'haiku' or 'opus'")
+    p.add_argument("--effort", default="", choices=["", "low", "medium", "high", "xhigh", "max"])
+    p.add_argument("--agent", default="", help="agent profile from [agents.<name>] in config.toml")
+    p = add("doctor", cmd_doctor, "check that git, Claude Code, auth, the gate and the UI are ready")
+    p.add_argument("--json", action="store_true")
+    p = add("status", cmd_status, "print plans and tasks")
+    p.add_argument("--json", action="store_true")
+    add("inbox", cmd_inbox, "list items waiting on you")
+    p = add("respond", cmd_respond, "respond to an inbox item with JSON")
+    p.add_argument("item", type=int)
+    p.add_argument("response", help='e.g. \'{"answers": {"q1": "yes"}}\' or \'{"verdict": "approve"}\'')
+    p = add("mode", cmd_mode, "set attended / unattended / paused")
+    p.add_argument("mode", choices=[m.value for m in Mode])
+    p = add("run", cmd_run, "headless: run until idle")
+    p.add_argument("--mode", choices=[m.value for m in Mode])
+    p.add_argument("--timeout", type=float, default=3600)
+    p.add_argument("--fake", action="store_true")
+    p = sub.add_parser("demo", help="serve a throwaway demo repo using the fake runner")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--open", action="store_true")
+    p.set_defaults(fn=cmd_demo)
+
+    args = ap.parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

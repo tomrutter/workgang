@@ -1,0 +1,414 @@
+"""HTTP + WebSocket API and static frontend (Starlette)."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import secrets
+from pathlib import Path
+from typing import Any
+
+from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
+from starlette.routing import Mount, Route, WebSocketRoute
+from starlette.staticfiles import StaticFiles
+from starlette.websockets import WebSocket, WebSocketDisconnect
+
+from . import auth
+from .engine import Engine
+from .models import Mode
+from .pty_bridge import PtySession, takeover_command
+
+log = logging.getLogger("workgang.server")
+STATIC = Path(__file__).parent / "static"
+SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".pytest_cache"}
+
+
+def _json(data: Any, status: int = 200) -> JSONResponse:
+    return JSONResponse(json.loads(json.dumps(data, default=str)), status_code=status)
+
+
+def _err(e: Exception, status: int = 400) -> JSONResponse:
+    return JSONResponse({"error": str(e)}, status_code=status)
+
+
+def create_app(engine: Engine, token: str = "", start_engine: bool = True) -> Starlette:
+    subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+    loop_holder: dict[str, asyncio.AbstractEventLoop] = {}
+
+    def on_event(_type: str, payload: dict[str, Any]) -> None:
+        loop = loop_holder.get("loop")
+        if not loop:
+            return
+        for q in list(subscribers):
+            loop.call_soon_threadsafe(q.put_nowait, payload)
+
+    engine.store.listeners.append(on_event)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: Starlette):
+        loop_holder["loop"] = asyncio.get_running_loop()
+        if start_engine:
+            engine.start_background()
+        yield
+        await engine.shutdown()
+
+    # ---- auth -------------------------------------------------------------------------------
+    class TokenAuth(BaseHTTPMiddleware):
+        async def dispatch(self, request: Request, call_next):
+            if token and request.url.path.startswith("/api"):
+                supplied = request.headers.get("x-workgang-token") or request.query_params.get("token") \
+                    or request.cookies.get("workgang_token")
+                if not supplied or not secrets.compare_digest(supplied, token):
+                    return JSONResponse({"error": "unauthorised"}, status_code=401)
+            return await call_next(request)
+
+    def ws_ok(ws: WebSocket) -> bool:
+        if not token:
+            return True
+        supplied = ws.query_params.get("token") or ws.cookies.get("workgang_token") or ""
+        return secrets.compare_digest(supplied, token)
+
+    # ---- state ------------------------------------------------------------------------------
+    async def state(_r: Request) -> Response:
+        return _json(engine.snapshot())
+
+    async def activity(_r: Request) -> Response:
+        return _json(engine.store.recent_events(100))
+
+    async def task_detail(r: Request) -> Response:
+        try:
+            return _json(engine.task_detail(r.path_params["id"]))
+        except KeyError as e:
+            return _err(e, 404)
+
+    async def task_events(r: Request) -> Response:
+        after = int(r.query_params.get("after", 0))
+        return _json(engine.store.events(r.path_params["id"], after=after))
+
+    async def task_diff(r: Request) -> Response:
+        tid = r.path_params["id"]
+        text = await asyncio.to_thread(engine.git.diff, tid)
+        return PlainTextResponse(text)
+
+    async def review_doc(r: Request) -> Response:
+        try:
+            return PlainTextResponse(engine.read_review(r.path_params["id"], r.query_params["path"]))
+        except (FileNotFoundError, KeyError) as e:
+            return _err(e, 404)
+
+    # ---- creation & edits -------------------------------------------------------------------
+    async def create_goal(r: Request) -> Response:
+        b = await r.json()
+        try:
+            g = engine.create_goal(b["title"], b.get("body", ""), auto_plan=b.get("auto_plan", True))
+        except (KeyError, ValueError) as e:
+            return _err(e)
+        return _json(g.to_dict(), 201)
+
+    async def create_plan(r: Request) -> Response:
+        b = await r.json()
+        try:
+            p = engine.create_plan(b["goal_id"], b["title"], b.get("body", ""), b.get("with_planner", True),
+                                   scope=b.get("scope"))
+        except (KeyError, ValueError) as e:
+            return _err(e)
+        return _json(p.to_dict(), 201)
+
+    async def create_task(r: Request) -> Response:
+        b = await r.json()
+        try:
+            t = engine.create_task(b["plan_id"], b["title"], b.get("kind", "build"), b.get("body", ""),
+                                   b.get("depends_on", []), float(b.get("estimate", 1.0)), int(b.get("priority", 0)),
+                                   scope=b.get("scope"), model=str(b.get("model") or ""),
+                                   effort=str(b.get("effort") or ""), agent=str(b.get("agent") or ""))
+        except (KeyError, ValueError) as e:
+            return _err(e)
+        return _json(t.to_dict(), 201)
+
+    async def edit_plan(r: Request) -> Response:
+        b = await r.json()
+        try:
+            p = engine.edit_plan(r.path_params["id"], **b)
+        except (KeyError, ValueError) as e:
+            return _err(e)
+        return _json(p.to_dict())
+
+    async def edit_task(r: Request) -> Response:
+        b = await r.json()
+        try:
+            t = engine.edit_task(r.path_params["id"], **b)
+        except (KeyError, ValueError) as e:
+            return _err(e)
+        return _json(t.to_dict())
+
+    async def task_action(r: Request) -> Response:
+        b = await r.json()
+        try:
+            t = await engine.task_action(r.path_params["id"], b["action"], b.get("text", ""))
+        except (KeyError, ValueError) as e:
+            return _err(e)
+        return _json(t.to_dict())
+
+    async def send_message(r: Request) -> Response:
+        b = await r.json()
+        try:
+            how = engine.send_message(r.path_params["id"], str(b.get("text", "")))
+        except (KeyError, ValueError) as e:
+            return _err(e)
+        return _json({"delivery": how})
+
+    async def broadcast(r: Request) -> Response:
+        b = await r.json()
+        try:
+            sent = engine.broadcast(str(b.get("text", "")), b.get("task_ids") or None)
+        except (KeyError, ValueError) as e:
+            return _err(e)
+        return _json({"sent": sent})
+
+    async def notes(r: Request) -> Response:
+        return _json(engine.store.notes(task_id=r.query_params.get("task"), plan_id=r.query_params.get("plan"),
+                                        limit=int(r.query_params.get("limit", 300))))
+
+    async def doctor(_r: Request) -> Response:
+        from .doctor import run_checks
+        checks = await asyncio.to_thread(run_checks, engine.repo, engine.config)
+        return _json([c.to_dict() for c in checks])
+
+    async def poll_prs(_r: Request) -> Response:
+        await engine.poll_prs(force=True)
+        return _json({"ok": True})
+
+    async def add_comment(r: Request) -> Response:
+        b = await r.json()
+        return _json(engine.store.add_comment(r.path_params["id"], b.get("body", ""), b.get("quote", "")), 201)
+
+    # ---- inbox ------------------------------------------------------------------------------
+    async def inbox(r: Request) -> Response:
+        open_only = r.query_params.get("all") is None
+        items = engine.store.inbox(open_only=open_only)
+        tasks = {t.id: t for t in engine.store.tasks()}
+        out = []
+        for i in items:
+            d = i.to_dict()
+            t = tasks.get(i.task_id)
+            d["task"] = {"id": t.id, "title": t.title, "kind": str(t.kind), "status": str(t.status)} if t else None
+            out.append(d)
+        return _json(out)
+
+    async def respond(r: Request) -> Response:
+        b = await r.json()
+        try:
+            await engine.respond(int(r.path_params["id"]), b)
+        except (KeyError, ValueError) as e:
+            return _err(e)
+        return _json({"ok": True})
+
+    # ---- settings ---------------------------------------------------------------------------
+    async def settings(r: Request) -> Response:
+        if r.method == "PUT":
+            b = await r.json()
+            if "mode" in b:
+                engine.set_mode(Mode(b["mode"]))
+            if "max_parallel" in b:
+                engine.set_max_parallel(int(b["max_parallel"]))
+            if b.get("clear_pause"):
+                engine.store.set_setting("paused_until", 0.0)
+                engine.poke()
+        perms = {k: engine.store.get_setting(f"perm_extra:{k}", []) for k in ("build", "plan", "grill", "review")}
+        return _json({"mode": str(engine.mode), "max_parallel": engine.max_parallel,
+                      "paused_until": engine.paused_until, "config": engine.config.data,
+                      "config_path": str(engine.config.path), "granted_permissions": perms})
+
+    async def rollback_points(_r: Request) -> Response:
+        return _json(await asyncio.to_thread(engine.git.rollback_tags))
+
+    async def rollback(r: Request) -> Response:
+        b = await r.json()
+        try:
+            reopened = await engine.rollback(b["task_id"])
+        except (KeyError, ValueError) as e:
+            return _err(e)
+        return _json({"reopened": reopened})
+
+    # ---- ledger & caps ----------------------------------------------------------------------
+    async def ledger_costs(_r: Request) -> Response:
+        return _json(await asyncio.to_thread(engine.ledger_summary))
+
+    async def ledger_commits(r: Request) -> Response:
+        return _json(engine.ledger_commits(int(r.query_params.get("limit", 300))))
+
+    async def caps(r: Request) -> Response:
+        if r.method == "PUT":
+            b = await r.json()
+            try:
+                if "mode" in b:
+                    engine.set_caps(b["mode"], b.get("max_tasks"), b.get("max_usd"))
+                if "session_budget_usd" in b:
+                    engine.set_session_budget(float(b["session_budget_usd"]))
+            except (KeyError, ValueError) as e:
+                return _err(e)
+        return _json({"caps": {m: engine.caps_status(m) for m in ("attended", "unattended")},
+                      "session_budget_usd": engine.session_budget_usd})
+
+    async def caps_reset(r: Request) -> Response:
+        b = await r.json()
+        try:
+            engine.reset_caps(b["mode"])
+        except (KeyError, ValueError) as e:
+            return _err(e)
+        return _json({"caps": engine.caps_status(b["mode"])})
+
+    # ---- docs browser -----------------------------------------------------------------------
+    async def docs_tree(_r: Request) -> Response:
+        def walk() -> list[str]:
+            out = []
+            root = engine.repo
+            for p in root.rglob("*.md"):
+                rel = p.relative_to(root)
+                if any(part in SKIP_DIRS for part in rel.parts):
+                    continue
+                out.append(rel.as_posix())
+            return sorted(out, key=lambda s: (not s.startswith(".workgang"), s.count("/"), s))
+        return _json(await asyncio.to_thread(walk))
+
+    async def docs_file(r: Request) -> Response:
+        rel = r.query_params.get("path", "")
+        p = (engine.repo / rel).resolve()
+        if not str(p).startswith(str(engine.repo)) or not p.is_file():
+            return _err(FileNotFoundError(rel), 404)
+        return PlainTextResponse(p.read_text(encoding="utf-8", errors="replace"))
+
+    # ---- websockets -------------------------------------------------------------------------
+    async def ws_events(ws: WebSocket) -> None:
+        if not ws_ok(ws):
+            await ws.close(code=4401)
+            return
+        await ws.accept()
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        subscribers.add(q)
+        try:
+            await ws.send_text(json.dumps({"type": "hello", "data": engine.snapshot()}, default=str))
+            while True:
+                msg = await q.get()
+                await ws.send_text(json.dumps(msg, default=str))
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            subscribers.discard(q)
+
+    async def ws_term(ws: WebSocket) -> None:
+        if not ws_ok(ws):
+            await ws.close(code=4401)
+            return
+        tid = ws.path_params["id"]
+        await ws.accept()
+        try:
+            info = await engine.takeover_start(tid)
+        except (KeyError, ValueError) as e:
+            await ws.send_text(json.dumps({"type": "error", "text": str(e)}))
+            await ws.close()
+            return
+        fake = engine.config.get("claude.runner") == "fake"
+        argv = takeover_command(info["session_id"], engine.config.get("claude.cli_path", ""), fake=fake)
+        cols = int(ws.query_params.get("cols", 120))
+        rows = int(ws.query_params.get("rows", 32))
+        pty = PtySession(argv, Path(info["cwd"]), cols, rows, env=None if fake else auth.session_env(engine.config))
+        try:
+            await pty.start()
+        except Exception as e:
+            await ws.send_text(json.dumps({"type": "error", "text": f"could not start terminal: {e}"}))
+            await ws.close()
+            return
+        await ws.send_text(json.dumps({"type": "started", "argv": argv, "cwd": info["cwd"]}))
+
+        async def pump_out() -> None:
+            while True:
+                data = await pty.queue.get()
+                if data is None:
+                    await ws.send_text(json.dumps({"type": "exit"}))
+                    return
+                await ws.send_bytes(data)
+
+        out_task = asyncio.create_task(pump_out())
+        try:
+            while True:
+                msg = await ws.receive()
+                if msg["type"] == "websocket.disconnect":
+                    break
+                if msg.get("text") is not None:
+                    m = json.loads(msg["text"])
+                    if m.get("type") == "input":
+                        pty.write(m.get("data", ""))
+                    elif m.get("type") == "resize":
+                        pty.resize(int(m.get("cols", 120)), int(m.get("rows", 32)))
+                    elif m.get("type") == "close":
+                        break
+        except WebSocketDisconnect:
+            pass
+        finally:
+            out_task.cancel()
+            pty.close()
+            with contextlib.suppress(Exception):
+                await ws.close()
+        # the task stays 'taken over' until the user picks an action (POST /api/tasks/{id}/takeover_end)
+
+    async def takeover_end(r: Request) -> Response:
+        b = await r.json()
+        try:
+            t = await engine.takeover_end(r.path_params["id"], b.get("action", "resume"), b.get("text", ""))
+        except (KeyError, ValueError) as e:
+            return _err(e)
+        return _json(t.to_dict())
+
+    # ---- frontend ---------------------------------------------------------------------------
+    async def spa(_r: Request) -> Response:
+        index = STATIC / "index.html"
+        if index.exists():
+            return FileResponse(index)
+        fallback = STATIC / "fallback.html"
+        return HTMLResponse(fallback.read_text(encoding="utf-8") if fallback.exists() else
+                            "<h1>Workgang</h1><p>Frontend not built. Run <code>npm run build</code> in frontend/.</p>")
+
+    routes = [
+        Route("/api/state", state),
+        Route("/api/activity", activity),
+        Route("/api/goals", create_goal, methods=["POST"]),
+        Route("/api/plans", create_plan, methods=["POST"]),
+        Route("/api/plans/{id}", edit_plan, methods=["PATCH"]),
+        Route("/api/tasks", create_task, methods=["POST"]),
+        Route("/api/tasks/{id}", task_detail),
+        Route("/api/tasks/{id}", edit_task, methods=["PATCH"]),
+        Route("/api/tasks/{id}/events", task_events),
+        Route("/api/tasks/{id}/diff", task_diff),
+        Route("/api/tasks/{id}/review", review_doc),
+        Route("/api/tasks/{id}/action", task_action, methods=["POST"]),
+        Route("/api/tasks/{id}/comments", add_comment, methods=["POST"]),
+        Route("/api/tasks/{id}/message", send_message, methods=["POST"]),
+        Route("/api/broadcast", broadcast, methods=["POST"]),
+        Route("/api/notes", notes),
+        Route("/api/doctor", doctor),
+        Route("/api/prs/poll", poll_prs, methods=["POST"]),
+        Route("/api/tasks/{id}/takeover_end", takeover_end, methods=["POST"]),
+        Route("/api/inbox", inbox),
+        Route("/api/inbox/{id:int}/respond", respond, methods=["POST"]),
+        Route("/api/settings", settings, methods=["GET", "PUT"]),
+        Route("/api/rollback", rollback_points),
+        Route("/api/rollback", rollback, methods=["POST"]),
+        Route("/api/ledger/costs", ledger_costs),
+        Route("/api/ledger/commits", ledger_commits),
+        Route("/api/caps", caps, methods=["GET", "PUT"]),
+        Route("/api/caps/reset", caps_reset, methods=["POST"]),
+        Route("/api/docs", docs_tree),
+        Route("/api/docs/file", docs_file),
+        WebSocketRoute("/ws/events", ws_events),
+        WebSocketRoute("/ws/term/{id}", ws_term),
+    ]
+    if (STATIC / "assets").exists():
+        routes.append(Mount("/assets", StaticFiles(directory=STATIC / "assets"), name="assets"))
+    routes.append(Route("/{path:path}", spa))
+    return Starlette(routes=routes, lifespan=lifespan, middleware=[Middleware(TokenAuth)])

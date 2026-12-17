@@ -1,0 +1,73 @@
+# Concepts
+
+## Goals, plans and tasks
+
+A **goal** is what you want. A **plan** is one way of getting there, made of **tasks** that depend on each other. A planning session proposes the tasks as drafts plus a review document; when you approve, the drafts become live.
+
+| Concept | Where it lives |
+|---|---|
+| Goals, plans, task specs (title, kind, deps, acceptance criteria, outcome) | `.workgang/goals/`, `.workgang/plans/P*/plan.md`, `.workgang/plans/P*/tasks/T*.md`, committed to main |
+| Project context | `.workgang/context/global.md` and `standing.md` (yours, in every briefing) and `decisions.md` (append-only log of answers and approvals; briefings get the relevant entries) |
+| Review documents | `.workgang/reviews/<task>.md`, merged into main once approved |
+| Runtime state (statuses, events, inbox, spend) | `.workgang/state.db` (SQLite, gitignored) |
+| Live snapshot | `.workgang/STATUS.md` (generated, gitignored) |
+| Worktrees | `~/.workgang/worktrees/<repo>/<task>` on branch `workgang/<task>` |
+| Rollback points | tags `workgang/pre-<task>` on main |
+
+You can edit task files by hand; Workgang picks up the changes on its next start.
+
+**Task kinds:**
+
+| Kind | What the session does |
+|---|---|
+| `plan` | Breaks a goal into tasks and proposes them for your review |
+| `build` | Changes code in its worktree; its branch goes through the merge gate |
+| `grill` | Asks you questions until a decision is clear, and records the answers |
+| `review` | Writes a document for you to approve, with inline comments |
+| `external` | Waits for something outside Workgang, such as data from a colleague, which you mark as received |
+
+**Statuses:** `draft`, `blocked`, `ready`, `running`, `needs_input`, `waiting_external`, `merging`, `done`, `rejected`, `error`, `cancelled`.
+
+## Modes
+
+- **Attended:** tasks that need you (grill, review) are picked first; builds keep running up to the concurrency cap.
+- **Unattended:** only `build` and `plan` tasks start. Anything that needs you parks as `needs_input` and frees its slot.
+- **Paused:** nothing new starts.
+
+Within a mode, tasks are ordered by plan priority, then task priority, then critical-path length (the longest remaining chain of dependants), then age.
+
+## The merge gate
+
+When a build task finishes: commit leftovers → rebase onto main → run `gate.commands` (skipped for docs-only changes) → tag `workgang/pre-<task>` → fast-forward main.
+
+If the rebase conflicts or the checks fail, the same session resumes with the output and fixes it, up to `gate.max_fix_attempts` times. After that the task goes to `error`, and its worktree is kept so you can diagnose it. Every merge can be rolled back from the GUI to its `workgang/pre-<task>` tag.
+
+Optionally, a read-only reviewer session reads the change first, and with `git.land = "pr"` the last step opens a pull request instead of fast-forwarding main. See [Reviewer and pull requests](review-and-pull-requests.md).
+
+## Lean sessions
+
+Every task starts its own session, briefed with only what it needs: `global.md`, your curated `standing.md`, the decision-log entries from its own plan and from the tasks it depends on (newest first, within `context.decisions_chars`), the outcomes of its dependencies, and its spec. Never other sessions' transcripts.
+
+A task keeps its session across questions and reviews. From the second merge-gate fix attempt, or once its context passes `context.handoff_context_tokens`, it hands off instead: the old session writes a summary and the work continues in a fresh one. The task page shows each session's context size.
+
+## Live questions
+
+Claude Code's built-in `AskUserQuestion` and Workgang's own `ask_user` both appear in the GUI as a question deck: one question at a time, tabs by topic, option tiles with descriptions, a preview pane (code, mockups), multi-select, a free-text "something else", keyboard shortcuts (1–9, ← →, Enter), a review step, and "reply in my own words".
+
+In attended mode the session waits for you, still running, for up to `questions.live_wait_min_attended` minutes, and your answer goes straight back into it. If you don't answer in time, the task parks, frees its slot, and resumes with your answers later. Every answer is recorded in the decision log.
+
+## Tools and permissions
+
+Sessions talk to Workgang through an in-process MCP server: `ask_user`, `request_review`, `propose_tasks`, `complete_task`, `report_blocked` and `share_note` (see [Messages, notes and notifications](messages-and-notes.md)).
+
+Every tool call goes through a per-kind **allowlist** (see `config.toml`). Compound shell commands must match the allowlist part by part, and file edits outside the worktree are refused. Anything else becomes a permission request in your inbox, where you can allow it once, always allow it for that kind, or deny it.
+
+## Limits and safety
+
+- **Concurrency:** `max_parallel` sessions, adjustable live in the GUI.
+- **Watchdogs:** a task timeout and a stall watchdog.
+- **Money:** per-session, per-task, per-mode and daily USD caps. See [Ledger and caps](ledger-and-caps.md).
+- **Usage limits:** when a subscription usage limit is hit, scheduling pauses until the reset time.
+- **Crash safety:** on restart, any task left running resumes its Claude session (by session ID) with a note. Orphaned worktrees are pruned.
+
+The design rationale is in [PLAN.md](PLAN.md).

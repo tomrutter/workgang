@@ -1,0 +1,1608 @@
+"""The Workgang engine: owns the store, schedules tasks, runs sessions and merges their work."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from pathlib import Path
+from typing import Any
+
+from . import context as ctxmod
+from . import auth, dag, ledger, scopes, specs
+from .config import DEFAULT_TOML, Config
+from .gitops import GateResult, Git, GitError
+from .models import (ACTIVE, HUMAN_KINDS, TERMINAL, Goal, InboxType, Kind, Mode, Plan, Status, Task)
+from .questions import format_answers
+from .github import GitHubCli, GitHubError
+from .models import EFFORTS
+from .notify import Notifier
+from .runner import Bridge, Mailbox, RunContext, Runner, make_runner
+from .store import Store
+
+log = logging.getLogger("workgang")
+
+GITIGNORE_LINES = [".workgang/state.db", ".workgang/state.db-*", ".workgang/STATUS.md", ".workgang/uploads/"]
+UNATTENDED_KINDS = {Kind.BUILD, Kind.PLAN}
+
+
+class Engine:
+    def __init__(self, repo: Path | str, runner: Runner | None = None, config: Config | None = None):
+        self.repo = Path(repo).resolve()
+        self.fdir = self.repo / ".workgang"
+        self.fdir.mkdir(parents=True, exist_ok=True)
+        self.config = config or Config.load(self.repo)
+        wt_root = self.config.get("git.worktree_root") or None
+        self.git = Git(self.repo, self.config.get("git.main_branch", "main"), Path(wt_root) if wt_root else None)
+        self.store = Store(self.fdir / "state.db")
+        self.runner: Runner = runner or make_runner(self.config.get("claude.runner", "claude"))
+        self.running: dict[str, asyncio.Task[Any]] = {}
+        self.merge_lock = asyncio.Lock()
+        self.wake = asyncio.Event()
+        self.warnings: list[str] = []
+        self._status_dirty = True
+        self._loop_task: asyncio.Task[Any] | None = None
+        self.live_waits: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self.mailboxes: dict[str, Mailbox] = {}       # running sessions' message queues, by task id
+        self._agent_runners: dict[str, Runner] = {}
+        self.github: Any = None                       # GitHubCli, created on first use (tests inject a fake)
+        self._last_pr_poll = 0.0
+        self.notifier = Notifier(lambda: self.config, self._task_title,
+                                 lambda text: self.store.emit("warning", {"text": text}, persist=False))
+        self.store.listeners.append(self._on_store_event)
+        self.store.listeners.append(self.notifier.on_event)
+
+    # ==== setup ================================================================================
+    def init_project(self) -> None:
+        """Create .workgang/ scaffolding in the repo and commit it on main."""
+        self.warnings = self.git.ensure_ready()
+        cfg = self.fdir / "config.toml"
+        created: list[Path] = []
+        if not cfg.exists():
+            cfg.write_text(DEFAULT_TOML, encoding="utf-8", newline="\n")
+            created.append(cfg)
+        created += ctxmod.ensure_context_files(self.repo)
+        gi = self.repo / ".gitignore"
+        existing = gi.read_text(encoding="utf-8").splitlines() if gi.exists() else []
+        missing = [ln for ln in GITIGNORE_LINES if ln not in existing]
+        if missing:
+            with gi.open("a", encoding="utf-8", newline="\n") as f:
+                if existing and existing[-1].strip():
+                    f.write("\n")
+                f.write("# Workgang runtime state\n" + "\n".join(missing) + "\n")
+            created.append(gi)
+        claude_md = self.repo / "CLAUDE.md"
+        text = claude_md.read_text(encoding="utf-8") if claude_md.exists() else ""
+        for old in ctxmod.OLD_POINTERS:
+            text = text.replace(old, ctxmod.CLAUDE_POINTER)
+        if ctxmod.CLAUDE_POINTER not in text:
+            text = text.rstrip("\n") + ("\n\n" if text.strip() else "") + ctxmod.CLAUDE_POINTER + "\n"
+        if not claude_md.exists() or text != claude_md.read_text(encoding="utf-8"):
+            claude_md.write_text(text, encoding="utf-8", newline="\n")
+            created.append(claude_md)
+        self.config = Config.load(self.repo)
+        ctx = self.fdir / "context"
+        to_commit = [p for p in [cfg, gi, claude_md, ctx / "global.md", ctx / "decisions.md", ctx / "standing.md"]
+                     if p.exists()]
+        self._commit_main(to_commit, "workgang: initialise project")
+
+    def sync_from_files(self) -> None:
+        """Import spec files into the DB (spec fields only; runtime state is kept)."""
+        goals, plans, tasks = specs.load_all(self.repo)
+        for g in goals:
+            self.store.upsert_goal(g)
+            self.store.bump_counter_to("G", specs.numeric_suffix(g.id))
+        for p in plans:
+            self.store.upsert_plan(p)
+            self.store.bump_counter_to("P", specs.numeric_suffix(p.id))
+        for t in tasks:
+            self.store.bump_counter_to("T", specs.numeric_suffix(t.id))
+            cur = self.store.task(t.id)
+            if cur is None:
+                t.status = Status.BLOCKED
+                self.store.insert_task(t)
+            else:
+                changes = {k: getattr(t, k) for k in ("title", "body", "depends_on", "priority", "estimate", "kind",
+                                                      "scope", "model", "effort", "agent")
+                           if getattr(cur, k) != getattr(t, k)}
+                if changes:
+                    self.store.update_task(t.id, **changes)
+        try:
+            dag.validate(self.store.tasks())
+        except ValueError as e:
+            self.warnings.append(f"task graph problem: {e}")
+
+    def recover(self) -> None:
+        """Reconcile tasks left mid-flight by a previous process."""
+        for t in self.store.tasks():
+            if t.status in ACTIVE:
+                msg = ("Workgang restarted while you were working. Check the worktree state and continue the task."
+                       if t.status == Status.RUNNING else
+                       "Workgang restarted during the merge. Make sure everything is committed, then call complete_task again.")
+                self.store.set_status(t.id, Status.READY, pending_message=msg if t.session_id else "",
+                                      taken_over=False)
+            elif t.taken_over:
+                self.store.update_task(t.id, taken_over=False)
+        live = {t.id for t in self.store.tasks() if t.status not in TERMINAL}
+        try:
+            removed = self.git.prune_orphans(live)
+            if removed:
+                log.info("pruned orphan worktrees: %s", removed)
+        except GitError as e:
+            self.warnings.append(str(e))
+
+    # ==== settings =============================================================================
+    @property
+    def mode(self) -> Mode:
+        return Mode(self.store.get_setting("mode", Mode.ATTENDED.value))
+
+    def set_mode(self, mode: Mode | str) -> None:
+        self.store.set_setting("mode", Mode(mode).value)
+        self.poke()
+
+    @property
+    def max_parallel(self) -> int:
+        return int(self.store.get_setting("max_parallel", self.config.get("limits.max_parallel", 2)))
+
+    def set_max_parallel(self, n: int) -> None:
+        self.store.set_setting("max_parallel", max(0, int(n)))
+        self.poke()
+
+    @property
+    def paused_until(self) -> float:
+        return float(self.store.get_setting("paused_until", 0.0))
+
+    def allow_for(self, task: Task) -> list[str]:
+        extra = self.store.get_setting(f"perm_extra:{task.kind}", [])
+        return [*self.config.allow_list(str(task.kind)), *extra]
+
+    # ==== caps & budgets =======================================================================
+    def caps(self, mode: Mode | str) -> dict[str, Any]:
+        mode = str(Mode(mode))
+        base = dict(self.config.get(f"caps.{mode}", {}) or {})
+        base.update(self.store.get_setting(f"caps:{mode}", {}))
+        return {"max_tasks": int(base.get("max_tasks") or 0), "max_usd": float(base.get("max_usd") or 0.0)}
+
+    def set_caps(self, mode: Mode | str, max_tasks: int | None = None, max_usd: float | None = None) -> None:
+        mode = str(Mode(mode))
+        cur = self.caps(mode)
+        if max_tasks is not None:
+            cur["max_tasks"] = max(0, int(max_tasks))
+        if max_usd is not None:
+            cur["max_usd"] = max(0.0, float(max_usd))
+        self.store.set_setting(f"caps:{mode}", cur)
+        self.poke()
+
+    def reset_caps(self, mode: Mode | str) -> None:
+        self.store.set_setting(f"caps_reset:{Mode(mode)}", time.time())
+        self.store.emit("caps_reset", {"mode": str(Mode(mode))})
+        self.poke()
+
+    @property
+    def session_budget_usd(self) -> float:
+        return float(self.store.get_setting("session_budget_usd", self.config.get("limits.session_budget_usd", 0) or 0))
+
+    def set_session_budget(self, usd: float) -> None:
+        self.store.set_setting("session_budget_usd", max(0.0, float(usd)))
+
+    def caps_status(self, mode: Mode | str) -> dict[str, Any]:
+        mode = str(Mode(mode))
+        caps = self.caps(mode)
+        since = float(self.store.get_setting(f"caps_reset:{mode}", 0.0))
+        used = self.store.window_usage(mode, since)
+        reached = None
+        if caps["max_usd"] and used["usd"] >= caps["max_usd"]:
+            reached = f"{mode} spending cap reached (${used['usd']:.2f} of ${caps['max_usd']:.2f})"
+        elif caps["max_tasks"] and used["tasks"] >= caps["max_tasks"]:
+            reached = f"{mode} task cap reached ({used['tasks']} of {caps['max_tasks']} tasks)"
+        return {"mode": mode, **caps, "used_tasks": used["tasks"], "used_usd": used["usd"], "since": since,
+                "reached": reached}
+
+    def _window_task_ids(self, mode: str) -> set[str]:
+        since = float(self.store.get_setting(f"caps_reset:{mode}", 0.0))
+        return {r["task_id"] for r in self.store.runs(limit=100_000, since=since, mode=mode)}
+
+    def budget_for(self, task: Task) -> float | None:
+        """The spending cap for the task's next run: the tightest of the session, task, mode and daily caps."""
+        limits = []
+        if self.session_budget_usd > 0:
+            limits.append(self.session_budget_usd)
+        task_cap = float(self.config.get("limits.task_budget_usd") or 0)
+        if task_cap > 0:
+            limits.append(task_cap - task.cost_usd)
+        if self.mode != Mode.PAUSED:
+            st = self.caps_status(self.mode)
+            if st["max_usd"]:
+                limits.append(st["max_usd"] - st["used_usd"])
+        daily = float(self.config.get("limits.daily_budget_usd") or 0)
+        if daily > 0:
+            limits.append(daily - self.store.spend_today())
+        return max(0.0, min(limits)) if limits else None
+
+    # ==== models, effort and agents ============================================================
+    def _task_title(self, task_id: str) -> str:
+        t = self.store.task(task_id) if task_id else None
+        return t.title if t else ""
+
+    def agent_profile(self, task: Task) -> dict[str, Any]:
+        if not task.agent:
+            return {}
+        prof = (self.config.get("agents") or {}).get(task.agent)
+        if prof is None:
+            raise ValueError(f"unknown agent '{task.agent}' (define it under [agents.{task.agent}] in config.toml)")
+        return dict(prof)
+
+    def runner_for(self, task: Task) -> Runner:
+        prof = self.agent_profile(task)
+        if str(prof.get("type") or "claude") != "cli":
+            return self.runner
+        if task.agent not in self._agent_runners:
+            from .runner.cli import CliRunner
+            self._agent_runners[task.agent] = CliRunner(prof)
+        return self._agent_runners[task.agent]
+
+    def model_for(self, task: Task) -> tuple[str, str]:
+        """(model, effort) for the task's next session: the task's own, else its agent profile's, else the
+        per-kind default, else claude.model; then any tier escalation."""
+        try:
+            prof = self.agent_profile(task)
+        except ValueError:
+            prof = {}
+        kind = str(task.kind)
+        model = (task.model or str(prof.get("model") or "")
+                 or str((self.config.get("models.kinds") or {}).get(kind) or "")
+                 or ("" if prof.get("type") == "cli" else str(self.config.get("claude.model") or "")))
+        effort = (task.effort or str(prof.get("effort") or "")
+                  or str((self.config.get("models.efforts") or {}).get(kind) or ""))
+        if task.tier:
+            model = self.escalated(model, task.tier)
+        return model, effort
+
+    def escalated(self, model: str, steps: int) -> str:
+        """The model `steps` tiers above `model` in models.tiers (unchanged if it isn't on the ladder)."""
+        tiers = [str(x) for x in (self.config.get("models.tiers") or [])]
+        base = model or str(self.config.get("models.assume") or "")
+        low = base.lower()
+        idx = next((i for i, tier in enumerate(tiers) if tier.lower() in low), None)
+        if idx is None:
+            return model
+        return tiers[min(len(tiers) - 1, idx + steps)]
+
+    def _maybe_escalate(self, t: Task) -> int:
+        """After a failed fix attempt, move the task up one model tier. Returns the new tier."""
+        if not self.config.get("models.escalate", True):
+            return t.tier
+        after = int(self.config.get("models.escalate_after_fix_attempts", 1) or 0)
+        if not after or t.fix_attempts < after:
+            return t.tier
+        before, _ = self.model_for(t)
+        trial = Task(**{**t.__dict__, "tier": t.tier + 1})
+        after_model, _ = self.model_for(trial)
+        if after_model == before:
+            return t.tier
+        self.store.emit("escalate", {"from": before or "(default)", "to": after_model, "tier": t.tier + 1},
+                        task_id=t.id)
+        return t.tier + 1
+
+    # ==== write scopes =========================================================================
+    def scope_always(self) -> list[str]:
+        return scopes.normalise_patterns(self.config.get("scope.always", scopes.DEFAULT_ALWAYS) or [])
+
+    def effective_scope(self, task: Task) -> list[str]:
+        """The task's own scope, else its plan's default, plus one-off grants. Empty = anywhere."""
+        base = task.scope
+        if not base:
+            plan = self.store.plan(task.plan_id)
+            base = plan.scope if plan else []
+        if not base:
+            return []
+        return [*base, *self.store.get_setting(f"scope_extra:{task.id}", [])]
+
+    def widen_scope(self, task_id: str, patterns: list[str]) -> Task:
+        """Add patterns to a task's own scope (copying the plan default first if it inherited one)."""
+        t = self.store.task(task_id)
+        if t is None:
+            raise KeyError(task_id)
+        add = scopes.normalise_patterns(patterns)
+        if not add:
+            raise ValueError("no patterns given")
+        base = t.scope or (self.store.plan(t.plan_id).scope if self.store.plan(t.plan_id) else [])
+        if not base:
+            return t   # unrestricted already
+        new = scopes.normalise_patterns([*base, *add])
+        t = self.store.update_task(task_id, scope=new)
+        self._commit_main([specs.write_task(self.repo, t)], f"workgang: widen write scope of {t.id}")
+        self.store.emit("scope", {"scope": new, "added": add}, task_id=task_id)
+        return t
+
+    def scoped_gate_groups(self, files: list[str]) -> list[dict[str, Any]]:
+        out = []
+        for g in self.config.get("gate.scoped") or []:
+            paths = scopes.normalise_patterns(g.get("paths") or [])
+            if any(scopes.matches(f, p) for f in files for p in paths):
+                out.append({"name": g.get("name") or ", ".join(paths), "commands": list(g.get("commands") or [])})
+        return out
+
+    def edit_plan(self, plan_id: str, **fields: Any) -> Plan:
+        p = self.store.plan(plan_id)
+        if p is None:
+            raise KeyError(plan_id)
+        if "scope" in fields:
+            p.scope = scopes.normalise_patterns(fields["scope"])
+        for k in ("title", "body", "priority"):
+            if k in fields:
+                setattr(p, k, fields[k])
+        self.store.upsert_plan(p)
+        self._commit_main([specs.write_plan(self.repo, p)], f"workgang: edit plan {p.id}")
+        self.store.emit("plan", {"plan": p.to_dict()})
+        self.poke()
+        return p
+
+    # ==== creation =============================================================================
+    def create_goal(self, title: str, body: str = "", auto_plan: bool = True) -> Goal:
+        g = Goal(self.store.next_id("G"), title, body)
+        self.store.upsert_goal(g)
+        files = [specs.write_goal(self.repo, g)]
+        if auto_plan:
+            p = Plan(self.store.next_id("P"), g.id, f"Plan for {g.id}: {title}", body)
+            self.store.upsert_plan(p)
+            files.append(specs.write_plan(self.repo, p))
+            t = self._new_task(p.id, f"Plan: {title}", Kind.PLAN,
+                               f"Break goal {g.id} ('{title}') into a DAG of tasks for plan {p.id}.\n\n{body}".strip())
+            files.append(specs.write_task(self.repo, t))
+        self._commit_main(files, f"workgang: add goal {g.id} {title}")
+        self.poke()
+        return g
+
+    def create_plan(self, goal_id: str, title: str, body: str = "", with_planner: bool = True,
+                    scope: list[str] | None = None) -> Plan:
+        p = Plan(self.store.next_id("P"), goal_id, title, body, scope=scopes.normalise_patterns(scope))
+        self.store.upsert_plan(p)
+        files = [specs.write_plan(self.repo, p)]
+        if with_planner:
+            t = self._new_task(p.id, f"Plan: {title}", Kind.PLAN, f"Break plan {p.id} into tasks.\n\n{body}".strip())
+            files.append(specs.write_task(self.repo, t))
+        self._commit_main(files, f"workgang: add plan {p.id} {title}")
+        self.poke()
+        return p
+
+    def _new_task(self, plan_id: str, title: str, kind: Kind | str, body: str = "",
+                  depends_on: list[str] | None = None, estimate: float = 1.0, priority: int = 0,
+                  status: Status = Status.BLOCKED, scope: list[str] | None = None, model: str = "",
+                  effort: str = "", agent: str = "") -> Task:
+        _check_model_fields({"effort": effort, "agent": agent}, self.config)
+        t = Task(id=self.store.next_id("T"), plan_id=plan_id, title=title, kind=Kind(kind), status=status,
+                 body=body, depends_on=list(depends_on or []), estimate=estimate, priority=priority,
+                 scope=scopes.normalise_patterns(scope), model=model.strip(), effort=effort.strip(),
+                 agent=agent.strip())
+        dag.validate([*self.store.tasks(), t])
+        return self.store.insert_task(t)
+
+    def create_task(self, plan_id: str, title: str, kind: Kind | str, body: str = "",
+                    depends_on: list[str] | None = None, estimate: float = 1.0, priority: int = 0,
+                    scope: list[str] | None = None, model: str = "", effort: str = "", agent: str = "") -> Task:
+        if self.store.plan(plan_id) is None:
+            raise ValueError(f"unknown plan {plan_id}")
+        t = self._new_task(plan_id, title, kind, body, depends_on, estimate, priority, scope=scope, model=model,
+                           effort=effort, agent=agent)
+        self._commit_main([specs.write_task(self.repo, t)], f"workgang: add task {t.id} {title}")
+        self.poke()
+        return t
+
+    def edit_task(self, task_id: str, **fields: Any) -> Task:
+        allowed = {k: v for k, v in fields.items()
+                   if k in ("title", "body", "depends_on", "estimate", "priority", "kind", "scope", "model",
+                            "effort", "agent")}
+        _check_model_fields(allowed, self.config)
+        if "scope" in allowed:
+            allowed["scope"] = scopes.normalise_patterns(allowed["scope"])
+        t = self.store.task(task_id)
+        if t is None:
+            raise KeyError(task_id)
+        if "depends_on" in allowed:
+            trial = [x if x.id != task_id else Task(**{**x.__dict__, "depends_on": allowed["depends_on"]})
+                     for x in self.store.tasks()]
+            dag.validate(trial)
+        t = self.store.update_task(task_id, **allowed)
+        self._commit_main([specs.write_task(self.repo, t)], f"workgang: edit task {t.id}")
+        self.poke()
+        return t
+
+    # ==== scheduling ===========================================================================
+    def poke(self) -> None:
+        self.wake.set()
+
+    def _on_store_event(self, type_: str, _payload: dict[str, Any]) -> None:
+        if type_ in ("status", "task"):
+            self._status_dirty = True
+
+    def refresh(self) -> None:
+        tasks = self.store.tasks()
+        by_id = {t.id: t for t in tasks}
+        for t in tasks:
+            if t.taken_over:
+                continue
+            ok = dag.deps_satisfied(t, by_id)
+            if t.status == Status.BLOCKED and ok:
+                self.store.set_status(t.id, Status.READY)
+            elif t.status == Status.READY and not ok:
+                self.store.set_status(t.id, Status.BLOCKED)
+        for t in self.store.tasks():
+            if t.status == Status.READY and t.kind == Kind.EXTERNAL:
+                self.store.set_status(t.id, Status.WAITING_EXTERNAL)
+                self.store.add_inbox(t.id, InboxType.EXTERNAL, {"title": t.title, "body": t.body})
+
+    def candidates(self) -> list[Task]:
+        mode = self.mode
+        if mode == Mode.PAUSED:
+            return []
+        tasks = self.store.tasks()
+        cp = dag.critical_path_lengths(tasks)
+        plan_pri = {p.id: p.priority for p in self.store.plans()}
+        ready = [t for t in tasks if t.status == Status.READY and t.id not in self.running and not t.taken_over
+                 and t.kind != Kind.EXTERNAL]
+        if mode == Mode.UNATTENDED:
+            ready = [t for t in ready if t.kind in UNATTENDED_KINDS]
+        attended = mode == Mode.ATTENDED
+
+        def key(t: Task) -> tuple[Any, ...]:
+            human = 1 if (attended and t.kind in HUMAN_KINDS) else 0
+            return (-human, -plan_pri.get(t.plan_id, 0), -t.priority, -cp.get(t.id, 0.0), t.created_at)
+
+        return sorted(ready, key=key)
+
+    def auth_problem(self) -> str | None:
+        if self.config.get("claude.runner", "claude") != "claude":
+            return None
+        return auth.problem(self.config)
+
+    def capacity_reason(self) -> str | None:
+        if self.mode == Mode.PAUSED:
+            return "paused"
+        if problem := self.auth_problem():
+            return problem
+        if time.time() < self.paused_until:
+            return f"usage limit: waiting until {time.strftime('%H:%M', time.localtime(self.paused_until))}"
+        daily = float(self.config.get("limits.daily_budget_usd") or 0)
+        if daily > 0 and self.store.spend_today() >= daily:
+            return f"daily budget of ${daily:.2f} reached"
+        st = self.caps_status(self.mode)
+        if st["max_usd"] and st["used_usd"] >= st["max_usd"]:
+            return st["reached"]
+        if self.git.current_branch() != self.git.main:
+            return f"primary checkout is not on {self.git.main}"
+        if len(self.running) >= self.max_parallel:
+            return "at max parallel sessions"
+        return None
+
+    async def tick(self) -> list[str]:
+        self.refresh()
+        try:
+            await self.poll_prs()
+        except Exception:
+            log.exception("polling pull requests failed")
+        started: list[str] = []
+        avoid = bool(self.config.get("scope.avoid_overlap", True))
+        busy = [self.effective_scope(x) for x in (self.store.task(i) for i in self.running) if x]
+        mode = str(self.mode)
+        max_tasks = self.caps(mode)["max_tasks"] if self.mode != Mode.PAUSED else 0
+        counted = self._window_task_ids(mode) if max_tasks else set()
+        for t in self.candidates():
+            if self.capacity_reason():
+                break
+            if max_tasks and t.id not in counted and len(counted) >= max_tasks:
+                continue    # task cap reached: only tasks already counted in this window may resume
+            budget = self.budget_for(t)
+            if budget is not None and budget < 0.01:
+                continue
+            mine = self.effective_scope(t)
+            if avoid and mine and any(scopes.overlap(mine, other) for other in busy):
+                continue    # another running task may write the same files; try the next candidate
+            await self.start(t.id)
+            started.append(t.id)
+            busy.append(mine)
+            counted.add(t.id)
+        if self._status_dirty:
+            self._status_dirty = False
+            try:
+                (self.fdir / "STATUS.md").write_text(ctxmod.render_status(self.store), encoding="utf-8", newline="\n")
+            except OSError:
+                pass
+        return started
+
+    async def loop(self, interval: float = 2.0) -> None:
+        while True:
+            try:
+                await self.tick()
+            except Exception:  # never let the scheduler die
+                log.exception("tick failed")
+            try:
+                await asyncio.wait_for(self.wake.wait(), timeout=interval)
+            except asyncio.TimeoutError:
+                pass
+            self.wake.clear()
+
+    def start_background(self) -> None:
+        self._loop_task = asyncio.create_task(self.loop())
+
+    async def shutdown(self) -> None:
+        if self._loop_task:
+            self._loop_task.cancel()
+        for task in list(self.running.values()):
+            task.cancel()
+        await asyncio.gather(*self.running.values(), return_exceptions=True)
+
+    async def wait_idle(self, timeout: float = 30) -> None:
+        """Tick until nothing is running and nothing new starts (tests / CLI `run --once`)."""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            started = await self.tick()
+            if self.running:
+                await asyncio.gather(*list(self.running.values()), return_exceptions=True)
+                continue
+            if not started:
+                return
+        raise TimeoutError("engine did not become idle")
+
+    # ==== running a session ====================================================================
+    def handoff_reason(self, t: Task) -> str | None:
+        """Why the task's next run should start a fresh session from a handoff summary, if it should."""
+        if not t.session_id or not t.pending_message:
+            return None
+        after = int(self.config.get("context.handoff_after_fix_attempts", 2) or 0)
+        last = int(self.store.get_setting(f"handoff_fix:{t.id}", 0))
+        if after and t.fix_attempts >= after and t.fix_attempts > last:
+            return f"fix attempt {t.fix_attempts}"
+        limit = int(self.config.get("context.handoff_context_tokens", 0) or 0)
+        if limit and t.context_tokens >= limit:
+            return f"context reached {t.context_tokens:,} tokens"
+        return None
+
+    async def start(self, task_id: str) -> None:
+        t = self.store.task(task_id)
+        assert t is not None
+        pending = t.pending_message
+        queued = self.store.get_setting(f"mail:{t.id}", [])
+        if queued:   # messages that reached the session too late in its last run
+            self.store.set_setting(f"mail:{t.id}", [])
+            pending = "\n\n".join([*([pending] if pending else []), *queued])
+        reason = self.handoff_reason(t)
+        self.store.set_status(t.id, Status.RUNNING, pending_message="", error="")
+        try:
+            runner = self.runner_for(t)
+            cwd = await asyncio.to_thread(self.git.create_worktree, t.id)
+        except Exception as e:
+            self._fail(t.id, f"could not start: {e}" if isinstance(e, ValueError) else f"could not create worktree: {e}")
+            return
+        if reason and getattr(runner, "supports_resume", True):
+            self.running[t.id] = asyncio.create_task(self._handoff_then_run(t.id, cwd, pending, reason),
+                                                     name=f"handoff-{t.id}")
+            return
+        resumes = bool(t.session_id) and getattr(runner, "supports_resume", True)
+        if pending and not resumes:   # nothing to resume: a full briefing, then what happened
+            message = ctxmod.build_prompt(self.repo, self.store, t, self.config, now=pending)
+        else:
+            message = pending or ctxmod.build_prompt(self.repo, self.store, t, self.config)
+        model, effort = self.model_for(t)
+        self.store.emit("run_start", {"message": message[:4000], "resume": resumes, "model": model,
+                                      "effort": effort, "agent": t.agent}, task_id=t.id)
+        self.running[t.id] = asyncio.create_task(self._run(t.id, cwd, message), name=f"run-{t.id}")
+
+    async def _handoff_then_run(self, task_id: str, cwd: Path, pending: str, reason: str) -> None:
+        """Summarise the old session, then continue the task in a fresh one."""
+        t = self.store.task(task_id)
+        assert t is not None
+        self.store.emit("handoff", {"state": "start", "reason": reason, "old_session": t.session_id,
+                                    "context_tokens": t.context_tokens}, task_id=task_id)
+        ctx = self._context(t, cwd, "")
+        run_id = self.store.start_run(task_id, t.session_id, str(self.mode), "handoff", ctx.budget_usd, handoff=True)
+        try:
+            summary, cost = await self.runner_for(t).summarise(ctx)
+            summary = summary.strip()
+            self.store.add_spend(task_id, cost)
+            self.store.end_run(run_id, cost_usd=cost, result="handoff")
+        except asyncio.CancelledError:
+            self.store.end_run(run_id, result="cancelled")
+            self.running.pop(task_id, None)
+            raise
+        except Exception as e:
+            summary = ""
+            self.store.end_run(run_id, result="error")
+            self.store.emit("warning", {"text": f"handoff summary failed: {e}"}, task_id=task_id)
+        if not summary:
+            log_ = await asyncio.to_thread(self.git.run, "log", "--oneline", f"{self.git.main}..HEAD", cwd=cwd, check=False)
+            summary = ("The previous session couldn't write a handoff. Its commits on this branch:\n\n"
+                       f"```\n{log_.stdout.strip() or '(none)'}\n```\nInspect the worktree and git log before continuing.")
+        self.store.set_setting(f"handoff_fix:{task_id}", t.fix_attempts)
+        t = self.store.update_task(task_id, session_id=None, context_tokens=0, handoffs=t.handoffs + 1)
+        message = ctxmod.build_prompt(self.repo, self.store, t, self.config, handoff=summary, now=pending)
+        self.store.emit("handoff", {"state": "done", "summary": summary[:6000]}, task_id=task_id)
+        self.store.emit("run_start", {"message": message[:4000], "resume": False, "handoff": True}, task_id=task_id)
+        await self._run(task_id, cwd, message)
+
+    def _context(self, task: Task, cwd: Path, message: str, role: str = "task") -> RunContext:
+        task_id = task.id
+        bridge = Bridge(validate_proposal=self._validator(task))
+        bridge.on_note = lambda kind, text: self.share_note(task_id, kind, text)
+        model, effort = self.model_for(task)
+        if role == "reviewer":
+            model = str(self.config.get("gate.reviewer_model") or "") or model
+
+        async def ask_live(questions: list[dict[str, Any]], context: str, source: str) -> dict[str, Any] | None:
+            return await self._ask_live(task_id, bridge, questions, context, source)
+
+        return RunContext(
+            task=task, cwd=cwd, message=message, session_id=task.session_id, allow=self.allow_for(task),
+            bridge=bridge, config=self.config,
+            emit=lambda typ, data: self.store.emit(typ, data, task_id=task_id),
+            on_session=lambda sid: self.store.update_task(task_id, session_id=sid),
+            extra_grants=self.store.get_setting(f"grants:{task_id}", []),
+            ask_live=ask_live,
+            write_scope=self.effective_scope(task),
+            scope_always=self.scope_always(),
+            budget_usd=self.budget_for(task),
+            model=model, effort=effort, role=role,
+        )
+
+    # ==== messages to running sessions, shared notes ==========================================
+    def _stash_mail(self, task_id: str, mailbox: Mailbox) -> None:
+        """Keep messages a run didn't get to; they go with the task's next run."""
+        if self.mailboxes.get(task_id) is mailbox:
+            self.mailboxes.pop(task_id, None)
+        left = mailbox.drain()
+        if left:
+            key = f"mail:{task_id}"
+            self.store.set_setting(key, [*self.store.get_setting(key, []), *left])
+            self.store.emit("mail_queued", {"count": len(left)}, task_id=task_id)
+
+    def send_message(self, task_id: str, text: str, sender: str = "the user") -> str:
+        """Message a task's session. A running session gets it at its next tool call; any other task gets it
+        when its session next runs. Returns "live" or "queued"."""
+        text = text.strip()
+        if not text:
+            raise ValueError("empty message")
+        t = self.store.task(task_id)
+        if t is None:
+            raise KeyError(task_id)
+        if t.status in TERMINAL:
+            raise ValueError(f"{task_id} is {t.status}")
+        wrapped = f"Message from {sender}, sent while you were working:\n\n{text}"
+        self.store.emit("user_message", {"text": text, "from": sender}, task_id=task_id)
+        box = self.mailboxes.get(task_id)
+        if box is not None and t.status == Status.RUNNING:
+            box.put(wrapped)
+            return "live"
+        key = f"mail:{task_id}"
+        self.store.set_setting(key, [*self.store.get_setting(key, []), wrapped])
+        return "queued"
+
+    def broadcast(self, text: str, task_ids: list[str] | None = None) -> dict[str, str]:
+        """Message every running session (or the ones named)."""
+        targets = task_ids or sorted(i for i, b in self.mailboxes.items()
+                                     if (t := self.store.task(i)) and t.status == Status.RUNNING)
+        return {tid: self.send_message(tid, text) for tid in targets}
+
+    def share_note(self, task_id: str, kind: str, text: str) -> str:
+        t = self.store.task(task_id)
+        if t is None:
+            return "Unknown task."
+        self.store.add_note(task_id, t.plan_id, kind, text)
+        deliver = str(self.config.get("notes.deliver") or "plan")
+        sent = 0
+        if deliver != "none":
+            for other_id, box in list(self.mailboxes.items()):
+                other = self.store.task(other_id)
+                if other_id == task_id or other is None or other.status != Status.RUNNING:
+                    continue
+                if deliver == "plan" and other.plan_id != t.plan_id:
+                    continue
+                box.put(f"Note from {t.id} ({t.title}), working in parallel [{kind}]: {text}")
+                sent += 1
+        where = "this plan" if deliver == "plan" else "all plans"
+        return (f"Shared with {sent} running session(s). Later tasks in {where} get it in their briefing."
+                if deliver != "none" else "Recorded; later tasks in this plan get it in their briefing.")
+
+    # ==== live questions =======================================================================
+    def live_wait_seconds(self) -> float:
+        key = "questions.live_wait_min_unattended" if self.mode == Mode.UNATTENDED else "questions.live_wait_min_attended"
+        return max(0.0, float(self.config.get(key, 0) or 0) * 60)
+
+    async def _ask_live(self, task_id: str, bridge: Bridge, questions: list[dict[str, Any]], context: str,
+                        source: str) -> dict[str, Any] | None:
+        """Show questions in the inbox and wait (session still running) for a live answer.
+
+        Returns the response, or None after the wait window; the inbox item then stays open and the
+        task parks once the session ends its turn."""
+        wait = self.live_wait_seconds()
+        item = self.store.add_inbox(task_id, InboxType.QUESTION, {
+            "questions": questions, "context": context, "source": source,
+            "live": wait > 0, "live_until": time.time() + wait})
+        bridge.question_item = item.id
+        if wait <= 0:
+            return None
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self.live_waits[item.id] = fut
+        try:
+            response = await asyncio.wait_for(asyncio.shield(fut), timeout=wait)
+        except asyncio.TimeoutError:
+            self.store.update_inbox_payload(item.id, live=False)
+            self.store.emit("question_parked", {"item": item.id}, task_id=task_id)
+            return None
+        finally:
+            self.live_waits.pop(item.id, None)
+        bridge.question_item = None
+        return response
+
+    def _validator(self, task: Task):
+        def validate(proposed: list[dict[str, Any]]) -> str | None:
+            if task.kind != Kind.PLAN:
+                return "only planning tasks may propose tasks"
+            try:
+                self._materialise_proposal(task, proposed, dry_run=True)
+            except (ValueError, KeyError) as e:
+                return str(e)
+            return None
+        return validate
+
+    async def _run(self, task_id: str, cwd: Path, message: str) -> None:
+        task = self.store.task(task_id)
+        assert task is not None
+        ctx = self._context(task, cwd, message)
+        bridge = ctx.bridge
+        self.mailboxes[task_id] = ctx.mailbox
+        run_id = self.store.start_run(task_id, task.session_id, str(self.mode), str(task.kind), ctx.budget_usd,
+                                      model=ctx.model)
+        if ctx.budget_usd is not None:
+            self.store.emit("budget", {"usd": ctx.budget_usd}, task_id=task_id)
+        try:
+            result = await self.runner_for(task).run(ctx)
+        except asyncio.CancelledError:
+            self.store.end_run(run_id, result="cancelled")
+            self.running.pop(task_id, None)
+            self._stash_mail(task_id, ctx.mailbox)
+            raise
+        except Exception as e:
+            self.store.end_run(run_id, result="crashed")
+            self.running.pop(task_id, None)
+            self._stash_mail(task_id, ctx.mailbox)
+            self._fail(task_id, f"runner crashed: {type(e).__name__}: {e}")
+            return
+        self.running.pop(task_id, None)
+        self._stash_mail(task_id, ctx.mailbox)
+        self.store.end_run(run_id, session_id=result.session_id, cost_usd=result.cost_usd, turns=result.turns,
+                           context_tokens=result.context_tokens, result=_run_label(bridge, result))
+        self.store.add_spend(task_id, result.cost_usd)
+        if result.session_id:
+            self.store.update_task(task_id, session_id=result.session_id)
+        if result.context_tokens:
+            self.store.update_task(task_id, context_tokens=result.context_tokens)
+        try:
+            await self._handle_result(task_id, bridge, result)
+        except Exception as e:
+            log.exception("handling result failed")
+            self._fail(task_id, f"internal error handling result: {e}")
+        self.poke()
+
+    async def _handle_result(self, task_id: str, bridge: Bridge, result: Any) -> None:
+        t = self.store.task(task_id)
+        assert t is not None
+        if t.taken_over or t.status != Status.RUNNING:
+            return
+        if bridge.proposed is not None:
+            self._materialise_proposal(t, bridge.proposed)
+        if result.budget_exceeded and not bridge.signalled:
+            cap = f"${result.cost_usd:.2f}"
+            self._fail(task_id, f"The session reached its spending cap ({cap}) and was stopped. Raise or reset the "
+                                "caps on the Ledger page, then retry; the session resumes where it stopped.",
+                       extra={"kind": "budget", "cost_usd": result.cost_usd})
+            return
+        if result.rate_limited_until is not None and not bridge.signalled:
+            until = result.rate_limited_until or (time.time() + 60 * float(self.config.get("limits.usage_limit_backoff_min", 30)))
+            self.store.set_setting("paused_until", until)
+            self.store.set_status(task_id, Status.READY, pending_message="Continue where you left off.",
+                                  error=result.error)
+            self.store.emit("rate_limit", {"until": until, "error": result.error}, task_id=task_id)
+            return
+        if bridge.permission:
+            self.store.set_status(task_id, Status.NEEDS_INPUT)
+            self.store.add_inbox(task_id, InboxType.PERMISSION, bridge.permission)
+        elif bridge.questions:
+            self.store.set_status(task_id, Status.NEEDS_INPUT)
+            item = self.store.inbox_item(bridge.question_item) if bridge.question_item else None
+            if item and item.open:
+                self.store.update_inbox_payload(item.id, live=False)
+            else:
+                self.store.add_inbox(task_id, InboxType.QUESTION,
+                                     {"questions": bridge.questions, "context": bridge.question_context})
+        elif bridge.review:
+            self.store.set_status(task_id, Status.NEEDS_INPUT)
+            self.store.add_inbox(task_id, InboxType.REVIEW, {**bridge.review, "drafts": self._drafts_of(task_id)})
+        elif bridge.blocked:
+            self.store.set_status(task_id, Status.NEEDS_INPUT)
+            self.store.add_inbox(task_id, InboxType.ERROR, {"kind": "blocked", "reason": bridge.blocked})
+        elif bridge.completed is not None:
+            await self.complete(task_id, bridge.completed)
+        elif result.is_error:
+            self._fail(task_id, result.error or "session failed")
+        else:
+            self._fail(task_id, "session ended without calling complete_task / ask_user / request_review")
+
+    def _fail(self, task_id: str, error: str, extra: dict[str, Any] | None = None) -> None:
+        t = self.store.task(task_id)
+        if t is None:
+            return
+        if t.status != Status.ERROR:
+            self.store.set_status(task_id, Status.ERROR, error=error[:20_000])
+        self.store.close_inbox_for(task_id)
+        self.store.add_inbox(task_id, InboxType.ERROR, {"kind": "error", "reason": error[:20_000], **(extra or {})})
+        self.store.emit("error", {"error": error[:2000]}, task_id=task_id)
+
+    # ==== proposals (planner output) ===========================================================
+    def _drafts_of(self, task_id: str) -> list[str]:
+        return list(self.store.get_setting(f"drafts:{task_id}", []))
+
+    def _materialise_proposal(self, planner: Task, proposed: list[dict[str, Any]], dry_run: bool = False) -> list[Task]:
+        if not proposed:
+            raise ValueError("no tasks proposed")
+        keys = [str(p.get("key") or "") for p in proposed]
+        if any(not k for k in keys) or len(set(keys)) != len(keys):
+            raise ValueError("every proposed task needs a unique 'key'")
+        old_drafts = set(self._drafts_of(planner.id))
+        existing = {t.id: t for t in self.store.tasks() if t.id not in old_drafts}
+        key_to_id: dict[str, str] = {}
+        base = max([specs.numeric_suffix(i) for i in [*existing, *old_drafts]] + [0])
+        for i, k in enumerate(keys):
+            key_to_id[k] = f"T{base + i + 1}"
+        new: list[Task] = []
+        for p in proposed:
+            kind = Kind(str(p.get("kind", "build")))
+            if kind == Kind.PLAN:
+                raise ValueError("proposed tasks cannot be planning tasks")
+            deps = []
+            for d in p.get("depends_on") or []:
+                d = str(d)
+                if d in key_to_id:
+                    deps.append(key_to_id[d])
+                elif d in existing:
+                    deps.append(d)
+                else:
+                    raise ValueError(f"unknown dependency '{d}' in task '{p.get('key')}'")
+            new.append(Task(id=key_to_id[str(p["key"])], plan_id=planner.plan_id, title=str(p.get("title", p["key"])),
+                            kind=kind, status=Status.DRAFT, body=str(p.get("description", "")), depends_on=deps,
+                            estimate=float(p.get("estimate", 1.0) or 1.0),
+                            scope=scopes.normalise_patterns(p.get("scope")),
+                            model=str(p.get("model") or "").strip(),
+                            effort=str(p.get("effort") or "").strip() if str(p.get("effort") or "").strip() in EFFORTS
+                            else ""))
+        dag.validate([*existing.values(), *new])
+        if dry_run:
+            return new
+        # replace earlier drafts from this planner
+        for tid in old_drafts:
+            if (ot := self.store.task(tid)) and ot.status == Status.DRAFT:
+                self.store.db.execute("DELETE FROM tasks WHERE id=?", (tid,))
+                specs.task_path(self.repo, ot.plan_id, tid).unlink(missing_ok=True)
+        for t in new:
+            self.store.insert_task(t)
+            self.store.bump_counter_to("T", specs.numeric_suffix(t.id))
+        self.store.set_setting(f"drafts:{planner.id}", [t.id for t in new])
+        self.store.emit("proposal", {"tasks": [t.id for t in new]}, task_id=planner.id)
+        return new
+
+    def _activate_drafts(self, planner_id: str) -> list[Path]:
+        files = []
+        plan_dir = None
+        for tid in self._drafts_of(planner_id):
+            t = self.store.task(tid)
+            if t and t.status == Status.DRAFT:
+                t = self.store.set_status(tid, Status.BLOCKED)
+                files.append(specs.write_task(self.repo, t))
+                plan_dir = specs.task_path(self.repo, t.plan_id, tid).parent
+        if plan_dir:  # deleted drafts from earlier proposals
+            files.append(plan_dir)
+        self.store.set_setting(f"drafts:{planner_id}", [])
+        return files
+
+    def _reject_drafts(self, planner_id: str) -> None:
+        for tid in self._drafts_of(planner_id):
+            t = self.store.task(tid)
+            if t and t.status == Status.DRAFT:
+                self.store.set_status(tid, Status.REJECTED)
+        self.store.set_setting(f"drafts:{planner_id}", [])
+
+    # ==== completion & merge gate ==============================================================
+    async def complete(self, task_id: str, summary: str) -> None:
+        t = self.store.task(task_id)
+        assert t is not None
+        self.store.close_inbox_for(task_id, "completed")
+        self.store.update_task(task_id, outcome=summary)
+        if t.kind == Kind.GRILL:
+            await self._main_commit_async([ctxmod.append_decision(self.repo, t, summary)],
+                                          f"workgang: decisions from {t.id}")
+        if self.git.worktree_exists(task_id):
+            if not await self._review_gate(task_id):
+                return
+            await self._merge(task_id)
+        else:
+            await self._finish(task_id)
+
+    # ==== reviewer ==============================================================================
+    def reviewer_applies(self, t: Task) -> bool:
+        return bool(self.config.get("gate.reviewer")) and str(t.kind) in (self.config.get("gate.reviewer_kinds") or [])
+
+    async def _review_gate(self, task_id: str) -> bool:
+        """Run a read-only reviewer session on the task's diff. True = go on to the merge gate."""
+        t = self.store.task(task_id)
+        assert t is not None
+        if not self.reviewer_applies(t):
+            return True
+        wt = self.git.worktree_path(task_id)
+        await asyncio.to_thread(self.git.commit_all, wt, f"{t.title} (workgang: uncommitted work)", task_id)
+        files = await asyncio.to_thread(self.git.changed_files, task_id)
+        if not files:
+            return True
+        if t.status != Status.MERGING:
+            self.store.set_status(task_id, Status.MERGING)
+        prompt = ctxmod.reviewer_prompt(self.repo, self.store, t, files, self.git.main, self.config)
+        ctx = self._context(t, wt, prompt, role="reviewer")
+        ctx.session_id = None
+        ctx.on_session = lambda _sid: None
+        ctx.allow = [*self.config.allow_list("reviewer"), *self.store.get_setting("perm_extra:reviewer", [])]
+        ctx.extra_grants = []
+        self.store.emit("reviewer", {"state": "start", "files": files[:200], "model": ctx.model}, task_id=task_id)
+        run_id = self.store.start_run(task_id, None, str(self.mode), "reviewer", ctx.budget_usd, model=ctx.model)
+        me = asyncio.current_task()
+        if me is not None:
+            self.running[task_id] = me    # the reviewer occupies the task's slot
+        try:
+            result = await self.runner.run(ctx)
+        except asyncio.CancelledError:
+            self.store.end_run(run_id, result="cancelled")
+            raise
+        except Exception as e:
+            self.store.end_run(run_id, result="crashed")
+            self._fail(task_id, f"reviewer crashed: {type(e).__name__}: {e}")
+            return False
+        finally:
+            if self.running.get(task_id) is me:
+                self.running.pop(task_id, None)
+        verdict = ctx.bridge.review_verdict
+        self.store.end_run(run_id, cost_usd=result.cost_usd, turns=result.turns,
+                           result=f"review_{verdict['verdict']}" if verdict else "error")
+        self.store.add_spend(task_id, result.cost_usd)
+        if verdict is None:
+            self._fail(task_id, "The reviewer session ended without a verdict"
+                                + (f": {result.error}" if result.error else ".") + " Retry to review again.")
+            return False
+        self.store.emit("reviewer", {"state": "done", **verdict}, task_id=task_id)
+        if verdict["verdict"] == "changes":
+            await self._gate_failed(task_id, "review", verdict["comments"])
+            return False
+        return True
+
+    async def _merge(self, task_id: str) -> None:
+        t = self.store.task(task_id)
+        assert t is not None
+        if t.status != Status.MERGING:
+            self.store.set_status(task_id, Status.MERGING)
+        gate_cmds = list(self.config.get("gate.commands") or [])
+        skip_docs = bool(self.config.get("gate.skip_for_docs_only", True))
+        timeout = int(self.config.get("gate.timeout_s") or 1800)
+        write_scope = self.effective_scope(t)
+        always = self.scope_always()
+        land_pr = self.land_mode() == "pr"
+        remote = str(self.config.get("git.remote", "origin"))
+
+        def do_merge():
+            g = self.git
+            g.commit_all(g.worktree_path(task_id), f"{t.title} (workgang: uncommitted work)", task_id)
+            if land_pr:   # rebase onto what the remote has, not a stale local main
+                ok, why = g.sync_main(remote)
+                if not ok:
+                    self.store.emit("warning", {"text": f"could not update {g.main} from {remote}: {why}"},
+                                    task_id=task_id)
+            files = g.changed_files(task_id)
+            if not files:
+                return None, []
+            out_of_scope = scopes.outside(files, write_scope, always)
+            if out_of_scope:
+                return GateResult(False, "scope", "Files changed outside the task's write scope "
+                                  f"({', '.join(write_scope)}):\n" + "\n".join(f"- {f}" for f in out_of_scope)), files
+            r = g.rebase_onto_main(task_id)
+            if not r.ok:
+                return r, files
+            files = g.changed_files(task_id)
+            if not (skip_docs and g.is_docs_only(files)):
+                groups = self.scoped_gate_groups(files)
+                cmds = gate_cmds + [c for grp in groups for c in grp["commands"]]
+                if groups:
+                    self.store.emit("gate_groups", {"groups": [grp["name"] for grp in groups]}, task_id=task_id)
+                if cmds:
+                    r = g.run_gate(task_id, cmds, timeout)
+                    if not r.ok:
+                        return r, files
+            if land_pr:
+                return g.push_branch(task_id, remote), files
+            res = g.tag_and_merge(task_id)
+            if res.ok:
+                self._record_commits(f"workgang/pre-{task_id}", g.main, task_id, "task")
+            return res, files
+
+        async with self.merge_lock:
+            self.store.emit("merge_start", {}, task_id=task_id)
+            try:
+                res, files = await asyncio.to_thread(do_merge)
+            except Exception as e:
+                self._fail(task_id, f"merge error: {e}")
+                return
+            if res is not None and not res.ok:
+                self.store.emit("gate_failed", {"stage": res.stage, "output": res.output[-8000:]}, task_id=task_id)
+                await self._gate_failed(task_id, res.stage, res.output)
+                return
+            if res is not None and land_pr:
+                await self._open_pr(task_id, files)
+                return
+            if res is not None:
+                self.store.emit("merged", {"files": files[:200]}, task_id=task_id)
+                if self.config.get("git.push_after_merge"):
+                    await asyncio.to_thread(self.git.push, self.config.get("git.remote", "origin"))
+        await self._finish(task_id)
+
+    # ==== pull requests (git.land = "pr") ======================================================
+    def land_mode(self) -> str:
+        return "pr" if str(self.config.get("git.land") or "merge") == "pr" else "merge"
+
+    def _gh(self) -> Any:
+        if self.github is None:
+            self.github = GitHubCli(self.repo)
+        return self.github
+
+    async def _open_pr(self, task_id: str, files: list[str]) -> None:
+        t = self.store.task(task_id)
+        assert t is not None
+        body = (f"{t.body.strip()}\n\n## Outcome\n\n{t.outcome.strip() or '(none recorded)'}\n\n"
+                f"---\nOpened by Workgang for task {t.id}. {len(files)} file(s) changed.")
+        try:
+            if t.pr_number:
+                number, url = t.pr_number, t.pr_url    # the push updated the existing PR
+            else:
+                number, url = await asyncio.to_thread(
+                    self._gh().create_pr, self.git.branch(task_id), self.git.main, f"{t.id}: {t.title}", body,
+                    bool(self.config.get("pr.draft")))
+        except (GitHubError, OSError) as e:
+            self._fail(task_id, f"could not open a pull request: {e}")
+            return
+        self.store.set_status(task_id, Status.PR_OPEN, pr_number=number, pr_url=url)
+        self.store.set_setting(f"pr_seen_sha:{task_id}", "")
+        self.store.emit("pr", {"state": "opened" if not t.pr_number else "updated", "url": url, "number": number},
+                        task_id=task_id)
+        self.poke()
+
+    async def poll_prs(self, force: bool = False) -> None:
+        """Check open pull requests: merged ones finish their task; failing CI and review feedback go back
+        to the session (or to the inbox)."""
+        if self.land_mode() != "pr":
+            return
+        now = time.monotonic()
+        if not force and now - self._last_pr_poll < float(self.config.get("pr.poll_s", 60) or 60):
+            return
+        self._last_pr_poll = now
+        for t in self.store.tasks():
+            if not t.pr_number or t.status not in (Status.PR_OPEN, Status.ERROR) or t.id in self.running:
+                continue
+            try:
+                st = await asyncio.to_thread(self._gh().status, t.pr_number)
+            except (GitHubError, OSError, ValueError) as e:
+                self.store.emit("warning", {"text": f"could not check PR #{t.pr_number}: {e}"}, task_id=t.id,
+                                persist=False)
+                continue
+            await self._react_to_pr(t, st)
+
+    async def _react_to_pr(self, t: Task, st: Any) -> None:
+        if st.state == "MERGED":
+            await self._pr_merged(t)
+            return
+        if st.state == "CLOSED":
+            if t.status != Status.ERROR:
+                self._fail(t.id, f"Pull request #{t.pr_number} was closed without merging. Reopen it on GitHub, "
+                                 "or reject the task.", extra={"kind": "pr_closed", "url": t.pr_url})
+            return
+        if t.status != Status.PR_OPEN:
+            return
+        seen_key = f"pr_seen:{t.id}"
+        seen = set(self.store.get_setting(seen_key, []))
+        new = [f for f in st.feedback if f["id"] not in seen and f["body"]]
+        if new:
+            self.store.set_setting(seen_key, sorted(seen | {f["id"] for f in new}))
+            text = "\n\n".join(f"- {f['author'] or 'someone'} ({f['kind']}{', ' + f['path'] if f['path'] else ''}):"
+                               f" {f['body']}" for f in new)
+            self.store.emit("pr", {"state": "feedback", "url": t.pr_url, "count": len(new)}, task_id=t.id)
+            if str(self.config.get("pr.review_comments") or "agent") == "agent" and t.session_id:
+                await self._gate_failed(t.id, "pr_review", text, enforce_limit=False)
+            else:
+                self.store.add_inbox(t.id, InboxType.ERROR, {"kind": "pr_feedback", "reason": text, "url": t.pr_url})
+            return
+        if st.failed_checks and not st.checks_pending and st.head_sha != self.store.get_setting(f"pr_seen_sha:{t.id}", ""):
+            self.store.set_setting(f"pr_seen_sha:{t.id}", st.head_sha)
+            logs = []
+            for c in st.failed_checks[:5]:
+                log_ = await asyncio.to_thread(self._gh().failed_log, c["url"])
+                logs.append(f"### {c['name']}\n{c['url']}\n{log_}".strip())
+            text = "\n\n".join(logs)
+            key = f"pr_ci_tries:{t.id}"
+            tries = int(self.store.get_setting(key, 0))
+            self.store.emit("pr", {"state": "ci_failed", "url": t.pr_url,
+                                   "checks": [c["name"] for c in st.failed_checks]}, task_id=t.id)
+            if tries < int(self.config.get("pr.ci_retries", 2) or 0) and t.session_id:
+                self.store.set_setting(key, tries + 1)
+                await self._gate_failed(t.id, "ci", text, enforce_limit=False)
+            else:
+                self._fail(t.id, f"CI is failing on pull request #{t.pr_number} after {tries} fix attempt(s):\n\n"
+                                 f"{text[-6000:]}", extra={"kind": "pr_ci", "url": t.pr_url})
+
+    async def _pr_merged(self, t: Task) -> None:
+        remote = str(self.config.get("git.remote", "origin"))
+        async with self.merge_lock:
+            before = await asyncio.to_thread(self.git.head)
+            ok, why = await asyncio.to_thread(self.git.sync_main, remote)
+            if ok:
+                await asyncio.to_thread(self._record_commits, before, self.git.main, t.id, "task")
+            else:
+                self.store.emit("warning", {"text": f"PR merged, but {self.git.main} could not be updated from "
+                                                    f"{remote}: {why}"}, task_id=t.id)
+        if self.config.get("pr.delete_branch", True):
+            await asyncio.to_thread(self.git.delete_remote_branch, t.id, remote)
+        self.store.close_inbox_for(t.id, "pr merged")
+        self.store.emit("pr", {"state": "merged", "url": t.pr_url}, task_id=t.id)
+        self.store.emit("merged", {"pr": t.pr_url}, task_id=t.id)
+        await self._finish(t.id)
+
+    async def _gate_failed(self, task_id: str, stage: str, output: str, enforce_limit: bool = True) -> None:
+        t = self.store.task(task_id)
+        assert t is not None
+        max_fix = int(self.config.get("gate.max_fix_attempts", 2))
+        if stage == "merge" and "not on" in output:
+            self._fail(task_id, f"cannot merge: {output}")
+            return
+        if (enforce_limit and t.fix_attempts >= max_fix) or not t.session_id:
+            self._fail(task_id, f"merge gate failed at {stage} after {t.fix_attempts} fix attempts:\n{output[-6000:]}",
+                       extra={"stage": stage, "files": _scope_files(output)} if stage == "scope" else None)
+            return
+        how = {
+            "rebase": ("Rebasing your branch onto main hit conflicts (the rebase was aborted). Run `git rebase main`, "
+                       "resolve the conflicts, `git rebase --continue`"),
+            "scope": ("Your branch changes files outside your write scope. Undo those changes (for example "
+                      "`git checkout main -- <file>`, or `git rm` for new files). If one is genuinely needed, call "
+                      "report_blocked and explain why, so the user can widen your scope"),
+            "review": ("A reviewer read your change and asked for changes. Address each point (or, where you "
+                       "disagree, say why in your complete_task summary)"),
+            "ci": ("CI failed on your pull request. Fix the failures (the failing checks and their logs are "
+                   "below)"),
+            "pr_review": ("Your pull request got review feedback. Address it"),
+            "push": ("Pushing your branch failed. Check the output below; if it needs the user, call "
+                     "report_blocked"),
+        }.get(stage, "The project checks failed after rebasing onto main. Fix the failures")
+        label = {"review": "Reviewer's comments", "ci": "Failing checks",
+                 "pr_review": "Feedback"}.get(stage, "Output (tail)")
+        msg = (f"Workgang's merge gate failed at stage '{stage}'. {how}, commit, then call complete_task again.\n\n"
+               f"{label}:\n```\n{output[-6000:]}\n```")
+        tier = self._maybe_escalate(t)
+        self.store.set_status(task_id, Status.READY, fix_attempts=t.fix_attempts + 1, pending_message=msg, tier=tier)
+
+    async def _finish(self, task_id: str) -> None:
+        t = self.store.task(task_id)
+        assert t is not None
+        files: list[Path] = []
+        if t.kind == Kind.PLAN:
+            files += self._activate_drafts(task_id)
+        if notes := self.store.notes(task_id=task_id):
+            shared = "\n".join(f"- [{n['kind']}] {n['text']}" for n in notes)
+            if "Notes shared with other tasks:" not in t.outcome:
+                self.store.update_task(task_id, outcome=f"{t.outcome.strip()}\n\nNotes shared with other tasks:\n{shared}")
+        self.store.set_status(task_id, Status.DONE)
+        t = self.store.task(task_id)
+        assert t is not None
+        files.append(specs.write_task(self.repo, t))
+        await self._main_commit_async(files, f"workgang: {t.id} done — {t.title}", t.id)
+        if self.git.worktree_exists(task_id):
+            await asyncio.to_thread(self.git.remove_worktree, task_id)
+        self.store.set_setting(f"grants:{task_id}", [])
+        self.poke()
+
+    # ==== commits on main ======================================================================
+    def _record_commits(self, base: str, head: str, task_id: str | None, kind: str) -> None:
+        areas = ledger.Areas(self.config)
+        landed = time.time()
+        for c in self.git.commits_between(base, head):
+            self.store.add_commit({**c, "task_id": task_id, "kind": kind, "landed_at": landed,
+                                   "areas": ledger.split_lines(c["files"], areas)})
+        self.store.emit("ledger", {"task_id": task_id, "kind": kind}, persist=False)
+
+    def _commit_main(self, paths: list[Path], message: str, task_id: str | None = None) -> None:
+        try:
+            if self.git.commit_paths_on_main([p for p in paths], message):
+                if self.git.run("rev-parse", "--verify", "--quiet", "HEAD~1", check=False).returncode == 0:
+                    self._record_commits("HEAD~1", "HEAD", task_id, "workgang")
+        except GitError as e:
+            self.warnings.append(f"could not commit spec files: {e}")
+            self.store.emit("warning", {"text": str(e)}, persist=False)
+
+    async def _main_commit_async(self, paths: list[Path], message: str, task_id: str | None = None) -> None:
+        async with self.merge_lock:
+            await asyncio.to_thread(self._commit_main, paths, message, task_id)
+
+    # ==== human responses ======================================================================
+    async def respond(self, item_id: int, response: dict[str, Any]) -> None:
+        item = self.store.inbox_item(item_id)
+        if item is None or not item.open:
+            raise ValueError("no such open inbox item")
+        t = self.store.task(item.task_id)
+        assert t is not None
+        fut = self.live_waits.get(item_id)
+        if item.type == InboxType.QUESTION and fut is not None and not fut.done():
+            # the session is still waiting: hand the answer straight back, no restart
+            self.store.resolve_inbox(item_id, {**response, "live": True})
+            text = format_answers(item.payload.get("questions", []), response)
+            await self._main_commit_async([ctxmod.append_decision(self.repo, t, text)],
+                                          f"workgang: answers for {t.id}")
+            fut.set_result(response)
+            self.store.emit("user_answer", {"text": text, "live": True}, task_id=t.id)
+            return
+        self.store.resolve_inbox(item_id, response)
+        typ = item.type
+        if typ == InboxType.QUESTION:
+            await self._answer_questions(t, item.payload, response)
+        elif typ == InboxType.REVIEW:
+            await self._review_verdict(t, item.payload, response)
+        elif typ == InboxType.PERMISSION:
+            self._permission_decision(t, item.payload, response)
+        elif typ == InboxType.EXTERNAL:
+            note = str(response.get("note", "")).strip() or "Resolved by user."
+            self.store.update_task(t.id, outcome=note)
+            await self._finish(t.id)
+        elif typ == InboxType.ERROR:
+            await self.task_action(t.id, str(response.get("action", "retry")), str(response.get("text", "")))
+        self.poke()
+
+    async def _answer_questions(self, t: Task, payload: dict[str, Any], response: dict[str, Any]) -> None:
+        text = format_answers(payload.get("questions", []), response)
+        await self._main_commit_async([ctxmod.append_decision(self.repo, t, text)], f"workgang: answers for {t.id}")
+        self.store.set_status(t.id, Status.READY, pending_message=f"The user answered:\n\n{text}")
+
+    async def _review_verdict(self, t: Task, payload: dict[str, Any], response: dict[str, Any]) -> None:
+        verdict = str(response.get("verdict", "approve"))
+        comments = self.store.comments(t.id, open_only=True)
+        general = str(response.get("text", "")).strip()
+        notes = "\n".join(f"- On “{c['quote'][:200]}”: {c['body']}" if c["quote"] else f"- {c['body']}" for c in comments)
+        if general:
+            notes = (notes + "\n" if notes else "") + f"- {general}"
+        self.store.resolve_comments(t.id)
+        if verdict == "approve":
+            summary = (payload.get("summary") or f"Approved {payload.get('path', '')}").strip()
+            if notes:
+                summary += f"\n\nReviewer notes:\n{notes}"
+            await self._main_commit_async(
+                [ctxmod.append_decision(self.repo, t, f"Approved `{payload.get('path', '')}`. {summary}")],
+                f"workgang: {t.id} approved")
+            self.store.set_status(t.id, Status.MERGING, outcome=summary)
+            if self.git.worktree_exists(t.id):
+                await self._merge(t.id)
+            else:
+                await self._finish(t.id)
+        elif verdict == "reject":
+            await self.task_action(t.id, "reject")
+        else:
+            self.store.set_status(t.id, Status.READY, pending_message=(
+                f"The user requested changes to `{payload.get('path', '')}`:\n\n{notes or '(no specific comments)'}\n\n"
+                "Revise, then call request_review again."))
+
+    def _permission_decision(self, t: Task, payload: dict[str, Any], response: dict[str, Any]) -> None:
+        decision = str(response.get("decision", "once"))
+        if payload.get("scope") and decision in ("once", "widen"):
+            path = str(payload.get("path", ""))
+            if decision == "widen":
+                pattern = str(response.get("pattern") or payload.get("suggest_scope") or path)
+                self.widen_scope(t.id, [pattern])
+                granted = f"your write scope now includes `{pattern}`"
+            else:
+                key = f"scope_extra:{t.id}"
+                self.store.set_setting(key, sorted({*self.store.get_setting(key, []), path}))
+                granted = f"you may write `{path}`"
+            self.store.set_status(t.id, Status.READY, pending_message=(
+                f"The user approved a write outside your scope: {granted}. Retry it and continue."))
+            return
+        pattern = str(response.get("pattern") or payload.get("suggest") or payload.get("describe"))
+        if decision == "deny":
+            self.store.set_status(t.id, Status.READY, pending_message=(
+                f"The user denied permission for `{payload.get('describe')}`. Find another way, or call report_blocked."))
+            return
+        if decision == "always":
+            key = f"perm_extra:{t.kind}"
+            self.store.set_setting(key, sorted({*self.store.get_setting(key, []), pattern}))
+        grants = {*self.store.get_setting(f"grants:{t.id}", []), pattern, str(payload.get("describe", ""))}
+        self.store.set_setting(f"grants:{t.id}", sorted(g for g in grants if g))
+        self.store.set_status(t.id, Status.READY, pending_message=(
+            f"Permission granted for `{payload.get('describe')}` (pattern `{pattern}`). Retry it and continue."))
+
+    # ==== manual task actions ==================================================================
+    async def task_action(self, task_id: str, action: str, text: str = "") -> Task:
+        t = self.store.task(task_id)
+        if t is None:
+            raise KeyError(task_id)
+        if action == "retry":
+            if t.id in self.running:
+                raise ValueError("task is running")
+            msg = (f"The previous attempt failed with: {t.error[-3000:]}\n\n{text}\n\nContinue the task." if t.session_id
+                   else "")
+            self.store.close_inbox_for(task_id, "retry")
+            self.store.set_status(task_id, Status.READY, pending_message=msg.strip(), error="")
+        elif action == "restart":   # fresh session, keep the worktree
+            self.store.close_inbox_for(task_id, "restart")
+            self.store.set_status(task_id, Status.READY, session_id=None, pending_message="", error="", fix_attempts=0,
+                                  tier=0)
+        elif action in ("reject", "cancel"):
+            await self._stop_run(task_id)
+            self.store.close_inbox_for(task_id, action)
+            if t.kind == Kind.PLAN:
+                self._reject_drafts(task_id)
+            self.store.set_status(task_id, Status.REJECTED if action == "reject" else Status.CANCELLED,
+                                  taken_over=False)
+            if self.git.worktree_exists(task_id):
+                await asyncio.to_thread(self.git.remove_worktree, task_id)
+            self._flag_dependants(task_id)
+        elif action == "message":   # send a free-text message (live chat) to the session
+            if not text:
+                raise ValueError("empty message")
+            if t.status == Status.RUNNING and t.id in self.mailboxes:
+                self.send_message(task_id, text)
+                return t
+            if t.status == Status.NEEDS_INPUT:
+                for it in self.store.inbox(task_id=task_id):
+                    self.store.resolve_inbox(it.id, {"text": text, "via": "chat"})
+            if t.status not in (Status.NEEDS_INPUT, Status.ERROR, Status.READY):
+                raise ValueError(f"cannot message a task that is {t.status}")
+            self.store.emit("user_message", {"text": text}, task_id=task_id)
+            self.store.set_status(task_id, Status.READY, pending_message=text, error="")
+        elif action == "resolve":   # external data arrived
+            if t.status != Status.WAITING_EXTERNAL:
+                raise ValueError("task is not waiting for external data")
+            self.store.close_inbox_for(task_id, "resolved")
+            self.store.update_task(task_id, outcome=text or "Resolved by user.")
+            await self._finish(task_id)
+        elif action == "widen":   # add patterns (text, newline/comma separated) to the write scope
+            self.widen_scope(task_id, scopes.normalise_patterns(text))
+            if t.status == Status.ERROR and self.git.worktree_exists(task_id):
+                self.store.close_inbox_for(task_id, "scope widened")
+                self.store.set_status(task_id, Status.MERGING, error="")
+                await self._merge(task_id)
+        elif action == "reopen":
+            self.store.set_status(task_id, Status.READY, session_id=None, outcome="", fix_attempts=0, tier=0,
+                                  pr_number=0, pr_url="")
+        else:
+            raise ValueError(f"unknown action {action}")
+        self.poke()
+        t2 = self.store.task(task_id)
+        assert t2 is not None
+        return t2
+
+    def _flag_dependants(self, task_id: str) -> None:
+        deps = dag.dependants(self.store.tasks()).get(task_id, [])
+        for d in deps:
+            self.store.emit("warning", {"text": f"{d} depends on {task_id}, which was rejected; re-plan or edit its dependencies"},
+                            task_id=d)
+
+    async def _stop_run(self, task_id: str) -> None:
+        run = self.running.pop(task_id, None)
+        if run:
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+
+    # ==== take over ============================================================================
+    async def takeover_start(self, task_id: str) -> dict[str, Any]:
+        t = self.store.task(task_id)
+        if t is None:
+            raise KeyError(task_id)
+        if t.status in TERMINAL:
+            raise ValueError("task is finished")
+        await self._stop_run(task_id)
+        t = self.store.task(task_id)
+        assert t is not None
+        cwd = await asyncio.to_thread(self.git.create_worktree, task_id)
+        if t.status in (Status.RUNNING, Status.READY, Status.BLOCKED):
+            new = Status.NEEDS_INPUT if t.status == Status.RUNNING else t.status
+            self.store.set_status(task_id, new, taken_over=True)
+        else:
+            self.store.update_task(task_id, taken_over=True)
+        self.store.emit("takeover", {"state": "start"}, task_id=task_id)
+        return {"cwd": str(cwd), "session_id": t.session_id}
+
+    async def takeover_end(self, task_id: str, action: str, text: str = "") -> Task:
+        t = self.store.task(task_id)
+        if t is None:
+            raise KeyError(task_id)
+        self.store.update_task(task_id, taken_over=False)
+        self.store.emit("takeover", {"state": "end", "action": action}, task_id=task_id)
+        if action == "done":
+            self.store.close_inbox_for(task_id, "done interactively")
+            if t.status != Status.RUNNING:
+                self.store.set_status(task_id, Status.RUNNING)
+            await self.complete(task_id, text or "Completed interactively by the user.")
+        elif action == "error":
+            self._fail(task_id, text or "Marked as error after take-over.")
+        else:
+            self.store.close_inbox_for(task_id, "resumed")
+            msg = ("The user worked in this session interactively. Review the current state of the worktree "
+                   "and continue the task." + (f"\n\nNote from the user: {text}" if text else ""))
+            if t.status not in (Status.READY,):
+                self.store.set_status(task_id, Status.READY, pending_message=msg)
+            else:
+                self.store.update_task(task_id, pending_message=msg)
+        self.poke()
+        t2 = self.store.task(task_id)
+        assert t2 is not None
+        return t2
+
+    # ==== rollback =============================================================================
+    async def rollback(self, task_id: str) -> list[str]:
+        """Reset main to before task_id's merge and reopen it and every task merged after it."""
+        async with self.merge_lock:
+            tags = await asyncio.to_thread(self.git.rollback_tags)
+            ids = [x["task_id"] for x in tags]
+            if task_id not in ids:
+                raise ValueError(f"no rollback point for {task_id}")
+            base = self.git.out("rev-parse", f"workgang/pre-{task_id}")
+            reopen = [tid for tid in ids if self.git.run(
+                "merge-base", "--is-ancestor", base, f"workgang/pre-{tid}", check=False).returncode == 0]
+            await asyncio.to_thread(self.git.rollback, task_id)
+            for tid in reopen:
+                self.git.run("tag", "-d", f"workgang/pre-{tid}", check=False)
+        for c in self.store.commits(limit=100_000):
+            if c["kind"] != "rolled_back" and self.git.run("merge-base", "--is-ancestor", c["sha"], self.git.main,
+                                                           check=False).returncode != 0:
+                self.store.add_commit({**c, "kind": "rolled_back"})
+        for tid in reopen:
+            t = self.store.task(tid)
+            if t and t.status == Status.DONE:
+                self.store.set_status(tid, Status.READY, session_id=None, outcome="", fix_attempts=0, tier=0)
+        self.store.emit("rollback", {"to_before": task_id, "reopened": reopen})
+        self.sync_from_files()
+        self.poke()
+        return reopen
+
+    # ==== views ================================================================================
+    def snapshot(self) -> dict[str, Any]:
+        tasks = self.store.tasks()
+        by_id = {t.id: t for t in tasks}
+        cp = dag.critical_path_lengths(tasks)
+        plans = self.store.plans()
+        goals = []
+        for g in self.store.goals():
+            gtasks = [t for t in tasks if any(p.id == t.plan_id and p.goal_id == g.id for p in plans)]
+            goals.append({**g.to_dict(), "progress": dag.progress(gtasks)})
+        live_tasks = {i.task_id for i in self.store.inbox() if i.payload.get("live") and i.id in self.live_waits}
+        out_tasks = []
+        for t in tasks:
+            d = t.to_dict()
+            d["critical_path"] = cp.get(t.id, 0)
+            d["blocked_by_rejected"] = dag.blocked_by_rejection(t, by_id)
+            d["is_running"] = t.id in self.running
+            d["live_question"] = t.id in live_tasks
+            d["effective_scope"] = self.effective_scope(t)
+            d["scope_inherited"] = bool(d["effective_scope"]) and not t.scope
+            d["effective_model"], d["effective_effort"] = self.model_for(t)
+            out_tasks.append(d)
+        return {
+            "repo": str(self.repo), "mode": str(self.mode), "max_parallel": self.max_parallel,
+            "running": sorted(self.running), "capacity": self.capacity_reason(),
+            "paused_until": self.paused_until, "spend_today": self.store.spend_today(),
+            "spend_total": self.store.spend_total(), "warnings": self.warnings,
+            "handoff_context_tokens": int(self.config.get("context.handoff_context_tokens", 0) or 0),
+            "goals": goals, "plans": [p.to_dict() for p in plans], "tasks": out_tasks,
+            "progress": dag.progress(tasks), "inbox_count": len(self.store.inbox()),
+            "scoped_gates": self.config.get("gate.scoped") or [],
+            "caps": self.caps_status(self.mode) if self.mode != Mode.PAUSED else None,
+            "config": {"gate": self.config.get("gate.commands"), "auth": self.config.get("claude.auth"),
+                       "auth_label": auth.describe(self.config), "tracks_cost": auth.tracks_cost(self.config),
+                       "daily_budget_usd": self.config.get("limits.daily_budget_usd"),
+                       "runner": self.config.get("claude.runner"), "land": self.land_mode(),
+                       "reviewer": bool(self.config.get("gate.reviewer")),
+                       "agents": sorted((self.config.get("agents") or {}).keys()),
+                       "tiers": list(self.config.get("models.tiers") or []),
+                       "notify": self.notifier.enabled()},
+        }
+
+    def ledger_summary(self) -> dict[str, Any]:
+        out = ledger.summary(self.store, ledger.Areas(self.config))
+        out["caps"] = {m: self.caps_status(m) for m in ("attended", "unattended")}
+        out["session_budget_usd"] = self.session_budget_usd
+        out["task_budget_usd"] = float(self.config.get("limits.task_budget_usd") or 0)
+        out["daily_budget_usd"] = float(self.config.get("limits.daily_budget_usd") or 0)
+        return out
+
+    def ledger_commits(self, limit: int = 300) -> list[dict[str, Any]]:
+        """Commits on main, newest first, with a task's commits from one merge grouped together."""
+        tasks = {t.id: t for t in self.store.tasks()}
+        entries: list[dict[str, Any]] = []
+        for c in self.store.commits(limit=limit):
+            last = entries[-1] if entries else None
+            if (c["kind"] in ("task", "rolled_back") and last and last["type"] == "merge"
+                    and last["task_id"] == c["task_id"] and last["landed_at"] == c["landed_at"]
+                    and last["kind"] == c["kind"]):
+                last["commits"].append(c)
+                continue
+            if c["kind"] in ("task", "rolled_back"):
+                t = tasks.get(c["task_id"] or "")
+                entries.append({"type": "merge", "kind": c["kind"], "task_id": c["task_id"],
+                                "title": t.title if t else "", "cost_usd": t.cost_usd if t else 0.0,
+                                "landed_at": c["landed_at"], "commits": [c]})
+            else:
+                entries.append({"type": "workgang", **c})
+        for e in entries:
+            if e["type"] == "merge":
+                e["added"] = sum(c["added"] for c in e["commits"])
+                e["deleted"] = sum(c["deleted"] for c in e["commits"])
+                areas: dict[str, int] = {}
+                for c in e["commits"]:
+                    for a, n in c["areas"].items():
+                        areas[a] = areas.get(a, 0) + n
+                e["areas"] = areas
+                e["files"] = len({f["path"] for c in e["commits"] for f in c["files"]})
+        return entries
+
+    def task_detail(self, task_id: str) -> dict[str, Any]:
+        t = self.store.task(task_id)
+        if t is None:
+            raise KeyError(task_id)
+        return {"task": t.to_dict(), "events": self.store.events(task_id),
+                "inbox": [i.to_dict() for i in self.store.inbox(open_only=False, task_id=task_id)],
+                "comments": self.store.comments(task_id),
+                "worktree": str(self.git.worktree_path(task_id)) if self.git.worktree_exists(task_id) else None,
+                "drafts": self._drafts_of(task_id),
+                "runs": self.store.runs(limit=100, task_id=task_id),
+                "commits": self.store.commits(limit=200, task_id=task_id),
+                "grants": self.store.get_setting(f"grants:{task_id}", []),
+                "notes": self.store.notes(task_id=task_id),
+                "queued_mail": self.store.get_setting(f"mail:{task_id}", [])}
+
+    def read_review(self, task_id: str, path: str) -> str:
+        wt = self.git.worktree_path(task_id)
+        for base in (wt, self.repo):
+            p = (base / path).resolve()
+            if p.is_file() and str(p).startswith(str(base.resolve())):
+                return p.read_text(encoding="utf-8", errors="replace")
+        raise FileNotFoundError(path)
+
+
+def _run_label(bridge: Bridge, result: Any) -> str:
+    if result.budget_exceeded and not bridge.signalled:
+        return "budget"
+    if bridge.permission:
+        return "permission"
+    if bridge.questions:
+        return "question"
+    if bridge.review:
+        return "review"
+    if bridge.blocked:
+        return "blocked"
+    if bridge.completed is not None:
+        return "completed"
+    if result.rate_limited_until is not None:
+        return "rate_limited"
+    return "error" if result.is_error else "no_signal"
+
+
+def _scope_files(output: str) -> list[str]:
+    return [ln[2:].strip() for ln in output.splitlines() if ln.startswith("- ")]
+
+
+def dumps(o: Any) -> str:
+    return json.dumps(o, default=str)
+
+
+def _check_model_fields(fields: dict[str, Any], config: Config) -> None:
+    effort = str(fields.get("effort") or "").strip()
+    if effort and effort not in EFFORTS:
+        raise ValueError(f"effort must be one of {', '.join(EFFORTS)}")
+    agent = str(fields.get("agent") or "").strip()
+    if agent and agent not in (config.get("agents") or {}):
+        raise ValueError(f"unknown agent '{agent}' (define it under [agents.{agent}] in config.toml)")

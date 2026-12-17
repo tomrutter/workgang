@@ -1,0 +1,18 @@
+name: Question
+description: Ask how to do something with Workgang.
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: Please check the [docs](https://github.com/tomrutter/workgang/tree/main/docs) first.
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: Your OS, Workgang version, and the relevant part of `.workgang/config.toml` (without secrets).

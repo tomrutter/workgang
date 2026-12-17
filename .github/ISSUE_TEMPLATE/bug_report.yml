@@ -1,0 +1,54 @@
+name: Bug report
+description: Something in Workgang doesn't work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. Please don't include API keys, tokens or private code.
+        For security issues, use [private vulnerability reporting](https://github.com/tomrutter/workgang/security/advisories/new) instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Does it happen in `workgang demo` too? That helps a lot.
+      placeholder: |
+        1. workgang serve --open
+        2. ...
+  - type: input
+    id: version
+    attributes:
+      label: Workgang version
+      description: Output of `workgang --version`, or the commit you installed from.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options: [Windows, macOS, Linux]
+    validations:
+      required: true
+  - type: dropdown
+    id: auth
+    attributes:
+      label: Authentication mode (`claude.auth`)
+      options: [api_key, subscription, endpoint, local, "Not relevant (fake runner / demo)"]
+  - type: input
+    id: claude
+    attributes:
+      label: Claude Code version
+      description: Output of `claude --version`, if a real session is involved.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The relevant part of the `workgang serve -v` output, or the task's Activity tab.
+      render: text

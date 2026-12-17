@@ -1,0 +1,113 @@
+export type Kind = "plan" | "build" | "grill" | "review" | "external";
+export type Status =
+  | "draft" | "blocked" | "ready" | "running" | "needs_input" | "waiting_external"
+  | "merging" | "pr_open" | "done" | "rejected" | "error" | "cancelled";
+export type Mode = "attended" | "unattended" | "paused";
+
+export interface Task {
+  id: string;
+  plan_id: string;
+  title: string;
+  kind: Kind;
+  status: Status;
+  body: string;
+  depends_on: string[];
+  priority: number;
+  estimate: number;
+  session_id: string | null;
+  outcome: string;
+  fix_attempts: number;
+  cost_usd: number;
+  error: string;
+  taken_over: boolean;
+  pending_message: string;
+  context_tokens: number;
+  handoffs: number;
+  live_question?: boolean;
+  scope: string[];
+  model: string;
+  effort: string;
+  agent: string;
+  tier: number;
+  pr_number: number;
+  pr_url: string;
+  effective_model?: string;
+  effective_effort?: string;
+  effective_scope?: string[];
+  scope_inherited?: boolean;
+  created_at: number;
+  updated_at: number;
+  needs_human: boolean;
+  critical_path?: number;
+  blocked_by_rejected?: string[];
+  is_running?: boolean;
+}
+
+export interface Progress {
+  done: number;
+  total: number;
+  fraction: number;
+  counts: Record<string, number>;
+}
+
+export interface Goal { id: string; title: string; body: string; progress: Progress }
+export interface Plan { id: string; goal_id: string; title: string; body: string; priority: number; scope: string[] }
+export interface ScopedGate { name?: string; paths: string[]; commands: string[] }
+
+export interface Snapshot {
+  repo: string;
+  mode: Mode;
+  max_parallel: number;
+  running: string[];
+  capacity: string | null;
+  paused_until: number;
+  spend_today: number;
+  spend_total: number;
+  warnings: string[];
+  goals: Goal[];
+  plans: Plan[];
+  tasks: Task[];
+  progress: Progress;
+  inbox_count: number;
+  handoff_context_tokens: number;
+  scoped_gates: ScopedGate[];
+  caps: { mode: string; max_tasks: number; max_usd: number; used_tasks: number; used_usd: number; reached: string | null } | null;
+  config: { gate: string[]; auth: string; auth_label: string; tracks_cost: boolean; daily_budget_usd: number; runner: string;
+    land: "merge" | "pr"; reviewer: boolean; agents: string[]; tiers: string[]; notify: boolean };
+}
+
+
+export interface InboxItem {
+  id: number;
+  task_id: string;
+  type: "question" | "review" | "permission" | "external" | "error";
+  payload: any;
+  open: boolean;
+  response: any;
+  created_at: number;
+  task?: { id: string; title: string; kind: Kind; status: Status } | null;
+}
+
+export interface TaskEvent { id: number; type: string; data: any; ts: number }
+
+export interface Comment { id: number; quote: string; body: string; ts: number; resolved: boolean }
+
+export interface TaskDetail {
+  task: Task;
+  events: TaskEvent[];
+  inbox: InboxItem[];
+  comments: Comment[];
+  worktree: string | null;
+  drafts: string[];
+  grants: string[];
+  runs: any[];
+  commits: any[];
+  notes: Note[];
+  queued_mail: string[];
+}
+
+export interface Note { id: number; task_id: string; plan_id: string; kind: string; text: string; ts: number }
+
+export interface DoctorCheck { name: string; status: "ok" | "warn" | "fail"; detail: string; fix: string }
+
+export interface LiveMessage { type: string; task_id: string | null; data: any; ts: number }

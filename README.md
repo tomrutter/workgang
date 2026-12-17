@@ -1,0 +1,131 @@
+<p align="center">
+  <img src="docs/assets/img/logo.svg" width="56" height="56" alt="">
+</p>
+
+<h1 align="center">Workgang</h1>
+
+<p align="center">
+  <strong>Give it a goal. It plans the work, runs Claude Code sessions in parallel, merges what passes your tests, and saves the questions for you.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/tomrutter/workgang/actions/workflows/ci.yml"><img src="https://github.com/tomrutter/workgang/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/tomrutter/workgang/releases"><img src="https://img.shields.io/github/v/release/tomrutter/workgang?include_prereleases&sort=semver" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/python-3.11%2B-1D2B36" alt="Python 3.11+">
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-1D2B36" alt="Windows, macOS, Linux">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-4C8A3F" alt="MIT license"></a>
+</p>
+
+<p align="center">
+  <a href="https://tomrutter.github.io/workgang/">Website</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="https://tomrutter.github.io/workgang/">Docs</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
+
+<p align="center">
+  <img src="docs/assets/img/demo.gif" width="860" alt="Workgang's board, a question answered in the inbox, and the task graph updating as work moves on">
+</p>
+
+## Why Workgang
+
+One Claude Code session is easy to watch. Five at once, on the same repo, each stopping to ask you something, is not. Workgang is the crew boss for that work:
+
+- **It plans.** A planning session turns your goal into a **graph of tasks** (build, grill me, write a doc for review, wait for external data). Nothing runs until you approve the plan.
+- **It runs work in parallel, safely.** Each task gets its **own git worktree and branch**. Finished work goes through a **merge gate**: rebase, run your tests, tag a rollback point, fast-forward `main`.
+- **It never blocks on you.** When a session needs you (a question, a review, a permission, an error) it **parks cleanly** and Workgang carries on with everything else. Your answers land in one **inbox**.
+- **It respects your budget.** Every run gets a spending cap, and a **ledger** shows cost by day, task and area of the codebase.
+- **You stay in charge.** A local web GUI shows the board, the task graph and live session activity, and lets you **take over** any session in a real terminal.
+
+Workgang is built for native Windows, and works on macOS and Linux too.
+
+## Quickstart
+
+You need Git, Python 3.11+, [Claude Code](https://docs.claude.com/en/docs/claude-code) (`claude` on your PATH) and an Anthropic API key in `ANTHROPIC_API_KEY`. Node.js 20.19+ is needed only if you build the UI from source.
+
+```powershell
+git clone https://github.com/tomrutter/workgang
+cd workgang
+python scripts/build_frontend.py   # builds the web UI (npm ci + npm run build)
+pip install -e .
+
+workgang demo --open                # a throwaway repo and a scripted runner: no tokens spent
+```
+
+The demo opens the GUI on a sample plan, with a live question waiting in the inbox. When you're ready, point Workgang at a real project:
+
+```powershell
+cd C:\code\my-project              # a git repo, checked out on main
+workgang init                       # creates .workgang/ and commits it
+notepad .workgang\config.toml       # set your gate commands, e.g. ["pytest -q"]
+workgang serve --open               # http://127.0.0.1:8765
+```
+
+Click **New goal**, describe what you want, and approve the plan Workgang proposes. More in [Getting started](docs/getting-started.md).
+
+Rather skip Node? Each [release](https://github.com/tomrutter/workgang/releases) has a wheel with the UI already built: `pip install workgang-*.whl`.
+
+## Screenshots
+
+| Board | Inbox |
+|---|---|
+| [<img src="docs/assets/img/board.webp" alt="Board: tasks grouped into Needs you, Working, Up next and Finished">](docs/assets/img/board.webp) | [<img src="docs/assets/img/inbox.webp" alt="Inbox: a live question from Claude with option tiles and a code preview">](docs/assets/img/inbox.webp) |
+| **Task graph** | **Ledger** |
+| [<img src="docs/assets/img/graph.webp" alt="Task graph with the critical path outlined">](docs/assets/img/graph.webp) | [<img src="docs/assets/img/ledger.webp" alt="Ledger: per-mode caps, spend per day and cost by area">](docs/assets/img/ledger.webp) |
+
+## How it works
+
+```mermaid
+flowchart LR
+  G[Goal] --> P[Planning session]
+  P -->|you approve| D[Task graph]
+  D --> W1[Task in its own worktree]
+  D --> W2[Task in its own worktree]
+  W1 -->|question, review, permission| I[Your inbox]
+  I -->|answer| W1
+  W1 --> M{Merge gate: rebase + tests}
+  W2 --> M
+  M -->|pass| Main[main, with a rollback tag]
+  M -->|fail| W1
+```
+
+- **Attended mode** puts the work that needs you first. **Unattended mode** runs only work that doesn't, and collects the rest in your inbox, so you can leave it running overnight with a cap on tasks and spend.
+- Plans and task specs are markdown files committed to your repo under `.workgang/`. Runtime state lives in a gitignored SQLite file.
+- Sessions talk to Workgang through an in-process MCP server (`ask_user`, `request_review`, `propose_tasks`, `complete_task`, `report_blocked`, `share_note`), and every tool call is checked against a per-kind allowlist. You can message a running session, or all of them, without stopping it.
+- Optional: a read-only **reviewer** session before the gate, **pull requests** instead of local merges (CI failures and review comments go back to the session), a **model per task** with escalation after a failed fix, other agent CLIs (**Codex, Gemini, Copilot**), and **webhook or desktop notifications**.
+- `workgang doctor` checks git, Claude Code, authentication, your gate commands and the UI, and says how to fix what's missing.
+
+Read [Concepts](docs/concepts.md) for the full picture.
+
+## Documentation
+
+The same pages make up the [website](https://tomrutter.github.io/workgang/), with search and light and dark modes.
+
+| | |
+|---|---|
+| [Installation](docs/installation.md) | Prerequisites, installing from source or a wheel, upgrading |
+| [Getting started](docs/getting-started.md) | The demo, your first goal, the headless CLI |
+| [Concepts](docs/concepts.md) | Goals, plans, tasks, modes, the merge gate, lean sessions, live questions, permissions |
+| [Configuration](docs/configuration.md) | `config.toml`, authentication modes, limits, the SDK pin |
+| [Write scopes](docs/write-scopes.md) | Keeping tasks to their part of a monorepo |
+| [Ledger and caps](docs/ledger-and-caps.md) | Tracking spend and making unattended mode safe |
+| [Models, effort and other agents](docs/models-and-agents.md) | Per-task models, escalation after failed fixes, Codex / Gemini / Copilot CLIs |
+| [Reviewer and pull requests](docs/review-and-pull-requests.md) | A read-only reviewer before the gate; landing work as PRs with CI feedback |
+| [Messages, notes and notifications](docs/messages-and-notes.md) | Steering running sessions, notes between sessions, webhook and desktop alerts |
+| [Remote access](docs/remote-access.md) | Checking in from your phone |
+| [Design decisions](docs/PLAN.md) | Why Workgang is built the way it is |
+
+## Status
+
+Workgang is **alpha** (0.x). The core loop is covered by 100+ tests on Windows and Linux, and the file formats under `.workgang/` may still change between minor versions. See the [changelog](CHANGELOG.md).
+
+## Contributing
+
+Bug reports, ideas and pull requests are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md); for help using Workgang see [SUPPORT.md](SUPPORT.md), and report security issues as described in [SECURITY.md](SECURITY.md). Everyone taking part is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## License
+
+Workgang is released under the [MIT License](LICENSE). Third-party components bundled in the built UI are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+Workgang drives [Claude Code](https://docs.claude.com/en/docs/claude-code) through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview). Those are Anthropic products under Anthropic's own terms, which you accept separately when you install and use them. Workgang is an independent project and is not affiliated with or endorsed by Anthropic.

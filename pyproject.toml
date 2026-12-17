@@ -1,0 +1,58 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "workgang"
+version = "0.1.0"
+description = "Orchestrate Claude Code sessions over a DAG of plans and tasks, with a live local web GUI."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+requires-python = ">=3.11"
+authors = [{ name = "Tom Rutter" }]
+keywords = ["claude", "claude-code", "agents", "orchestration", "git-worktree", "llm", "developer-tools"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Web Environment",
+  "Intended Audience :: Developers",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development",
+  "Topic :: Software Development :: Version Control :: Git",
+]
+dependencies = [
+  # Pinned: the SDK is pre-1.0 and Workgang relies on its details (see tests/test_sdk_contract.py).
+  # To upgrade: check the weekly "SDK canary" CI run is green on the new version, then bump this pin.
+  "claude-agent-sdk==0.2.172",
+  "starlette>=0.40",
+  "uvicorn[standard]>=0.30",
+  "pydantic>=2.6",
+  "pyyaml>=6",
+  "pywinpty>=2.0; sys_platform == 'win32'",
+]
+
+[project.urls]
+Homepage = "https://tomrutter.github.io/workgang/"
+Documentation = "https://github.com/tomrutter/workgang/tree/main/docs"
+Repository = "https://github.com/tomrutter/workgang"
+Issues = "https://github.com/tomrutter/workgang/issues"
+Changelog = "https://github.com/tomrutter/workgang/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "httpx>=0.27"]
+
+[project.scripts]
+workgang = "workgang.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/workgang"]
+artifacts = ["src/workgang/static/**"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

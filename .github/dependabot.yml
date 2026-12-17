@@ -1,0 +1,12 @@
+# Keeps the GitHub Actions used by the workflows up to date, including security fixes.
+# Python and npm dependencies are updated by hand: claude-agent-sdk is pinned on purpose
+# (see docs/configuration.md), and Dependabot security alerts still cover all of them.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
