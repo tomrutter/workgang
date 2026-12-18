@@ -441,12 +441,16 @@ def test_cli_skips_prose_when_no_agent_can_start(engine, repo, capsys, monkeypat
 
 
 def test_one_file_under_two_names_is_found_once(tmp_path):
-    # On case-insensitive filesystems (macOS, Windows) TODO.md and todo.md are one file; a hard link reproduces
-    # that on any filesystem.
+    # On case-insensitive filesystems (macOS, Windows) TODO.md and todo.md are already one file; on a case-sensitive
+    # one a hard link reproduces that.
+    def alias(src: Path, dst: Path) -> None:
+        if not dst.exists():
+            os.link(src, dst)
+
     write(tmp_path, "TODO.md", "- [ ] Write docs\n")
-    os.link(tmp_path / "TODO.md", tmp_path / "todo.md")
+    alias(tmp_path / "TODO.md", tmp_path / "todo.md")
     write(tmp_path, "docs/PLAN.md", "# Plan\n")
-    os.link(tmp_path / "docs" / "PLAN.md", tmp_path / "docs" / "plan.md")
+    alias(tmp_path / "docs" / "PLAN.md", tmp_path / "docs" / "plan.md")
     inv = migrate.inventory(tmp_path)
     assert [s.paths for s in inv.sources if s.format == "checklist"] == [["TODO.md"]]
     assert by_format(inv, "prose").paths == ["docs/PLAN.md"]
