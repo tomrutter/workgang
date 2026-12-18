@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import secrets
 import subprocess
 import sys
@@ -399,6 +400,9 @@ def cmd_mode(args: argparse.Namespace) -> None:
 
 def cmd_run(args: argparse.Namespace) -> None:
     """Headless: run the scheduler until nothing more can start."""
+    from . import ci
+    if ci.in_ci(getattr(args, "ci", False)):
+        sys.exit(_run_ci(args))
     e = _engine(args)
     e.recover()
     if args.mode:
@@ -408,6 +412,51 @@ def cmd_run(args: argparse.Namespace) -> None:
         await e.wait_idle(timeout=args.timeout)
     asyncio.run(go())
     cmd_status(argparse.Namespace(**{**vars(args), "json": False}))
+
+
+def _run_ci(args: argparse.Namespace) -> int:
+    """`workgang run` in a CI job (G2, T66): refusals first, a deadline, work kept across runners, exit codes."""
+    from . import ci
+    had_state = (Path(args.repo).resolve() / ".workgang" / "state.db").exists()
+    e = _engine(args)
+    mode = Mode(args.mode) if args.mode else Mode.UNATTENDED
+    if args.max_tasks is not None or args.max_usd is not None:
+        e.set_caps(mode, max_tasks=args.max_tasks, max_usd=args.max_usd)
+    try:
+        ci.preflight(e, mode, had_state=had_state, fresh=args.fresh)
+    except ci.CIRefusal as err:
+        if os.environ.get("GITHUB_ACTIONS"):
+            print(f"::error title=Workgang::{ci.annotation(str(err))}")
+        print(f"error: {err}", file=sys.stderr)
+        return ci.EXIT_ERROR
+    restored = ci.restore_wip(e)
+    forgotten = ci.forget_sessions(e)
+    if restored or forgotten:
+        print(f"restored work in progress for {', '.join(restored) or 'no tasks'}; "
+              f"{len(forgotten)} earlier session(s) can't be resumed here, those tasks get a full briefing")
+    e.recover()
+    e.set_mode(mode)
+    before = ci.snapshot(e)
+    limit = args.max_minutes * 60 if args.max_minutes else args.timeout
+    stopped = False
+
+    async def go() -> bool:
+        try:
+            await asyncio.wait_for(e.wait_idle(timeout=args.timeout + 60), timeout=limit)
+            return False
+        except TimeoutError:
+            await e.shutdown()
+            return True
+    stopped = asyncio.run(go())
+    if stopped:
+        e.recover()   # interrupted tasks go back to ready, their worktrees kept for save_wip
+    pushed = ci.save_wip(e)
+    if pushed:
+        print(f"saved work in progress for {', '.join(pushed)}")
+    o = ci.outcome(e, mode, before, stopped=stopped)
+    ci.report(o)
+    cmd_status(argparse.Namespace(**{**vars(args), "json": False}))
+    return o.code
 
 
 def cmd_skills(args: argparse.Namespace) -> None:
@@ -626,6 +675,14 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--mode", choices=[m.value for m in Mode])
     p.add_argument("--timeout", type=float, default=3600)
     p.add_argument("--fake", action="store_true")
+    p.add_argument("--ci", action="store_true",
+                   help="CI mode (also WORKGANG_CI=1): refusals, exit codes 0/1/2, job summary, "
+                        "work in progress kept across runners")
+    p.add_argument("--max-minutes", type=float, default=0,
+                   help="CI mode: stop at this deadline; interrupted tasks carry on next run")
+    p.add_argument("--fresh", action="store_true", help="CI mode: allow a run with no restored state (first run)")
+    p.add_argument("--max-tasks", type=int, default=None, help="CI mode: set the cap on tasks for this mode")
+    p.add_argument("--max-usd", type=float, default=None, help="CI mode: set the spending cap for this mode")
     p = add("migrate", cmd_migrate, "import existing plans and tasks (Task Master, Backlog.md, spec-kit, TODO.md ...)")
     p.add_argument("--apply", action="store_true", help="create the plans and tasks (default: dry run)")
     p.add_argument("--json", action="store_true")
