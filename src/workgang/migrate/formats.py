@@ -494,17 +494,25 @@ CHECKLIST_FILES = ("TODO.md", "TODO", "todo.md", "TASKS.md", "tasks.md", "tasks/
 _DONE_HEADING = re.compile(r"\b(done|completed?|finished|shipped|archive[d]?)\b", re.I)
 
 
+def file_id(f: Path) -> tuple[int, int]:
+    """Identity of a file on disk. On a case-insensitive filesystem ``TODO.md`` and ``todo.md`` name one file, and
+    ``Path.resolve()`` keeps the spelling it was given on macOS (it canonicalises case only on Windows), so
+    candidates are de-duplicated by device and inode instead (T75)."""
+    st = f.stat()
+    return (st.st_dev, st.st_ino)
+
+
 def checklists(repo: Path) -> list[Source]:
     """Markdown checklists (``- [ ] item``) in TODO-style files. Headings group items into plans;
     ticked items and items under a "Done" heading are skipped. A TODO.md made of ``##`` sections
     without checkboxes (one prompt per section) becomes one task per section."""
     out = []
-    seen: set[Path] = set()
+    seen: set[tuple[int, int]] = set()
     for name in CHECKLIST_FILES:
         f = repo / name
-        if not f.is_file() or f.resolve() in seen:
+        if not f.is_file() or file_id(f) in seen:
             continue
-        seen.add(f.resolve())
+        seen.add(file_id(f))
         text = read(f)
         r = rel(repo, f)
         src = Source("checklist", f"Checklist in {r}", [r])
@@ -563,11 +571,11 @@ PROSE_FILES = ("ROADMAP.md", "docs/ROADMAP.md", "docs/roadmap.md", "PLAN.md", "d
 def prose(repo: Path) -> list[Source]:
     """Free-form planning documents that need judgement: Claude reads them in a planning task."""
     paths = []
-    seen: set[Path] = set()
+    seen: set[tuple[int, int]] = set()
     for name in PROSE_FILES:
         f = repo / name
-        if f.is_file() and f.resolve() not in seen and read(f).strip():
-            seen.add(f.resolve())
+        if f.is_file() and file_id(f) not in seen and read(f).strip():
+            seen.add(file_id(f))
             paths.append(rel(repo, f))
     prds = repo / ".claude" / "prds"
     if prds.is_dir():
