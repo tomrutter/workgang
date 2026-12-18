@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 
-from .. import permissions
+from .. import permissions, profiles
 from ..questions import normalise
 from .base import AskLive, Bridge, RunContext, RunResult, _never
 from .protocol import (FAILED, INTERRUPTED, PERMISSION_REQUIRED, PROGRESS, STARTED, TOOL_REQUESTED,
@@ -136,7 +136,8 @@ def spec_from_context(ctx: RunContext) -> SessionSpec:
     return SessionSpec(task_id=ctx.task.id, cwd=ctx.cwd, message=ctx.message, role=ctx.role, model=ctx.model,
                        effort=ctx.effort, budget_usd=ctx.budget_usd, write_scope=list(ctx.write_scope),
                        scope_always=list(ctx.scope_always), allow=[*ctx.allow, *ctx.extra_grants],
-                       timeouts=Timeouts.from_config(ctx.config), task=ctx.task)
+                       timeouts=Timeouts.from_config(ctx.config), task=ctx.task,
+                       security=profiles.for_task(ctx.config, ctx.task).as_dict())
 
 
 async def run_legacy(backend: AgentBackend, ctx: RunContext) -> RunResult:

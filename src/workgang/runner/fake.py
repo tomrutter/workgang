@@ -16,6 +16,7 @@ directives (ask, review, permission) end the run; the next run (resume) continue
     fake: wait_mail 2          # wait up to 2 s for a message from the user / another session
     fake: mail out.txt         # write the messages received so far to out.txt
     fake: reviewer changes Add a test for x   # what a reviewer session says, in order (default approve)
+    fake: tool WebFetch {"url": "https://example.com"}   # any tool call, checked through the host first
 
 Each run records the model and effort it was given in ``runner.calls``. ``FakeBackend(capabilities=...)`` (or an
 ``[agents.<name>]`` profile with ``type = "fake"`` and a ``capabilities`` table) declares less than the full set, and
@@ -34,6 +35,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from .. import profiles
 from ..models import EFFORTS, Task
 from ..questions import format_answers, normalise
 from .host import LegacyRunner
@@ -50,7 +52,7 @@ FAKE_CAPABILITIES = Capabilities(
     resume=True, summarise=True, live_messages="tool_boundary", live_questions=True, workgang_tools="native",
     tool_gating="per_call", transcript="structured", interrupt="kill", usage=frozenset({"cost", "context", "turns"}),
     budget_enforcement="backend", reviewer=True, takeover=False, efforts=EFFORTS,
-    security_profiles=frozenset({"trusted-local"}), session_identity="at_start", model_selection=True, worktree=True)
+    security_profiles=frozenset({"trusted-local", "restricted"}), session_identity="at_start", model_selection=True, worktree=True)
 
 
 class FakeBackend(LegacyRunner):
@@ -71,12 +73,12 @@ class FakeBackend(LegacyRunner):
     async def start(self, spec: SessionSpec, host: Host) -> StreamSession:
         if spec.role == "reviewer" and not self.caps.reviewer:
             raise unsupported(self.name, "the reviewer role", "reviewer")
-        return self._session(spec, host, "", spec.message)
+        return self._session(spec, profiles.guard(host, spec, self.caps, self.name), "", spec.message)
 
     async def resume(self, ref: SessionRef, message: str, spec: SessionSpec, host: Host) -> StreamSession:
         if not self.caps.resume:
             raise unsupported(self.name, "resuming a session", "resume")
-        return self._session(spec, host, ref, message)
+        return self._session(spec, profiles.guard(host, spec, self.caps, self.name), ref, message)
 
     def _session(self, spec: SessionSpec, host: Host, ref: str, message: str) -> StreamSession:
         t = spec.task or Task(id=spec.task_id, plan_id="", title=spec.task_id)
@@ -182,23 +184,35 @@ class FakeBackend(LegacyRunner):
                 _git(cwd, "commit", "-m", f"review doc for {t.id}")
                 host.signal("review", {"path": rest, "summary": "fake review"})
                 return
-            elif verb in ("permission", "edit"):
-                # permission: a Bash command; edit <path> <content>: an Edit-tool write (scope-checked)
+            elif verb in ("permission", "edit", "tool"):
+                # permission: a Bash command; edit <path> <content>: an Edit-tool write (scope-checked);
+                # tool <Name> <json input>: any tool call (nothing runs; the decision is recorded)
                 if verb == "permission":
                     tool, args = "Bash", {"command": rest}
+                elif verb == "tool":
+                    tool, _, raw = rest.partition(" ")
+                    args = json.loads(raw) if raw.strip() else {}
                 else:
                     path, _, content = rest.partition(" ")
                     tool, args = "Write", {"file_path": str(cwd / path), "content": content}
                 decision = host.check_tool(tool, args)
+                if not decision.allowed and decision.request is None:
+                    # refused outright (a security profile, a reviewer): the session carries on without it
+                    s.emit(TOOL_REQUESTED, id="", tool=tool, native=tool, category="other",
+                           summary=f"{tool}: refused ({decision.reason})"[:300], input=args, decision="denied")
+                    continue
                 if not decision.allowed:
-                    if decision.request is not None:
-                        s.emit(PERMISSION_REQUIRED, **decision.request)
+                    s.emit(PERMISSION_REQUIRED, **decision.request)
                     self._cursor[t.id] = i   # retry this step after the grant
                     return
                 if verb == "edit":
                     p = cwd / path
                     p.parent.mkdir(parents=True, exist_ok=True)
                     p.write_text(content + "\n", encoding="utf-8")
+                if verb == "tool":
+                    s.emit(TOOL_REQUESTED, id="", tool=tool, native=tool, category="other",
+                           summary=rest[:300], input=args, decision="allowed")
+                    continue
                 s.emit(TOOL_REQUESTED, id="", tool="Bash", native="Bash", category="exec",
                        summary=f"Bash({rest})", input={}, decision="allowed")
             elif verb == "propose":

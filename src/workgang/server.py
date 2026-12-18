@@ -155,7 +155,10 @@ def guard_settings(engine: Engine, host: str = "", port: int = 0) -> dict[str, A
 
 
 def create_app(engine: Engine, token: str = "", start_engine: bool = True, host: str = "",
-               port: int = 0) -> Starlette:
+               port: int = 0, control_key: str = "") -> Starlette:
+    """``token`` guards every API call. ``control_key`` (T34; ``workgang serve`` makes a fresh one each run and
+    puts it in the URL it prints) guards the calls that change something and the terminal, so a session's own
+    commands can't approve its permission requests or waive its checks: sessions never get the key."""
     subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
     loop_holder: dict[str, asyncio.AbstractEventLoop] = {}
 
@@ -184,13 +187,19 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
                     or request.cookies.get("workgang_token")
                 if not supplied or not secrets.compare_digest(supplied, token):
                     return JSONResponse({"error": "unauthorised"}, status_code=401)
+            elif control_key and request.url.path.startswith("/api") and request.method not in SAFE_METHODS:
+                supplied = request.headers.get("x-workgang-token") or request.query_params.get("token") or ""
+                if not supplied or not secrets.compare_digest(supplied, control_key):
+                    return JSONResponse({"error": "this request needs the control key in the URL `workgang serve` "
+                                                  "printed: open that URL (the page then sends it)"}, status_code=401)
             return await call_next(request)
 
-    def ws_ok(ws: WebSocket) -> bool:
-        if not token:
+    def ws_ok(ws: WebSocket, changes: bool = False) -> bool:
+        key = token or (control_key if changes else "")
+        if not key:
             return True
-        supplied = ws.query_params.get("token") or ws.cookies.get("workgang_token") or ""
-        return secrets.compare_digest(supplied, token)
+        supplied = ws.query_params.get("token") or (ws.cookies.get("workgang_token") if token else "") or ""
+        return secrets.compare_digest(supplied, key)
 
     # ---- state ------------------------------------------------------------------------------
     # ---- agent capabilities (T42: the UI shows unavailable features rather than silently degrading) -----------
@@ -572,7 +581,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
             subscribers.discard(q)
 
     async def ws_term(ws: WebSocket) -> None:
-        if not ws_ok(ws):
+        if not ws_ok(ws, changes=True):     # a terminal in the worktree: as powerful as any change
             await ws.close(code=4401)
             return
         tid = ws.path_params["id"]

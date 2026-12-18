@@ -367,3 +367,135 @@ def expiry_from(response: dict[str, Any], now: float | None = None) -> float | N
     if within in (None, "", 0, "never"):
         return None
     return now + parse_duration(within)
+
+
+# ==== command analysis for security profiles (T34) ===============================================
+# Heuristics over a command line, used by ``profiles`` for refusals no grant can lift. They read what a
+# command says, not what it does: a program the command runs (a test suite, a script) can still do anything
+# the user can. Only an OS sandbox enforces that (the ``sandboxed`` profile, T36).
+WRITE_COMMANDS = {"mkdir", "rm", "rmdir", "mv", "cp", "touch", "tee", "ln", "chmod", "chown", "truncate", "install",
+                  "rsync", "unlink", "shred", "del", "erase", "copy", "move", "xcopy", "robocopy", "md", "rd", "ren",
+                  "new-item", "remove-item", "set-content", "add-content", "out-file", "copy-item", "move-item",
+                  "rename-item", "ni", "ri"}
+CD_COMMANDS = {"cd", "pushd", "chdir", "set-location", "sl"}
+NETWORK_COMMANDS = {"curl", "wget", "nc", "ncat", "netcat", "telnet", "ssh", "scp", "sftp", "ftp", "aria2c",
+                    "http", "https", "xh", "invoke-webrequest", "iwr", "invoke-restmethod", "irm",
+                    "start-bitstransfer"}
+GIT_NETWORK = {"clone", "fetch", "pull", "push", "ls-remote", "submodule"}
+GIT_READ = {"status", "diff", "log", "show", "ls-files", "rev-parse", "blame", "grep", "branch", "describe",
+            "cat-file", "ls-tree", "shortlog"}
+_REDIRECT_TARGET = re.compile(r"(?:\d*|&)>>?\|?\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>()]+)")
+_DISCARD = {"/dev/null", "nul", "/dev/stdout", "/dev/stderr", "$null"}
+_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_LAUNCHERS = {"uv", "uvx", "pipx", "npx", "poetry", "pdm", "hatch", "rye", "py", "python", "python3", "env"}
+
+
+def words(part: str) -> list[str]:
+    """A sub-command's words, quotes removed (best effort; Windows paths keep their backslashes)."""
+    import shlex
+    text = part.strip().lstrip("(").rstrip(")").strip()
+    try:
+        out = shlex.split(text, posix="\\" not in text)
+    except ValueError:
+        out = text.split()
+    return [w[1:-1] if len(w) > 1 and w[0] == w[-1] and w[0] in "\"'" else w for w in out]
+
+
+def command_name(ws: list[str]) -> tuple[str, list[str]]:
+    """(the program a sub-command runs, lower case without directory or .exe, its arguments); leading
+    ``VAR=value`` assignments are skipped."""
+    i = 0
+    while i < len(ws) and _ASSIGN.match(ws[i]):
+        i += 1
+    if i >= len(ws):
+        return "", []
+    name = _norm(ws[i]).rsplit("/", 1)[-1].lower()
+    for ext in (".exe", ".cmd", ".bat", ".ps1"):
+        if name.endswith(ext):
+            name = name[:-len(ext)]
+    return name, ws[i + 1:]
+
+
+def _git_sub(args: list[str]) -> tuple[str, str | None]:
+    """(git subcommand, the ``-C`` directory if any)."""
+    cdir, i = None, 0
+    while i < len(args):
+        a = args[i]
+        if a == "-C" and i + 1 < len(args):
+            cdir, i = args[i + 1], i + 2
+            continue
+        if a in ("-c", "--git-dir", "--work-tree") and i + 1 < len(args):
+            i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        return a.lower(), cdir
+    return "", cdir
+
+
+def _outside(target: str, root: Path) -> bool:
+    """Is ``target`` (absolute, ``~``-relative or relative to the worktree) outside ``root``? Targets with
+    variables can't be resolved and count as inside (the heuristic's known gap)."""
+    t = target.strip()
+    if not t or t.lower() in _DISCARD or any(c in t for c in "$%*?"):
+        return False
+    if t.startswith("~"):
+        t = os.path.expanduser(t)
+    return not inside(t, root)
+
+
+def outside_writes(cmd: str, root: Path) -> list[str]:
+    """What a command line visibly writes, or moves into, outside ``root``: redirection targets, the paths of
+    file-changing commands (``rm``, ``cp``, ``mkdir``, ``tee``, ``New-Item``...), ``git -C <dir>`` for a
+    writing git command, and ``cd`` out of the worktree (a later relative write would land there; the
+    Bash tool keeps its directory between calls)."""
+    found: list[str] = []
+    for part in split_command(cmd):
+        for m in _REDIRECT_TARGET.finditer(part):
+            target = m.group(1).strip("\"'")
+            if _outside(target, root):
+                found.append(target)
+        name, args = command_name(words(part))
+        if name in CD_COMMANDS:
+            dest = next((a for a in args if not a.startswith("-")), "~")
+            if dest != "-" and _outside(dest, root):
+                found.append(dest)
+        elif name in WRITE_COMMANDS:
+            found += [a for a in args if not a.startswith("-") and _outside(a, root)]
+        elif name == "dd":
+            found += [a[3:] for a in args if a.startswith("of=") and _outside(a[3:], root)]
+        elif name == "git":
+            sub, cdir = _git_sub(args)
+            if cdir is not None and sub not in GIT_READ and _outside(cdir, root):
+                found.append(cdir)
+    return found
+
+
+def network_command(cmd: str) -> str:
+    """The first sub-command that is a network client (``curl``, ``wget``, ``ssh``, ``Invoke-WebRequest``, a
+    remote git command...), or ""."""
+    for part in split_command(cmd):
+        name, args = command_name(words(part))
+        if name in NETWORK_COMMANDS or (name == "git" and _git_sub(args)[0] in GIT_NETWORK):
+            return part
+    return ""
+
+
+def runs_workgang(cmd: str) -> str:
+    """The first sub-command that runs the ``workgang`` CLI (directly, ``python -m workgang``, ``uv run``,
+    ``uvx``, ``pipx run``), or ""."""
+    for part in split_command(cmd):
+        ws = words(part)
+        name, args = command_name(ws)
+        if name == "workgang":
+            return part
+        lowered = [_norm(a).rsplit("/", 1)[-1].lower() for a in args]
+        for i, a in enumerate(lowered):
+            prev = lowered[i - 1] if i else ""
+            if prev == "-m" and (a == "workgang" or a.startswith("workgang.")):
+                return part
+            if (name in _LAUNCHERS and a in ("workgang", "workgang.exe")
+                    and (i == 0 or prev in ("run", "exec", "--"))):
+                return part
+    return ""
