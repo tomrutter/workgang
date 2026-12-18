@@ -436,13 +436,22 @@ def _run_ci(args: argparse.Namespace) -> int:
               f"{len(forgotten)} earlier session(s) can't be resumed here, those tasks get a full briefing")
     e.recover()
     e.set_mode(mode)
+    e.feedback_without_session = True
     before = ci.snapshot(e)
     limit = args.max_minutes * 60 if args.max_minutes else args.timeout
-    stopped = False
+
+    async def work() -> None:
+        if args.pr:
+            tid = await e.poll_pr(args.pr)
+            print(f"pull request #{args.pr}: " + (f"task {tid}" if tid else "no open task landed as it"))
+            await ci.finish_task(e, tid)
+        else:
+            await e.poll_prs(force=True)   # every open pull request once, then the normal run
+            await e.wait_idle(timeout=args.timeout + 60)
 
     async def go() -> bool:
         try:
-            await asyncio.wait_for(e.wait_idle(timeout=args.timeout + 60), timeout=limit)
+            await asyncio.wait_for(work(), timeout=limit)
             return False
         except TimeoutError:
             await e.shutdown()
@@ -704,6 +713,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--fresh", action="store_true", help="CI mode: allow a run with no restored state (first run)")
     p.add_argument("--max-tasks", type=int, default=None, help="CI mode: set the cap on tasks for this mode")
     p.add_argument("--max-usd", type=float, default=None, help="CI mode: set the spending cap for this mode")
+    p.add_argument("--pr", type=int, default=0,
+                   help="CI mode: only follow up this pull request (CI result, review, merge), then stop")
     p = add("state", cmd_state, "save, restore or check a state snapshot (keeps state between CI runs)")
     p.add_argument("action", choices=["save", "restore", "check"])
     p.add_argument("dir", help="snapshot folder (state.db + manifest.json)")

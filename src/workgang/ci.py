@@ -137,6 +137,18 @@ def save_wip(engine: Engine) -> list[str]:
     return pushed
 
 
+async def finish_task(engine: Engine, task_id: str | None) -> None:
+    """``--pr``: if following up the pull request made its task ready (CI failed, review feedback), run that task's
+    session to the end, landing included, without starting anything else."""
+    import asyncio
+    t = engine.store.task(task_id) if task_id else None
+    if t is None or t.status != Status.READY:
+        return
+    await engine.start(t.id)
+    while engine.running or engine.inflight:
+        await asyncio.gather(*list(engine.running.values()), *list(engine.inflight), return_exceptions=True)
+
+
 # ==== outcome ===============================================================================================
 @dataclass
 class Outcome:

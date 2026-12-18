@@ -66,40 +66,43 @@ def save(db_path: Path | str, out_dir: Path, redactor: Redactor | None = None) -
     return manifest
 
 
-_EVENT_TRIGGERS = {name: sql for name, sql in [
-    ("events_no_update", "CREATE TRIGGER events_no_update BEFORE UPDATE ON events "
-                         "BEGIN SELECT RAISE(ABORT, 'events are append-only'); END"),
-    ("events_no_delete", "CREATE TRIGGER events_no_delete BEFORE DELETE ON events "
-                         "BEGIN SELECT RAISE(ABORT, 'events are append-only'); END")]}
-
-
 def _strip(con: sqlite3.Connection, redactor: Redactor) -> int:
-    """Edit the copy only: the live event log stays append-only. The copy's triggers are lifted for the edit and put
-    back (from the database's own definitions) before it is saved."""
-    saved = dict(con.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name='events'"))
-    for name in saved:
-        con.execute(f'DROP TRIGGER "{name}"')
-    try:
-        return _strip_events(con, redactor)
-    finally:
-        for name, sql in (saved or _EVENT_TRIGGERS).items():
-            con.execute(sql)
-
-
-def _strip_events(con: sqlite3.Connection, redactor: Redactor) -> int:
-    marks = ",".join("?" * len(TRANSCRIPT_TYPES))
-    removed = con.execute(f"DELETE FROM events WHERE type IN ({marks})", sorted(TRANSCRIPT_TYPES)).rowcount
-    rows = con.execute("SELECT id, type, data FROM events").fetchall()
-    for eid, etype, data in rows:
+    """Rebuild the copy's event log from the kept, redacted rows. Only the copy is touched: the live log stays
+    append-only, and no event row is ever updated or deleted in place. Returns how many transcript events were
+    left out."""
+    master = con.execute("SELECT type, name, sql FROM sqlite_master WHERE tbl_name='events' AND sql IS NOT NULL")
+    objects = [(t, n, sql) for t, n, sql in master]
+    table_sql = next(sql for t, n, sql in objects if t == "table")
+    for t, name, _ in objects:
+        if t == "trigger":
+            con.execute(f'DROP TRIGGER "{name}"')
+    con.execute("ALTER TABLE events RENAME TO _events_src")
+    for t, name, _ in objects:
+        if t == "index":
+            con.execute(f'DROP INDEX "{name}"')
+    con.execute(table_sql)
+    cols = [r[1] for r in con.execute("PRAGMA table_info(_events_src)")]
+    data_at, type_at = cols.index("data"), cols.index("type")
+    insert = f"INSERT INTO events ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})"
+    removed = 0
+    for row in con.execute(f"SELECT {','.join(cols)} FROM _events_src ORDER BY id").fetchall():
+        row = list(row)
+        if row[type_at] in TRANSCRIPT_TYPES:
+            removed += 1
+            continue
+        data = row[data_at]
         try:
             obj = json.loads(data) if data else None
         except ValueError:
             obj = data
-        clean = redact_export({"type": etype or "", "data": obj}, prompts=False, redactor=redactor)["data"]
-        new = json.dumps(clean) if not isinstance(clean, str) else clean
-        if new != data:
-            con.execute("UPDATE events SET data=? WHERE id=?", (new, eid))
-    return max(0, removed)
+        clean = redact_export({"type": row[type_at] or "", "data": obj}, prompts=False, redactor=redactor)["data"]
+        row[data_at] = clean if isinstance(clean, str) or clean is None else json.dumps(clean)
+        con.execute(insert, row)
+    con.execute("DROP TABLE _events_src")
+    for t, _, sql in objects:
+        if t in ("index", "trigger"):
+            con.execute(sql)
+    return removed
 
 
 def check(snap_dir: Path) -> dict[str, Any]:

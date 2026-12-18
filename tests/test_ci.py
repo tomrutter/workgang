@@ -216,3 +216,39 @@ def test_local_run_ignores_ci_env(repo, tmp_path, monkeypatch):
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.delenv("WORKGANG_CI", raising=False)
     main(["run", "--repo", str(repo), "--fake", "--mode", "unattended"])   # no caps, no state: no refusal, no exit
+
+
+# ==== pull requests across one-shot runs (T68) ===============================================================
+def test_one_shot_runs_follow_a_pull_request_until_it_merges(engine, repo, tmp_path):
+    from test_engine import FakeGitHub
+    from workgang.github import PrStatus
+    _with_remote(repo, tmp_path)
+    engine.config.data["git"]["land"] = "pr"
+    engine.github = gh = FakeGitHub()
+    engine.feedback_without_session = True
+    engine.set_mode(Mode.UNATTENDED)
+    capped(engine)
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write feat.txt v1\nfake: commit feat")
+    before = ci.snapshot(engine)
+    run(engine.wait_idle())
+    assert ci.outcome(engine, Mode.UNATTENDED, before).code == ci.EXIT_WAITING   # PR open: exit, don't wait
+
+    # a CI-failure event: --pr runs only that task's fix, which pushes to the same PR
+    gh.statuses.append(PrStatus(state="OPEN", head_sha="abc",
+                                failed_checks=[{"name": "tests", "url": "https://x/actions/runs/1/job/2"}]))
+    engine.store.update_task(t.id, session_id=None)   # a new runner: the session is gone
+    other = engine.create_task(p.id, "Unrelated", "build", "fake: write other.txt o\nfake: commit o")
+
+    async def follow():
+        tid = await engine.poll_pr(7)
+        await ci.finish_task(engine, tid)
+    run(follow())
+    assert engine.store.task(t.id).status == Status.PR_OPEN, engine.store.task(t.id).error
+    assert engine.store.task(other.id).status in (Status.READY, Status.BLOCKED)   # --pr started nothing else
+
+    # the next scheduled run sees it merged
+    git(repo, "push", "origin", f"workgang/{t.id}:main")
+    gh.statuses.append(PrStatus(state="MERGED", head_sha="abc"))
+    run(engine.poll_prs(force=True))
+    assert engine.store.task(t.id).status == Status.DONE
