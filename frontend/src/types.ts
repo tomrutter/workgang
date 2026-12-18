@@ -199,3 +199,30 @@ export interface Note { id: number; task_id: string; plan_id: string; kind: stri
 export interface DoctorCheck { name: string; status: "ok" | "warn" | "fail"; detail: string; fix: string }
 
 export interface LiveMessage { type: string; task_id: string | null; data: any; ts: number }
+
+// One permission grant from GET /api/grants (T31); the Permissions page lists and revokes them (T32)
+export type GrantState = "active" | "used" | "expired" | "revoked";
+export interface Grant {
+  id: number;
+  scope: "task" | "plan" | "project";
+  scope_ref: string;        // the task or plan id; "" for project
+  kind: string;             // only tasks of this kind ("" = any kind)
+  tool: string;
+  pattern: string;          // persistent: Tool(glob); one-time: the description shown
+  action: string;           // one-time: the exact action it is bound to
+  cwd: string;              // one-time: the working directory it is bound to
+  once: boolean;
+  expires_at: number | null;
+  created_at: number;
+  granted_by: string;
+  actor: string;
+  task_id: string;          // the task that asked
+  session_id: string;
+  inbox_id: number;
+  note: string;
+  used_at: number | null;
+  uses: number;
+  revoked_at: number | null;
+  revoked_by: string;
+  state: GrantState;
+}

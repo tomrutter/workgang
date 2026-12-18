@@ -283,6 +283,69 @@ def cmd_waive(args: argparse.Namespace) -> None:
     print(f"waived {args.task}:{args.check}")
 
 
+def render_grants(rows: list[dict]) -> str:
+    """Permission grants as text (T32): id, state, what they allow, where they apply, who granted them, expiry, uses."""
+    import time
+    if not rows:
+        return "No grants."
+    out = []
+    now = time.time()
+    for g in rows:
+        what = (f"one use of {g['action'] or g['pattern']}" + (f" in {g['cwd']}" if g["cwd"] else "")) if g["once"] \
+            else g["pattern"]
+        where = "project" if g["scope"] == "project" else f"{g['scope']} {g['scope_ref']}"
+        if g["kind"]:
+            where += f" ({g['kind']} tasks)"
+        bits = [f"granted by {g['granted_by'] or '?'} {_when(g['created_at'])}"]
+        if g["task_id"]:
+            bits.append(f"asked by {g['task_id']}" + (f" (inbox #{g['inbox_id']})" if g["inbox_id"] else ""))
+        if g["expires_at"]:
+            bits.append(("expired " if g["expires_at"] <= now else "expires ") + _when(g["expires_at"]))
+        elif not g["once"]:
+            bits.append("no expiry")
+        bits.append(f"{g['uses']} use{'' if g['uses'] == 1 else 's'}"
+                    + (f", last {_when(g['used_at'])}" if g["used_at"] else ""))
+        if g["revoked_at"]:
+            bits.append(f"revoked by {g['revoked_by'] or '?'} {_when(g['revoked_at'])}")
+        out.append(f"#{g['id']:<4} {g['state']:<8} {what}  [{where}]\n      " + " · ".join(bits))
+    return "\n".join(out)
+
+
+def cmd_grants(args: argparse.Namespace) -> None:
+    """`workgang grants [--all] [--task T] [--json]` lists permission grants; `workgang grants revoke <id>` (or
+    `--revoke <id>`) revokes one. The running server reads grants at every tool call, so a revocation from here
+    reaches its sessions at their next call."""
+    revoke = args.revoke
+    if args.action == "revoke":
+        if args.id is None:
+            sys.exit("error: workgang grants revoke <id>")
+        revoke = args.id
+    elif args.id is not None:
+        sys.exit(f"error: unexpected argument {args.id}; did you mean `workgang grants revoke {args.id}`?")
+    e = _engine(args)
+    if revoke is not None:
+        try:
+            g = e.revoke_grant(revoke, by=args.by, reason=args.reason)
+        except KeyError as ex:
+            sys.exit(f"error: {ex.args[0] if ex.args else ex}")
+        if args.json:
+            print(json.dumps(g, indent=2, default=str))
+        else:
+            print(f"revoked grant #{g['id']} ({g['pattern'] or g['action']}); sessions lose it at their next tool call")
+        return
+    try:
+        rows = e.list_grants(include_inactive=args.all, task_id=args.task or None)
+    except KeyError:
+        sys.exit(f"error: no task {args.task}")
+    if args.json:
+        print(json.dumps(rows, indent=2, default=str))
+        return
+    if not rows:
+        print("No grants." if args.all else "No active grants (--all shows used, expired and revoked ones).")
+        return
+    print(render_grants(rows))
+
+
 def cmd_lint(args: argparse.Namespace) -> None:
     """Check plans for problems before approval (T21): every plan, a plan, a goal, a task, or a planner's drafts."""
     from . import planlint
@@ -536,6 +599,15 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("check")
     p.add_argument("--reason", required=True, help="why the check is waived (goes to decisions.md)")
     p.add_argument("--by", default="", help="who waives it (default: git user.name)")
+    p = add("grants", cmd_grants, "list the permission grants you gave sessions, or revoke one")
+    p.add_argument("action", nargs="?", choices=["list", "revoke"], default="list")
+    p.add_argument("id", nargs="?", type=int, help="with revoke: the grant to revoke")
+    p.add_argument("--all", action="store_true", help="include used, expired and revoked grants")
+    p.add_argument("--task", default="", help="only grants that apply to this task (its own, its plan's, the project's)")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--revoke", type=int, metavar="ID", help="revoke this grant (same as `grants revoke ID`)")
+    p.add_argument("--reason", default="", help="why it is revoked (goes into the event log)")
+    p.add_argument("--by", default="", help="who revokes it (default: git user.name)")
     p = add("lint", cmd_lint, "check plans for problems before approval (errors exit 1)")
     p.add_argument("target", nargs="?", default="",
                    help="a plan (P3), goal (G1: all its plans), task, or planning task (its drafts); default: all")

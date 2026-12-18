@@ -10,6 +10,7 @@ import { Graph } from "./views/Graph";
 import { Docs } from "./views/Docs";
 import { Settings } from "./views/Settings";
 import { Ledger } from "./views/Ledger";
+import { Permissions } from "./views/Permissions";
 
 const MODES: { id: Mode; label: string; help: string }[] = [
   { id: "attended", label: "Attended", help: "Tasks that need you go first; builds keep running alongside" },
@@ -71,6 +72,7 @@ export function App() {
     { id: "graph", label: "Graph" },
     { id: "ledger", label: "Ledger" },
     { id: "docs", label: "Docs" },
+    { id: "permissions", label: "Permissions" },
     { id: "settings", label: "Settings" },
   ];
 
@@ -106,6 +108,7 @@ export function App() {
           {view === "graph" && <Graph snap={snap} />}
           {view === "docs" && <Docs path={a ? decodeURIComponent(a) : undefined} />}
           {view === "ledger" && <Ledger tab={a} />}
+          {view === "permissions" && <Permissions snap={snap} tab={a} task={b} />}
           {view === "settings" && <Settings snap={snap} />}
         </main>
       </div>

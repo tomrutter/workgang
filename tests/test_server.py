@@ -1,3 +1,6 @@
+import json
+import time
+
 import pytest
 
 httpx = pytest.importorskip("httpx")
@@ -181,6 +184,76 @@ def test_grants_list_and_revoke(engine):
         assert out["grant"]["state"] == "revoked"
         assert c.get("/api/grants").json() == [] and len(c.get("/api/grants?all=1").json()) == 1
         assert c.post("/api/grants/999/revoke", json={}).status_code == 404
+
+
+def test_revoking_a_grant_reaches_a_running_session_at_its_next_tool_call(engine):
+    """T32: a grant revoked from the Permissions page (the HTTP API) while a session runs stops matching at
+    that session's next tool call; the call before it ran on the grant."""
+    import asyncio
+
+    from conftest import run
+
+    from workgang.models import Status
+    g = engine.grant_permission(pattern="Bash(make clean*)", scope="project", by="Tom")
+    p = engine.create_plan(engine.create_goal("G", "", auto_plan=False).id, "P", "", with_planner=False)
+    t = engine.create_task(p.id, "Clean twice", "build",
+                           "fake: permission make clean\nfake: sleep 1.5\nfake: permission make clean -q")
+    transport = httpx.ASGITransport(app=create_app(engine, start_engine=False))
+
+    async def go():
+        idle = asyncio.create_task(engine.wait_idle())
+        for _ in range(500):                                   # the first call ran on the grant
+            if engine.store.grant(g.id).uses:
+                break
+            await asyncio.sleep(0.01)
+        assert engine.store.grant(g.id).uses == 1 and engine.store.task(t.id).status == Status.RUNNING
+        async with httpx.AsyncClient(transport=transport, base_url=LOCAL) as c:
+            active = (await c.get("/api/grants", params={"task": t.id})).json()
+            assert [x["id"] for x in active] == [g.id] and active[0]["uses"] == 1
+            r = await c.post(f"/api/grants/{g.id}/revoke", json={"reason": "no more cleaning", "by": "Tom"})
+            assert r.status_code == 200 and r.json()["grant"]["state"] == "revoked"
+            assert (await c.get("/api/grants")).json() == []
+            (row,) = (await c.get("/api/grants", params={"all": "1"})).json()
+            assert row["state"] == "revoked" and row["revoked_by"] == "Tom" and row["uses"] == 1
+        await idle
+
+    run(go())
+    assert engine.store.task(t.id).status == Status.NEEDS_INPUT   # the next call has to ask again
+    assert engine.store.grant(g.id).uses == 1
+    (item,) = [i for i in engine.store.inbox(task_id=t.id) if i.type == "permission"]
+    assert "make clean -q" in json.dumps(item.payload)
+
+
+def test_cli_grants_lists_filters_and_revokes(engine, capsys):
+    from workgang import cli
+    p = engine.create_plan(engine.create_goal("G", "", auto_plan=False).id, "P", "", with_planner=False)
+    t = engine.create_task(p.id, "Wait", "external")
+    other = engine.create_task(p.id, "Other", "external")
+    proj = engine.grant_permission(pattern="Bash(make clean*)", scope="project", kind="external", by="Tom",
+                                   expires_at=time.time() + 3600)
+    mine = engine.grant_permission(pattern="Bash(npm test*)", scope="task", scope_ref=t.id, by="Ann")
+    repo = str(engine.repo)
+    cli.main(["grants", "--repo", repo])
+    out = capsys.readouterr().out
+    assert f"#{proj.id}" in out and "Bash(make clean*)" in out and "[project (external tasks)]" in out
+    assert "granted by Tom" in out and "expires " in out and f"[task {t.id}]" in out and "no expiry" in out
+    cli.main(["grants", "--repo", repo, "--task", other.id, "--json"])
+    assert [g["id"] for g in json.loads(capsys.readouterr().out)] == [proj.id]
+    cli.main(["grants", "revoke", str(mine.id), "--repo", repo, "--reason", "done"])
+    assert f"revoked grant #{mine.id}" in capsys.readouterr().out
+    cli.main(["grants", "--repo", repo, "--revoke", str(proj.id)])
+    capsys.readouterr()
+    assert engine.list_grants() == []                          # the other engine sees it at once
+    cli.main(["grants", "--repo", repo])
+    assert "No active grants" in capsys.readouterr().out
+    cli.main(["grants", "--repo", repo, "--all", "--json"])
+    rows = json.loads(capsys.readouterr().out)
+    assert {g["id"]: g["state"] for g in rows} == {proj.id: "revoked", mine.id: "revoked"}
+    cli.main(["grants", "--repo", repo, "--all"])
+    assert "revoked by " in capsys.readouterr().out
+    for argv in (["grants", "revoke", "999"], ["grants", "--task", "T999"], ["grants", "revoke"], ["grants", "7"]):
+        with pytest.raises(SystemExit):
+            cli.main([*argv, "--repo", repo])
 
 
 # ---- acceptance status in the API, the CLI and MCP (T17) ---------------------------------------------

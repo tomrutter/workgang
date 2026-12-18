@@ -102,7 +102,7 @@ export function TaskView({ id, tab }: { id: string; tab?: string }) {
           <Markdown text={t.body || "_No description._"} />
           {t.outcome && <><h3>Outcome</h3><Markdown text={t.outcome} /></>}
           {d.drafts.length > 0 && <p className="muted">Proposed tasks awaiting approval: {d.drafts.map((x) => <TaskLink key={x} id={x} />)}</p>}
-          {d.grants.length > 0 && <p className="muted">Extra permissions for this task: {d.grants.join(", ")}</p>}
+          {d.grants.length > 0 && <p className="muted">Extra permissions for this task: {d.grants.join(", ")} (<a href={`#/permissions/active/${t.id}`}>manage</a>)</p>}
           {d.notes.length > 0 && <><h3>Notes this task shared</h3><ul className="notes-list">
             {d.notes.map((n) => <li key={n.id}><span className="note-kind">{n.kind}</span>{n.text}</li>)}</ul></>}
         </div>
