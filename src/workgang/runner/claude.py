@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import auth, permissions
-from ..models import ACCEPTANCE_SCHEMA, EFFORTS
+from ..models import ACCEPTANCE_SCHEMA, EFFORTS, SIZING_SCHEMA
 from ..questions import ask_user_question_result, format_answers, normalise
 from .base import NOTE_KINDS, AskLive, Bridge, Mailbox, RunContext, _never, format_mail
 from .host import BridgeHost, LegacyRunner
@@ -112,6 +112,10 @@ def build_tools(target: "Host | Bridge", ask_live: AskLive = _never, role: str =
             "depends_on": {"type": "array", "items": {"type": "string"},
                            "description": "Keys of proposed tasks or ids of existing tasks"},
             "estimate": {"type": "number", "description": "Relative size, 1 = typical"},
+            **SIZING_SCHEMA,
+            "lint_allow": {"type": "string", "description": "Optional: plan-lint warnings this task accepts, as "
+                                                            "rule ids and a reason, e.g. 'size.large: one atomic "
+                                                            "migration'"},
             "scope": {"type": "array", "items": {"type": "string"},
                       "description": "Write scope: glob patterns of paths this task may change, "
                                      "e.g. ['packages/api/**']. A build task without one needs scope_reason."},

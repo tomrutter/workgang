@@ -174,6 +174,94 @@ def acceptance_warnings(kind: Kind | str, acceptance: list[dict[str, Any]]) -> l
     return []
 
 
+# ==== sizing and uncertainty (T24) ==============================================================
+# Optional planning metadata on a task, kept together in ``Task.sizing`` (only the keys that are set). In task front
+# matter, ``propose_tasks`` and the API's flat form the keys sit at the top level: ``size`` (t-shirt size),
+# ``uncertainty`` and ``risk`` (low/medium/high) and ``expected_files`` (paths or globs the task should change).
+SIZES = ("xs", "s", "m", "l", "xl")
+LEVELS = ("low", "medium", "high")
+SIZING_KEYS = ("size", "uncertainty", "risk", "expected_files")
+# JSON Schema fragments for tool definitions (planner's propose_tasks, MCP create/edit_task).
+SIZING_SCHEMA: dict[str, Any] = {
+    "size": {"type": "string", "enum": list(SIZES),
+             "description": "T-shirt size: xs (minutes), s, m (a typical task), l, xl (should usually be split)"},
+    "uncertainty": {"type": "string", "enum": list(LEVELS),
+                    "description": "How unsure the approach is. High uncertainty calls for a spike (a grill or "
+                                   "review task, or a task titled 'Spike ...') that this task depends on"},
+    "risk": {"type": "string", "enum": list(LEVELS),
+             "description": "Cost of getting it wrong. High risk calls for a human or review acceptance check"},
+    "expected_files": {"type": "array", "items": {"type": "string"},
+                       "description": "Paths or globs the task is expected to change (a forecast, not a limit)"},
+}
+
+SIZING_OBJECT_SCHEMA: dict[str, Any] = {"type": "object", "properties": SIZING_SCHEMA, "additionalProperties": False,
+                                        "description": "Optional sizing metadata (T24); omitted keys are unset"}
+
+
+def _level(key: str, value: Any, allowed: tuple[str, ...]) -> str:
+    text = str(value or "").strip().lower()
+    if text and text not in allowed:
+        raise ValueError(f"{key} must be one of {', '.join(allowed)}, not {value!r}")
+    return text
+
+
+def normalise_sizing(value: Any) -> dict[str, Any]:
+    """Sizing metadata in canonical form: a dict with only the keys that are set. ``value`` may be ``None``, a
+    ``sizing`` dict, or any mapping holding the keys flat (a task's front matter, a proposal); a nested ``sizing``
+    dict in it is merged in. Raises ValueError naming the bad key."""
+    if value is None or value == "":
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"sizing must be a mapping of {', '.join(SIZING_KEYS)}, not {type(value).__name__}")
+    nested = value.get("sizing") or {}
+    if not isinstance(nested, dict):
+        raise ValueError(f"sizing must be a mapping of {', '.join(SIZING_KEYS)}, not {type(nested).__name__}")
+    src = {**{k: value[k] for k in SIZING_KEYS if k in value}, **nested}
+    unknown = sorted(set(nested) - set(SIZING_KEYS))
+    if unknown:
+        raise ValueError(f"unknown sizing key(s) {', '.join(unknown)} (known: {', '.join(SIZING_KEYS)})")
+    out: dict[str, Any] = {}
+    if size := _level("size", src.get("size"), SIZES):
+        out["size"] = size
+    for key in ("uncertainty", "risk"):
+        if level := _level(key, src.get(key), LEVELS):
+            out[key] = level
+    files = src.get("expected_files")
+    if files:
+        from .scopes import normalise_patterns
+        if not isinstance(files, (list, tuple, str)):
+            raise ValueError(f"expected_files must be a list of paths, not {type(files).__name__}")
+        if normalised := normalise_patterns([str(f) for f in files] if not isinstance(files, str) else files):
+            out["expected_files"] = normalised
+    return out
+
+
+def sizing_front_matter(sizing: dict[str, Any]) -> dict[str, Any]:
+    """The flat front-matter keys for a task's sizing, in canonical order."""
+    return {k: (list(sizing[k]) if k == "expected_files" else sizing[k]) for k in SIZING_KEYS if sizing.get(k)}
+
+
+# What actually happened, recorded when a task finishes (``Store`` fills it on the move to ``done``): session run
+# time in seconds, the task's cost, and how many files its merge changed (None when unknown, e.g. a pull request).
+ACTUAL_KEYS = ("duration_s", "cost_usd", "files_changed")
+
+
+def normalise_actuals(value: Any) -> dict[str, Any]:
+    """Recorded actuals in canonical form (known keys only, numbers); ``{}`` for none or anything unreadable."""
+    if not isinstance(value, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k in ACTUAL_KEYS:
+        v = value.get(k)
+        if isinstance(v, bool) or v is None:
+            continue
+        try:
+            out[k] = int(v) if k == "files_changed" else round(float(v), 4 if k == "cost_usd" else 1)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 class TransitionError(ValueError):
     pass
 
@@ -217,6 +305,8 @@ class Task:
     # interface contracts (T25/T26), canonical form (contracts.normalise_produces / normalise_consumes):
     produces: list[dict[str, Any]] = field(default_factory=list)   # [{"path": str, "check": check dict | None}]
     consumes: list[str] = field(default_factory=list)              # repo paths another task produces
+    sizing: dict[str, Any] = field(default_factory=dict)   # T24, canonical form (normalise_sizing); estimate stays apart
+    actuals: dict[str, Any] = field(default_factory=dict)  # T24, recorded on done (normalise_actuals)
     created_at: float = 0.0
     updated_at: float = 0.0
 
@@ -232,6 +322,8 @@ class Task:
         d["acceptance"] = [dict(c) for c in self.acceptance]
         d["produces"] = [dict(c) for c in self.produces]
         d["consumes"] = list(self.consumes)
+        d["sizing"] = {k: (list(v) if isinstance(v, list) else v) for k, v in self.sizing.items()}
+        d["actuals"] = dict(self.actuals)
         d["acceptance_warnings"] = [] if self.status in TERMINAL else acceptance_warnings(self.kind, self.acceptance)
         return d
 

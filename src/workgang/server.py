@@ -25,7 +25,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from . import auth, evidence, timeline
 from .config import redact
 from .engine import Engine
-from .models import Mode
+from .models import Mode, normalise_sizing
 from .pty_bridge import PtySession, takeover_command
 
 log = logging.getLogger("workgang.server")
@@ -281,7 +281,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
                                    b.get("depends_on", []), float(b.get("estimate", 1.0)), int(b.get("priority", 0)),
                                    scope=b.get("scope"), model=str(b.get("model") or ""),
                                    effort=str(b.get("effort") or ""), agent=str(b.get("agent") or ""),
-                                   acceptance=b.get("acceptance"))
+                                   acceptance=b.get("acceptance"), sizing=normalise_sizing(b))
         except (KeyError, ValueError) as e:
             return _err(e)
         return _json(t.to_dict(), 201)

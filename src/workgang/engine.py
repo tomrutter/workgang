@@ -16,7 +16,7 @@ from .gitops import Git, GitError
 from .models import (ACTIVE, HUMAN_KINDS, TERMINAL, Goal, InboxType, Kind, Mode, Plan, Status, Task)
 from .questions import answer_of, format_answers
 from .github import GitHubCli, GitHubError
-from .models import EFFORTS
+from .models import EFFORTS, normalise_sizing
 from .notify import Notifier
 from .runner import (AgentBackend, Bridge, BridgeHost, Capabilities, Session, SessionEvent, SessionSpec, Timeouts,
                      default_backend_name, drive, make_backend, profile_backend, record, to_result)
@@ -212,7 +212,7 @@ class Engine:
             else:
                 changes = {k: getattr(t, k) for k in ("title", "body", "depends_on", "priority", "estimate", "kind",
                                                       "scope", "model", "effort", "agent", "deadline",
-                                                      "acceptance", "produces", "consumes")
+                                                      "acceptance", "produces", "consumes", "sizing")
                            if getattr(cur, k) != getattr(t, k)}
                 if changes:
                     self.store.update_task(t.id, **changes)
@@ -639,7 +639,7 @@ class Engine:
                   depends_on: list[str] | None = None, estimate: float = 1.0, priority: int = 0,
                   status: Status = Status.BLOCKED, scope: list[str] | None = None, model: str = "",
                   effort: str = "", agent: str = "", deadline: Any = "", acceptance: Any = None,
-                  produces: Any = None, consumes: Any = None) -> Task:
+                  produces: Any = None, consumes: Any = None, sizing: Any = None) -> Task:
         _check_model_fields({"effort": effort, "agent": agent}, self.config)
         self._check_effort(agent.strip(), effort.strip())
         deadline = specs.normalise_deadline(deadline)
@@ -647,7 +647,8 @@ class Engine:
                  body=body, depends_on=list(depends_on or []), estimate=estimate, priority=priority,
                  scope=scopes.normalise_patterns(scope), model=model.strip(), effort=effort.strip(),
                  agent=agent.strip(), deadline=deadline, acceptance=specs.normalise_acceptance(acceptance),
-                 produces=contracts.normalise_produces(produces), consumes=contracts.normalise_consumes(consumes))
+                 produces=contracts.normalise_produces(produces), consumes=contracts.normalise_consumes(consumes),
+                 sizing=normalise_sizing(sizing))
         contracts.validate_task(t.produces, t.acceptance)
         dag.validate([*self.store.tasks(), t])
         return self.store.insert_task(t)
@@ -665,12 +666,13 @@ class Engine:
     def create_task(self, plan_id: str, title: str, kind: Kind | str, body: str = "",
                     depends_on: list[str] | None = None, estimate: float = 1.0, priority: int = 0,
                     scope: list[str] | None = None, model: str = "", effort: str = "", agent: str = "",
-                    deadline: Any = "", acceptance: Any = None, produces: Any = None, consumes: Any = None) -> Task:
+                    deadline: Any = "", acceptance: Any = None, produces: Any = None, consumes: Any = None,
+                    sizing: Any = None) -> Task:
         if self.store.plan(plan_id) is None:
             raise ValueError(f"unknown plan {plan_id}")
         t = self._new_task(plan_id, title, kind, body, depends_on, estimate, priority, scope=scope, model=model,
                            effort=effort, agent=agent, deadline=deadline, acceptance=acceptance,
-                           produces=produces, consumes=consumes)
+                           produces=produces, consumes=consumes, sizing=sizing)
         self._commit_main([specs.write_task(self.repo, t)], f"workgang: add task {t.id} {title}")
         self.poke()
         return t
@@ -678,7 +680,7 @@ class Engine:
     def edit_task(self, task_id: str, **fields: Any) -> Task:
         allowed = {k: v for k, v in fields.items()
                    if k in ("title", "body", "depends_on", "estimate", "priority", "kind", "scope", "model",
-                            "effort", "agent", "deadline", "acceptance", "produces", "consumes")}
+                            "effort", "agent", "deadline", "acceptance", "produces", "consumes", "sizing")}
         _check_model_fields(allowed, self.config)
         if str(allowed.get("effort") or "").strip() and (cur := self.store.task(task_id)) is not None:
             self._check_effort(str(allowed.get("agent", cur.agent) or "").strip(), str(allowed["effort"]).strip())
@@ -1589,7 +1591,7 @@ class Engine:
                             estimate=float(p.get("estimate", 1.0) or 1.0),
                             scope=scopes.normalise_patterns(p.get("scope")),
                             model=str(p.get("model") or "").strip(),
-                            acceptance=_proposed_acceptance(p),
+                            acceptance=_proposed_acceptance(p), sizing=normalise_sizing(p),
                             effort=str(p.get("effort") or "").strip() if str(p.get("effort") or "").strip() in EFFORTS
                             else ""))
         dag.validate([*existing.values(), *new])

@@ -25,7 +25,7 @@ A file without `schema` is **schema 0**, the format Workgang 0.1.0 wrote.
 |---|---|---|
 | 0 | 0.1.0 | The first format (no `schema` key). |
 | 1 | 0.2.0 | Records `schema` in every file. Task files may carry an optional `deadline`. |
-| 2 | Unreleased | Task files may carry an optional `acceptance:` list of structured checks (see [Concepts](concepts.md#acceptance-checks)) and optional `produces:` / `consumes:` contract lists (see [Concepts](concepts.md#interface-contracts)). Nothing else changes, so the migration from schema 1 only updates the `schema` marker; the bump exists so that Workgang 0.2.0 refuses files that may hold checks rather than silently dropping them when it rewrites a task. |
+| 2 | Unreleased | Task files may carry an optional `acceptance:` list of structured checks (see [Concepts](concepts.md#acceptance-checks)) and optional `produces:` / `consumes:` contract lists (see [Concepts](concepts.md#interface-contracts)), and optional sizing keys (`size`, `uncertainty`, `risk`, `expected_files`) and recorded `actual:` figures (see [Concepts](concepts.md#sizing-and-uncertainty)). Nothing else changes, so the migration from schema 1 only updates the `schema` marker; the bump exists so that Workgang 0.2.0 refuses files that may hold checks rather than silently dropping them when it rewrites a task. |
 
 ### The `state.db` version
 
@@ -46,6 +46,7 @@ for this. A database from a newer Workgang is refused.
 | 6 | Unreleased | A `grants` table of permission grants (scope, pattern or exact action, expiry, who granted them, uses, revocation). Earlier "always allow" answers and a task's extra permissions move into it as grants. |
 | 7 | Unreleased | Tasks have `produces` and `consumes` columns (their interface contracts, as JSON). |
 | 8 | Unreleased | Integration candidates: `merge_ops` gains `candidate_sha`, `candidate_branch`, `parent_op`, `integration_seq`, `single_only` and `held`; a new `op_tasks` table links an integration operation to its tasks in order; evidence rows get a `stage` (`task` or `integration`). |
+| 9 | Unreleased | Tasks have `sizing` and `actuals` columns (sizing metadata and the figures recorded when a task finishes, as JSON). |
 
 ## What Workgang does with older and newer files
 

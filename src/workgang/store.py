@@ -12,14 +12,15 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from .permissions import Grant
-from .models import ACTORS, REASON_MAX, Goal, InboxItem, InboxType, Kind, Plan, Status, Task, check_transition
+from .models import (ACTORS, REASON_MAX, Goal, InboxItem, InboxType, Kind, Plan, Status, Task, check_transition,
+                     normalise_actuals, normalise_sizing)
 from .specs import SchemaError
 
 # state.db's own layout version, kept in SQLite's ``user_version``. It is separate from the ``.workgang/`` file
 # SCHEMA_VERSION (decision T2/1A): ``Store`` migrates an older database in place when it opens it, after copying
 # it to ``<git dir>/workgang-backups/``. ``user_version`` 0 or 1 is the 0.1/0.2 layout (1 was written by
 # ``workgang upgrade`` for file schema 1), with any subset of the ad-hoc columns below.
-DB_VERSION = 8
+DB_VERSION = 9
 EVENT_V = 1   # the structured event record; ``v = 0`` marks rows written before it
 
 SCHEMA = """
@@ -68,7 +69,7 @@ CREATE INDEX IF NOT EXISTS commits_landed ON commits(landed_at);
 TASK_COLS = ["id", "plan_id", "title", "kind", "status", "body", "depends_on", "priority", "estimate",
              "session_id", "outcome", "fix_attempts", "cost_usd", "error", "taken_over",
              "pending_message", "created_at", "updated_at", "context_tokens", "handoffs", "scope", "model", "effort", "agent", "tier", "pr_number", "pr_url", "deadline", "acceptance",
-             "produces", "consumes"]
+             "produces", "consumes", "sizing", "actuals"]
 
 # columns added after the first release: (name, DDL) applied with ALTER TABLE when missing
 MIGRATIONS = [("context_tokens", "INTEGER DEFAULT 0"), ("handoffs", "INTEGER DEFAULT 0"), ("scope", "TEXT DEFAULT '[]'"),
@@ -293,6 +294,11 @@ def _db_migration_8(con: sqlite3.Connection) -> None:
             con.execute(stmt)
 
 
+def _db_migration_9(con: sqlite3.Connection) -> None:
+    """8 -> 9: tasks keep their sizing metadata and the actuals recorded when they finish (T24), as JSON objects."""
+    _add_missing_columns(con, "tasks", [("sizing", "TEXT DEFAULT '{}'"), ("actuals", "TEXT DEFAULT '{}'")])
+
+
 # Entry n takes the database from version n to n + 1. Every step must be safe to re-run on a database that
 # already has its changes: a ``user_version`` of 1 may or may not have had migration 1 applied (see above).
 DB_MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None]]] = [
@@ -304,6 +310,7 @@ DB_MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None]]] = [
     ("narrow, expiring, auditable permission grants", _db_migration_6),
     ("tasks keep their interface contracts (produces, consumes)", _db_migration_7),
     ("integration candidates: the integration queue, op_tasks and evidence stages", _db_migration_8),
+    ("tasks keep sizing metadata and recorded actuals (sizing, actuals)", _db_migration_9),
 ]
 assert len(DB_MIGRATIONS) == DB_VERSION
 
@@ -373,6 +380,7 @@ def _row_to_task(r: sqlite3.Row) -> Task:
         agent=r["agent"] or "", tier=r["tier"] or 0, pr_number=r["pr_number"] or 0, pr_url=r["pr_url"] or "",
         deadline=r["deadline"] or "", acceptance=json.loads(r["acceptance"] or "[]"),
         produces=json.loads(r["produces"] or "[]"), consumes=json.loads(r["consumes"] or "[]"),
+        sizing=json.loads(r["sizing"] or "{}"), actuals=json.loads(r["actuals"] or "{}"),
     )
 
 
@@ -567,6 +575,9 @@ class Store:
         vals["acceptance"] = json.dumps(t.acceptance)
         vals["produces"] = json.dumps(t.produces)
         vals["consumes"] = json.dumps(t.consumes)
+        t.sizing = normalise_sizing(t.sizing)
+        vals["sizing"] = json.dumps(t.sizing)
+        vals["actuals"] = json.dumps(normalise_actuals(t.actuals))
         vals["taken_over"] = int(t.taken_over)
         with self.transaction():
             cur = self.db.execute("SELECT status FROM tasks WHERE id=?", (t.id,)).fetchone()
@@ -609,6 +620,10 @@ class Store:
         for k in ("produces", "consumes"):
             if k in fields:
                 fields[k] = json.dumps(list(fields[k] or []))
+        if "sizing" in fields:
+            fields["sizing"] = json.dumps(normalise_sizing(fields["sizing"]))
+        if "actuals" in fields:
+            fields["actuals"] = json.dumps(normalise_actuals(fields["actuals"]))
         if "kind" in fields:
             fields["kind"] = str(Kind(fields["kind"]))
         if "taken_over" in fields:
@@ -622,6 +637,9 @@ class Store:
                 raise KeyError(task_id)
             if "status" in fields:
                 check_transition(t.status, fields["status"])
+                if fields["status"] == Status.DONE and t.status != Status.DONE and "actuals" not in fields:
+                    fields["actuals"] = json.dumps(self._actuals(task_id, float(fields.get("cost_usd", t.cost_usd))))
+                    cols = ",".join(f"{k}=?" for k in fields)
                 fields["status"] = str(fields["status"])
             self.db.execute(f"UPDATE tasks SET {cols} WHERE id=?", [*fields.values(), task_id])
             new_t = self.task(task_id)
@@ -641,6 +659,29 @@ class Store:
             self._notify("status", status_payload)
         self.emit("task", {"task": new_t.to_dict()}, task_id=task_id, persist=False)
         return new_t
+
+    def _actuals(self, task_id: str, cost_usd: float) -> dict[str, Any]:
+        """What a task took, recorded next to its estimate when it moves to ``done`` (T24): the run time of its
+        sessions, its cost, and the number of distinct files its merges changed (from the ``merged`` events; left
+        out when none lists files, as with a pull request merged on GitHub)."""
+        out: dict[str, Any] = {"cost_usd": cost_usd}
+        runs = self.db.execute("SELECT started_at, ended_at FROM runs WHERE task_id=? AND ended_at IS NOT NULL",
+                               (task_id,)).fetchall()
+        if runs:
+            out["duration_s"] = sum(max(0.0, (r["ended_at"] or 0) - (r["started_at"] or 0)) for r in runs)
+        files: set[str] = set()
+        listed = False
+        for r in self.db.execute("SELECT data FROM events WHERE task_id=? AND type='merged'", (task_id,)):
+            try:
+                data = json.loads(r["data"] or "{}")
+            except ValueError:
+                continue
+            if isinstance(data.get("files"), list):
+                listed = True
+                files.update(str(f) for f in data["files"])
+        if listed:
+            out["files_changed"] = len(files)
+        return normalise_actuals(out)
 
     def set_status(self, task_id: str, status: Status, *, actor: str = "system", reason: str = "",
                    **extra: Any) -> Task:

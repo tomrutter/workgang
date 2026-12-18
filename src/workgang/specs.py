@@ -33,13 +33,17 @@ from .models import (  # noqa: F401  (acceptance helpers are re-exported for cal
     acceptance_warnings,
     check_version,
     normalise_acceptance,
+    normalise_actuals,
+    normalise_sizing,
+    sizing_front_matter,
 )
 from .contracts import normalise_consumes, normalise_produces, produces_front_matter, validate_task
 from .scopes import normalise_patterns
 
 # The .workgang/ file format this Workgang writes and understands. Bump it only together with a new
 # migration in upgrade.MIGRATIONS (see docs/compatibility.md). 2: task files may carry ``acceptance:`` (T14)
-# and ``produces:`` / ``consumes:`` contracts (T26; folded into 2 before it was released).
+# and ``produces:`` / ``consumes:`` contracts (T26), and sizing metadata (``size``, ``uncertainty``, ``risk``,
+# ``expected_files``) with recorded ``actual:`` figures (T24); both folded into 2 before it was released.
 SCHEMA_VERSION = 2
 
 FM = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n?(.*)\Z", re.S)
@@ -184,6 +188,9 @@ def write_task(repo: Path, t: Task) -> Path:
         meta["priority"] = t.priority
     if t.estimate != 1.0:
         meta["estimate"] = t.estimate
+    meta.update(sizing_front_matter(t.sizing))
+    if t.actuals:
+        meta["actual"] = dict(t.actuals)   # next to the estimate: what the finished task took (T24)
     if t.scope:
         meta["scope"] = list(t.scope)
     for k in ("model", "effort", "agent", "deadline"):
@@ -247,6 +254,7 @@ def load_all(repo: Path) -> tuple[list[Goal], list[Plan], list[Task]]:
             produces = normalise_produces(meta.get("produces"))
             consumes = normalise_consumes(meta.get("consumes"))
             validate_task(produces, acceptance)
+            sizing = normalise_sizing(meta)
         except ValueError as e:
             where = f.relative_to(repo).as_posix() if f.is_relative_to(repo) else str(f)
             raise ValueError(f"{where}: {e}") from None
@@ -260,7 +268,8 @@ def load_all(repo: Path) -> tuple[list[Goal], list[Plan], list[Task]]:
                           scope=normalise_patterns(meta.get("scope")),
                           model=str(meta.get("model") or ""), effort=str(meta.get("effort") or ""),
                           agent=str(meta.get("agent") or ""), deadline=deadline,
-                          acceptance=acceptance, produces=produces, consumes=consumes))
+                          acceptance=acceptance, produces=produces, consumes=consumes, sizing=sizing,
+                          actuals=normalise_actuals(meta.get("actual"))))
     return goals, plans, tasks
 
 

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from workgang import cli, dag, planlint
-from workgang.models import Kind, Plan, Status, Task
+from workgang.models import Kind, Plan, Status, Task, normalise_sizing
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECK = [{"id": "tests", "description": "", "kind": "command", "command": "pytest -q", "required": True}]
@@ -153,3 +153,69 @@ def test_cli_lint_exit_codes(engine, capsys):
 def test_this_repositorys_plan_g1_has_no_lint_errors(capsys):
     cli.main(["lint", "G1", "--repo", str(ROOT), "--errors-only"])   # exits 1 on errors
     assert capsys.readouterr().out.strip().startswith("0 error(s)")
+
+
+# ==== sizing and uncertainty (T24) =============================================================
+def S(tid, sizing, **kw):
+    t = T(tid, **kw)
+    t.sizing = normalise_sizing(sizing)
+    return t
+
+
+def test_large_sizes_warn_and_the_limit_is_configurable():
+    assert planlint.lint([S("T1", {"size": "m"})]) == []
+    for size in ("l", "xl"):
+        found = planlint.lint([S("T1", {"size": size})])
+        assert rules(found) == [("size.large", "T1")] and found[0].severity == "warning"
+    lax = planlint.Limits.from_config(lambda k, d: {"lint.max_size": "XL"}.get(k, d))
+    assert lax.max_size == "xl" and planlint.lint([S("T1", {"size": "xl"})], limits=lax) == []
+    assert planlint.Limits.from_config(lambda k, d: {"lint.max_size": "huge"}.get(k, d)).max_size == "m"
+
+
+def test_high_uncertainty_needs_a_spike_before_it():
+    found = planlint.lint([S("T2", {"uncertainty": "high"})])
+    assert rules(found) == [("size.uncertain", "T2")]
+    grill = T("T1", kind="grill", scope=[], acceptance=[])
+    assert planlint.lint([grill, S("T2", {"uncertainty": "high"}, deps=["T1"])]) == []
+    # a transitive spike counts, as does a build task titled as one (already approved context too)
+    spike = T("T5", scope=["spike/**"])
+    spike.title = "Spike: try the parser"
+    chain = [S("T7", {"uncertainty": "high"}, deps=["T6"]), T("T6", deps=["T5"], scope=["b/**"])]
+    assert planlint.lint(chain, context=[spike]) == []
+    assert planlint.lint([S("T2", {"uncertainty": "medium"})]) == []
+    # only build tasks
+    assert planlint.lint([S("T2", {"uncertainty": "high"}, kind="grill", scope=[], acceptance=[])]) == []
+
+
+def test_high_risk_needs_a_human_or_review_check():
+    assert rules(planlint.lint([S("T1", {"risk": "high"})])) == [("size.risk", "T1")]
+    human = [*CHECK, {"id": "look", "description": "", "kind": "human", "command": "", "required": True}]
+    assert planlint.lint([S("T1", {"risk": "high"}, acceptance=human)]) == []
+
+
+def test_expected_files_too_many_or_outside_the_scope():
+    many = {"expected_files": [f"src/a/f{i}.py" for i in range(25)]}
+    assert rules(planlint.lint([S("T1", many)])) == [("size.files", "T1")]
+    assert planlint.lint([S("T1", many)], limits=planlint.Limits(max_expected_files=30)) == []
+    found = planlint.lint([S("T1", {"expected_files": ["src/a/x.py", "docs/y.md", "src/a/sub/*.py"]})])
+    assert rules(found) == [("size.outside", "T1")] and "docs/y.md" in found[0].message
+    assert "src/a" not in found[0].message.split("(")[1]
+    assert planlint.lint([S("T1", {"expected_files": ["lib/**"]})]) != []
+
+
+def test_lint_allow_overrides_warnings_but_not_errors():
+    body = "Do it.\n\nLint allow: size.large, size.uncertain: one atomic migration"
+    assert planlint.lint([S("T1", {"size": "xl", "uncertainty": "high"}, body=body)]) == []
+    assert rules(planlint.lint([S("T1", {"size": "xl", "risk": "high"}, body=body)])) == [("size.risk", "T1")]
+    # a whole family; words in the reason are not rules
+    fam = S("T1", {"size": "xl", "risk": "high"}, body="Lint allow: size (scope is fine; acceptance too)")
+    assert planlint.lint([fam]) == []
+    assert planlint.allowed_rules(fam) == {"size"}
+    # errors stay
+    err = T("T1", scope=[], body="Lint allow: scope.missing, scope")
+    assert rules(planlint.lint([err])) == [("scope.missing", "T1")]
+    # proposals carry lint_allow into the body
+    out = planlint.with_body_fields("Do it.", {"lint_allow": "size.large: atomic"})
+    assert out.endswith("Lint allow: size.large: atomic")
+    assert planlint.allowed_rules(T("T1", body=out)) == {"size.large"}
+    assert set(planlint.RULES) >= {"size.large", "size.uncertain", "size.risk", "size.files", "size.outside"}

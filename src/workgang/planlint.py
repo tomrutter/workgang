@@ -16,14 +16,22 @@ The rules, by id (see :data:`RULES`):
 - ``external.signal`` (error): an external task does not say how anyone knows it is complete.
 - ``external.owner`` (warning): an external task names no owner, so it defaults to whoever answers the inbox.
 - ``size.estimate`` / ``size.scope`` (warning): a large estimate, or a broad write scope.
+- ``size.large`` / ``size.uncertain`` / ``size.risk`` / ``size.files`` / ``size.outside`` (warning, T24): a size
+  above ``[lint] max_size``; high uncertainty with no spike before it (an ancestor that is a grill or review task,
+  or whose title says "spike"); high risk with no human or review acceptance check; more ``expected_files`` than
+  ``[lint] max_expected_files``; expected files outside the write scope.
 - ``contract.producer`` / ``contract.producers`` / ``contract.scope`` / ``contract.self`` (error): a consumed path
   no task produces, a path with several producers, a produced path outside the producer's write scope, a task
   consuming its own contract (decision T25; see :mod:`workgang.contracts`).
 
 Fields that have no front-matter key yet are read from lines in the task body, so they survive every
-round trip through the task files without a schema change: ``Scope reason: ...``, ``Owner: ...`` and
-``Done when: ...`` (also ``Completion signal:``). The planner's ``propose_tasks`` accepts them as
-``scope_reason``, ``owner`` and ``done_when`` and the engine writes them into the body.
+round trip through the task files without a schema change: ``Scope reason: ...``, ``Owner: ...``,
+``Done when: ...`` (also ``Completion signal:``) and ``Lint allow: ...``. The planner's ``propose_tasks`` accepts them
+as ``scope_reason``, ``owner``, ``done_when`` and ``lint_allow`` and the engine writes them into the body.
+
+Overriding warnings (T24): a ``Lint allow: size.large, scope.overlap: why`` line lists the warning rules (or whole
+families, such as ``size``) a task accepts, before an optional ``:`` and reason. Those warnings are left out for that
+task. Errors can't be allowed this way; they still need an explicit override when the plan is approved.
 
 Lint is a pure function of the tasks, so other stages can build on it: a critique session (T22) can be shown
 the findings, per-task approval (T23) can lint just the drafts being accepted (``subjects``), and sizing
@@ -37,7 +45,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import contracts, dag, scopes
-from .models import TERMINAL, Kind, Task, acceptance_warnings
+from .models import SIZES, TERMINAL, Kind, Task, acceptance_warnings
 
 ERROR = "error"
 WARNING = "warning"
@@ -61,14 +69,20 @@ class Finding:
 class Limits:
     max_estimate: float = 2.0        # warn above this (estimates are relative; 1 = typical, planners aim for < 2)
     max_scope_patterns: int = 8      # warn when a task's scope lists more patterns than this
+    max_size: str = "m"              # warn on a ``size`` above this (l and xl by default)
+    max_expected_files: int = 20     # warn when a task expects to change more files than this
 
     @classmethod
     def from_config(cls, get: Callable[[str, Any], Any]) -> Limits:
-        """From ``[lint]`` in config.toml (``max_estimate``, ``max_scope_patterns``); defaults otherwise."""
+        """From ``[lint]`` in config.toml (``max_estimate``, ``max_scope_patterns``, ``max_size``,
+        ``max_expected_files``); defaults otherwise."""
         d = cls()
         try:
+            size = str(get("lint.max_size", d.max_size) or d.max_size).strip().lower()
             return cls(max_estimate=float(get("lint.max_estimate", d.max_estimate)),
-                       max_scope_patterns=int(get("lint.max_scope_patterns", d.max_scope_patterns)))
+                       max_scope_patterns=int(get("lint.max_scope_patterns", d.max_scope_patterns)),
+                       max_size=size if size in SIZES else d.max_size,
+                       max_expected_files=int(get("lint.max_expected_files", d.max_expected_files)))
         except (TypeError, ValueError):
             return d
 
@@ -93,8 +107,10 @@ FIELD_NAMES = {
     "scope_reason": ("scope reason",),
     "owner": ("owner",),
     "done_when": ("done when", "completion signal", "signal"),
+    "lint_allow": ("lint allow", "lint override", "allow lint"),
 }
-FIELD_LABELS = {"scope_reason": "Scope reason", "owner": "Owner", "done_when": "Done when"}
+FIELD_LABELS = {"scope_reason": "Scope reason", "owner": "Owner", "done_when": "Done when",
+                "lint_allow": "Lint allow"}
 
 
 def body_field(body: str, name: str) -> str:
@@ -242,6 +258,75 @@ def rule_size(ctx: Context) -> Iterable[Finding]:
                           f"{lim.max_scope_patterns})", t.id, hint="split it, or group the paths under fewer patterns")
 
 
+def _has_spike(t: Task, by_id: dict[str, Task], above: dict[str, frozenset[str]]) -> bool:
+    for a in above.get(t.id, ()):
+        dep = by_id.get(a)
+        if dep is not None and (dep.kind in (Kind.GRILL, Kind.REVIEW) or "spike" in dep.title.lower()):
+            return True
+    return False
+
+
+def rule_sizing(ctx: Context) -> Iterable[Finding]:
+    """Sizing and uncertainty metadata (T24)."""
+    lim = ctx.limits
+    sized = [t for t in ctx.subjects if t.sizing]
+    if not sized:
+        return
+    known = _ids(ctx.everything)
+    clean = [Task(**{**x.__dict__, "depends_on": [d for d in x.depends_on if d in known and d != x.id]})
+             for x in ctx.everything]
+    try:
+        above = dag.ancestors(clean)
+    except RecursionError:   # pragma: no cover - pathological depth
+        above = {}
+    by_id = {x.id: x for x in ctx.everything}
+    for t in sized:
+        sz = t.sizing
+        size = sz.get("size", "")
+        if size in SIZES and SIZES.index(size) > SIZES.index(lim.max_size):
+            yield Finding("size.large", WARNING, f"{t.id} is sized {size.upper()} (above {lim.max_size.upper()})",
+                          t.id, hint="split it into smaller tasks, or accept it with a 'Lint allow: size.large' line")
+        if sz.get("uncertainty") == "high" and t.kind == Kind.BUILD and not _has_spike(t, by_id, above):
+            yield Finding("size.uncertain", WARNING, f"{t.id} has high uncertainty and no spike before it", t.id,
+                          hint="add a spike (a grill or review task, or a short 'Spike: ...' task) that it depends "
+                               "on, to settle the approach first")
+        if sz.get("risk") == "high" and t.kind == Kind.BUILD and not any(
+                c.get("kind") in ("human", "review") for c in t.acceptance):
+            yield Finding("size.risk", WARNING, f"{t.id} is high risk and has no human or review acceptance check",
+                          t.id, hint="add an acceptance check of kind 'human' (or 'review') so a person looks "
+                                     "before it lands")
+        files = list(sz.get("expected_files") or [])
+        if len(files) > lim.max_expected_files:
+            yield Finding("size.files", WARNING, f"{t.id} expects to change {len(files)} files (> "
+                          f"{lim.max_expected_files})", t.id, hint="split it, or group the paths under fewer globs")
+        scope = ctx.scope_of(t)
+        if files and scope:
+            out = [f for f in files if not (scopes.overlap([f], scope) if any(c in f for c in "*?[")
+                                            else scopes.in_scope(f, scope))]
+            if out:
+                yield Finding("size.outside", WARNING, f"{t.id} expects to change files outside its write scope "
+                              f"({', '.join(out[:5])}{', ...' if len(out) > 5 else ''})", t.id,
+                              hint="widen the scope, or correct expected_files")
+
+
+def allowed_rules(t: Task) -> set[str]:
+    """Rule ids or families (``size``) the task's ``Lint allow:`` line accepts; the text after a ``:`` (or a dash
+    or parenthesis) is the reason."""
+    value = body_field(t.body, "lint_allow")
+    if not value:
+        return set()
+    head = re.split(r":|\(|\s[-\u2013\u2014]\s", value, maxsplit=1)[0]
+    families = {r.split(".")[0] for r in RULES}
+    return {tok for tok in re.findall(r"[a-z]+(?:\.[a-z_]+)?", head.lower()) if tok in RULES or tok in families}
+
+
+def _allowed(f: Finding, by_id: dict[str, Task]) -> bool:
+    if f.severity != WARNING or f.task not in by_id:
+        return False
+    allow = allowed_rules(by_id[f.task])
+    return bool(allow) and (f.rule in allow or f.rule.split(".")[0] in allow)
+
+
 def rule_contracts(ctx: Context) -> Iterable[Finding]:
     for rule, tid, related, message, hint in contracts.lint(ctx.subjects, ctx.everything, ctx.scope_of):
         yield Finding(rule, ERROR, message, tid, related, hint)
@@ -260,24 +345,31 @@ RULES: dict[str, str] = {
     "external.owner": "external tasks name an owner",
     "size.estimate": "estimates are not large",
     "size.scope": "write scopes are not broad",
+    "size.large": "tasks are not sized above the limit",
+    "size.uncertain": "high-uncertainty build tasks have a spike before them",
+    "size.risk": "high-risk build tasks have a human or review check",
+    "size.files": "tasks don't expect to change too many files",
+    "size.outside": "expected files are inside the write scope",
     "contract.producer": "every consumed contract has a producer",
     "contract.producers": "every contract has exactly one producer",
     "contract.scope": "produced contracts are inside the producer's write scope",
     "contract.self": "no task consumes its own contract",
 }
 CHECKS: list[Rule] = [rule_deps, rule_acceptance, rule_scope, rule_overlap, rule_external, rule_size,
-                      rule_contracts]
+                      rule_sizing, rule_contracts]
 
 
 def lint(subjects: Sequence[Task], context: Sequence[Task] = (), plan_scopes: dict[str, list[str]] | None = None,
          limits: Limits | None = None, checks: Sequence[Rule] | None = None) -> list[Finding]:
     """Findings for ``subjects``. ``context`` holds the other tasks they sit beside (already approved work, other
     plans): used to resolve dependencies and to spot overlapping scopes, but not reported on by themselves.
-    Tasks in a terminal status are never treated as running at the same time as anything."""
+    Tasks in a terminal status are never treated as running at the same time as anything. A warning about a task
+    whose ``Lint allow:`` line accepts that rule is left out (T24)."""
     ids = _ids(subjects)
     ctx = Context(list(subjects), [*subjects, *[t for t in context if t.id not in ids]], plan_scopes or {},
                   limits or Limits())
-    found = [f for check in (checks or CHECKS) for f in check(ctx)]
+    by_id = {t.id: t for t in ctx.subjects}
+    found = [f for check in (checks or CHECKS) for f in check(ctx) if not _allowed(f, by_id)]
     order = {r: i for i, r in enumerate(RULES)}
     return sorted(found, key=lambda f: (f.severity != ERROR, order.get(f.rule, len(order)), _sort_id(f.task)))
 

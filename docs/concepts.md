@@ -91,6 +91,26 @@ consumes:
 - `GET /api/tasks/<id>` returns a `contracts` section: each produced contract with its consumers and whether they built on an older version, and each consumed contract with its producer, the pinned and current versions.
 - Plan lint reports a consumed path that no task produces, a path with several producers, a produced path outside the producer's write scope and a task consuming its own contract, all as errors.
 
+### Sizing and uncertainty
+
+A task can say how big and how risky it looks, next to its relative `estimate`. All four keys are optional:
+
+```yaml
+estimate: 1.5
+size: m                 # xs, s, m, l or xl
+uncertainty: high       # low, medium or high: how unsure the approach is
+risk: medium            # low, medium or high: the cost of getting it wrong
+expected_files:         # paths or globs it should change (a forecast, not a limit)
+- src/parser/**
+- tests/test_parser.py
+```
+
+Planners pass the same keys to `propose_tasks`; `POST`/`PATCH /api/tasks` and the MCP `create_task`/`edit_task` tools take them as a `sizing` object (`POST` also accepts them flat). Plan lint warns about a size above `[lint] max_size` (default `m`, so `l` and `xl` warn), a high-uncertainty build task with no spike before it (an ancestor that is a `grill` or `review` task, or whose title says "spike"), a high-risk build task without a `human` or `review` acceptance check, more `expected_files` than `[lint] max_expected_files` (default 20), and expected files outside the write scope.
+
+To accept a warning for one task, add a `Lint allow:` line to its body (`lint_allow` in `propose_tasks`) with the rule ids or families and, after a colon, why: `Lint allow: size.large: one atomic migration`. The listed warnings are left out for that task. Errors can't be allowed this way; they still need an explicit override when the plan is approved.
+
+When a task finishes, Workgang records what it actually took next to the estimate, under `actual:` in the task file and as `actuals` in the API: `duration_s` (the run time of its sessions), `cost_usd` and `files_changed` (distinct files its merge changed; left out when unknown, as for a pull request merged on GitHub).
+
 **Statuses:** `draft`, `blocked`, `ready`, `running`, `needs_input`, `waiting_external`, `merging`, `pr_open`, `done`, `rejected`, `error`, `cancelled`.
 
 ## Modes
