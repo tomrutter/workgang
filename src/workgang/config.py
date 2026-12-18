@@ -47,6 +47,16 @@ DEFAULTS: dict[str, Any] = {
         "integration_keep_days": 14,           # failed candidates (branch + logs) older than this are pruned...
         "integration_keep_failed": 10,         # ...but the newest N failures are always kept
     },
+    # Plan critique (T22): after a planner proposes tasks, a fresh read-only session with a critic's briefing looks
+    # for gaps (migration, tests, interfaces, shared files, task size, assumptions). Its objections go on the plan
+    # review next to the lint findings; it never edits, approves or rejects the plan. Off by default: it costs one
+    # extra session per proposal. critique_agent: "" = gate.reviewer_agent, else the default agent; it needs the
+    # reviewer capability. critique_model: "" = the planner's own model.
+    "plan": {
+        "critique": False,
+        "critique_agent": "",
+        "critique_model": "",
+    },
     # Resettable caps per mode, counted from the last reset: distinct tasks run, and USD spent.
     # 0 = no cap. Adjustable (and resettable) live in the GUI's Ledger page.
     "caps": {
@@ -194,6 +204,11 @@ skip_for_docs_only = true
 # name = "api"
 # paths = ["packages/api/**"]
 # commands = ["uv run --directory packages/api pytest -q"]
+
+# [plan]
+# critique = true          # a read-only critic session reviews each proposed plan (one extra session each time)
+# critique_model = "opus"  # "" = the planner's model
+# critique_agent = ""      # "" = gate.reviewer_agent, else the default agent
 
 [scope]
 # Paths every task may write, whatever its write scope

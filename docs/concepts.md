@@ -113,6 +113,14 @@ When a task finishes, Workgang records what it actually took next to the estimat
 
 **Statuses:** `draft`, `blocked`, `ready`, `running`, `needs_input`, `waiting_external`, `merging`, `pr_open`, `done`, `rejected`, `error`, `cancelled`.
 
+### Plan critique
+
+Optionally (`[plan] critique = true`, off by default), a second opinion reads each proposal before you do. After a planner proposes its drafts, Workgang starts a fresh session with a critic's briefing (and optionally another agent or model, `critique_agent` and `critique_model`; see [Configuration](configuration.md#plan-critique)). It gets the planner's brief, the drafts and the lint findings, can read the repository, and looks for missing migration or compatibility work, missing tests, unclear interfaces between tasks, hidden shared files, tasks too big or too small, and unstated assumptions.
+
+The critic is read-only: it runs with the reviewer's permissions and can't write files. It never edits, approves or rejects the plan. Its objections go on the plan review in the inbox, as advisory `critique` entries beside the lint findings (and under `critique` in the item and in `GET /api/tasks/<id>`); they never block approval. If the critic fails, or can't run (no budget left, or in unattended mode an agent that reports no cost while a dollar cap is set), the review arrives anyway with a note saying so.
+
+The cost is one extra session for every proposal, including revised ones, and the review waits until the critic finishes.
+
 ## Modes
 
 - **Attended:** tasks that need you (grill, review) are picked first; builds keep running up to the concurrency cap.

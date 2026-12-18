@@ -153,6 +153,8 @@ class Engine:
         self._stop_by: dict[str, str] = {}            # why a run is being stopped: user | takeover
         if self.config.get("gate.reviewer") or self.config.get("gate.reviewer_agent"):
             self.reviewer_backend()                   # T38 decision 4: refuse a reviewer that can't review
+        if self.config.get("plan.critique"):
+            self.critic_backend()                     # T22: the plan critic is a read-only reviewer too
         self.github: Any = None                       # GitHubCli, created on first use (tests inject a fake)
         self._last_pr_poll = 0.0
         self.notifier = Notifier(lambda: self.config, self._task_title,
@@ -479,7 +481,20 @@ class Engine:
         """The backend that reviews diffs: ``gate.reviewer_agent`` (an ``[agents.<name>]`` profile or a backend
         name), else the default backend (T38 decision 4). Raises ValueError if it lacks the ``reviewer``
         capability."""
-        name = str(self.config.get("gate.reviewer_agent") or "").strip()
+        return self._reviewing_backend("gate.reviewer_agent", str(self.config.get("gate.reviewer_agent") or ""))
+
+    def critic_backend(self) -> AgentBackend:
+        """The backend that critiques a planner's proposal (T22): ``plan.critique_agent``, else the reviewer agent
+        (``gate.reviewer_agent``, else the default backend). It runs read-only, so it needs the ``reviewer``
+        capability like a reviewer does (T38 decision 4); raises ValueError without it."""
+        name = str(self.config.get("plan.critique_agent") or "").strip()
+        if not name:
+            return self._reviewing_backend("plan.critique_agent (via gate.reviewer_agent)",
+                                           str(self.config.get("gate.reviewer_agent") or ""))
+        return self._reviewing_backend("plan.critique_agent", name)
+
+    def _reviewing_backend(self, setting: str, name: str) -> AgentBackend:
+        name = name.strip()
         if not name or name == default_backend_name(self.config):
             backend = self.runner
         elif isinstance((self.config.get("agents") or {}).get(name), dict):
@@ -488,7 +503,7 @@ class Engine:
             backend = self._backends.get(name) or make_backend(name, self.config)
             self._backends[name] = backend
         if not backend.capabilities().reviewer:
-            raise ValueError(f"gate.reviewer_agent: agent '{name or default_backend_name(self.config)}' can't "
+            raise ValueError(f"{setting}: agent '{name or default_backend_name(self.config)}' can't "
                              "review (it lacks the reviewer capability); pick another agent")
         return backend
 
@@ -1527,10 +1542,16 @@ class Engine:
                 self.store.add_inbox(task_id, InboxType.QUESTION,
                                      {"questions": bridge.questions, "context": bridge.question_context})
         elif bridge.review:
-            self.store.set_status(task_id, Status.NEEDS_INPUT, actor="agent", reason="the agent requested a review")
             payload = {**bridge.review, "drafts": self._drafts_of(task_id)}
             if payload["drafts"]:
                 payload["lint"] = self.lint_drafts(task_id)
+                if self.critique_applies(t):
+                    payload["critique"] = await self._critique(t, payload["lint"])
+                    payload["lint"] = _with_critique(payload["lint"], payload["critique"])
+                    t = self.store.task(task_id)
+                    if t is None or t.taken_over or t.status != Status.RUNNING:
+                        return     # stopped or taken over while the critic read the proposal
+            self.store.set_status(task_id, Status.NEEDS_INPUT, actor="agent", reason="the agent requested a review")
             self.store.add_inbox(task_id, InboxType.REVIEW, payload)
         elif bridge.blocked:
             self.store.set_status(task_id, Status.NEEDS_INPUT, actor="agent", reason="the agent reported it is blocked")
@@ -1608,6 +1629,102 @@ class Engine:
         self.store.set_setting(f"drafts:{planner.id}", [t.id for t in new])
         self.store.emit("proposal", {"tasks": [t.id for t in new]}, task_id=planner.id)
         return new
+
+    # ==== plan critique (T22) ===================================================================
+    def critique_applies(self, planner: Task) -> bool:
+        return bool(self.config.get("plan.critique")) and planner.kind == Kind.PLAN
+
+    def critique_of(self, planner_id: str) -> dict[str, Any] | None:
+        """The last critique of a planner's proposal, or None (cleared when its drafts are approved or rejected)."""
+        got = self.store.get_setting(f"critique:{planner_id}", None)
+        return got if isinstance(got, dict) else None
+
+    async def _critique(self, planner: Task, lint: dict[str, Any]) -> dict[str, Any]:
+        """A fresh, read-only session with a critic's briefing reads a planner's drafts and lists objections.
+
+        Runs after the planner proposes and before the review reaches the inbox. Advisory only: it never edits,
+        approves or rejects the plan, and a critic that fails or can't run just leaves a note on the review.
+        Returns ``{"state": "done" | "skipped" | "failed", "objections", "verdict", "agent", "model", ...}``."""
+        task_id = planner.id
+        drafts = [d for d in (self.store.task(i) for i in self._drafts_of(task_id)) if d is not None]
+        agent = (str(self.config.get("plan.critique_agent") or "").strip()
+                 or str(self.config.get("gate.reviewer_agent") or "").strip() or default_backend_name(self.config))
+        out: dict[str, Any] = {"state": "skipped", "objections": "", "verdict": "", "agent": agent, "model": "",
+                               "drafts": [d.id for d in drafts], "at": time.time()}
+
+        def done(**kw: Any) -> dict[str, Any]:
+            out.update(kw)
+            self.store.set_setting(f"critique:{task_id}", out)
+            self.store.emit("critique", {"state": out["state"], "verdict": out["verdict"],
+                                         "objections": out["objections"][:4000], "reason": out.get("reason", ""),
+                                         "agent": agent, "model": out["model"]}, task_id=task_id)
+            return out
+
+        try:
+            backend = self.critic_backend()
+        except ValueError as e:
+            return done(reason=str(e))
+        caps = backend.capabilities()
+        budget = self.budget_for(planner)
+        if budget is not None and budget < 0.01:
+            return done(reason="no spending budget left for a critique session")
+        if self.mode == Mode.UNATTENDED and budget is not None and not caps.reports_cost:
+            return done(reason=f"agent '{agent}' reports no cost and a dollar cap is set; unattended mode doesn't "
+                               "start it (T38 decision 3)")
+        wt = self.git.worktree_path(task_id)
+        cwd = wt if wt.exists() else self.repo
+        prompt = ctxmod.critique_prompt(self.repo, self.store, planner, drafts, lint, self.config)
+        spec = self._spec(planner, cwd, prompt, role="reviewer")
+        model, effort = self.model_for(planner)
+        spec.model = (str(self.config.get("plan.critique_model") or "") or model) if caps.model_selection else ""
+        spec.effort = effort if effort in caps.efforts else ""
+        # read-only: the reviewer allowlist plus live grants for kind "reviewer", and never a file write
+        spec.allow = [*self.config.allow_list("reviewer"), *self.granted_patterns().get("reviewer", [])]
+        spec.write_scope, spec.scope_always = [], []
+
+        def check(tool: str, args: dict[str, Any]) -> tuple[bool, str]:
+            if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+                return False, "the plan critic is read-only"
+            return permissions.check(tool, args, spec.allow, cwd, [], [])
+
+        bridge = Bridge()
+        host = BridgeHost(bridge, cwd=cwd, role="reviewer", check=check)
+        out["model"] = spec.model
+        self.store.emit("critique", {"state": "start", "agent": agent, "model": spec.model,
+                                     "drafts": out["drafts"]}, task_id=task_id)
+        run_id = self.store.start_run(task_id, None, str(self.mode), "critic", spec.budget_usd, model=spec.model)
+        spec.run_id = run_id
+        me = asyncio.current_task()
+        if me is not None:
+            self.running[task_id] = me    # the critic occupies the planner's slot
+        session: Session | None = None
+        try:
+            session = await backend.start(spec, host)
+            terminal = await self._drive(task_id, session, spec, track_session=False)
+            result = to_result(terminal, session.usage(), None)
+        except asyncio.CancelledError:
+            self._record_end(task_id, spec, session, "interrupted", reason="stopped",
+                             by=self._stop_by.pop(task_id, "shutdown"))
+            self.store.end_run(run_id, result="cancelled")
+            raise
+        except Exception as e:
+            self._record_end(task_id, spec, session, "failed", code="crashed", message=f"{type(e).__name__}: {e}",
+                             retry_at=None)
+            self.store.end_run(run_id, result="crashed")
+            return done(state="failed", reason=f"critic crashed: {type(e).__name__}: {e}")
+        finally:
+            if self.running.get(task_id) is me:
+                self.running.pop(task_id, None)
+        verdict = bridge.review_verdict
+        self.store.end_run(run_id, cost_usd=result.cost_usd, turns=result.turns,
+                           result="critique" if verdict else "error")
+        self.store.add_spend(task_id, result.cost_usd)
+        if verdict is None:
+            return done(state="failed", cost_usd=result.cost_usd,
+                        reason="the critic ended without giving its objections" + (f": {result.error}" if result.error else ""))
+        objections = verdict["comments"] if verdict["verdict"] == "changes" else ""
+        return done(state="done", verdict="objections" if objections else "none", objections=objections,
+                    notes=verdict["comments"] if not objections else "", cost_usd=result.cost_usd)
 
     def lint_limits(self) -> planlint.Limits:
         return planlint.Limits.from_config(self.config.get)
@@ -2542,6 +2659,7 @@ class Engine:
                 "worktree": str(self.git.worktree_path(task_id)) if self.git.worktree_exists(task_id) else None,
                 "drafts": self._drafts_of(task_id),
                 "lint": self.lint_drafts(task_id) if self._drafts_of(task_id) else None,
+                "critique": self.critique_of(task_id) if self._drafts_of(task_id) else None,
                 "runs": self.store.runs(limit=100, task_id=task_id),
                 "commits": self.store.commits(limit=200, task_id=task_id),
                 "grants": [g.pattern for g in self.store.grants_for(t) if not g.once and g.scope == "task"],
@@ -2600,6 +2718,21 @@ def _scope_files(output: str) -> list[str]:
 
 def dumps(o: Any) -> str:
     return json.dumps(o, default=str)
+
+
+def _with_critique(lint: dict[str, Any], critique: dict[str, Any]) -> dict[str, Any]:
+    """The lint report shown on a plan review, plus the critic's objections as advisory ``critique`` findings (one
+    per line), so every client that lists lint findings shows them too. Never errors: they don't block approval,
+    and the approval gate lints the drafts afresh."""
+    if critique.get("state") == "done":
+        lines = [ln.strip(" -*\t") for ln in str(critique.get("objections") or "").splitlines()]
+        msgs = [ln for ln in lines if ln]
+    else:
+        msgs = [f"Plan critique {critique.get('state')}: {critique.get('reason') or 'no reason given'}"]
+    found = [{"rule": "critique", "severity": "warning", "message": m[:2000], "task": "", "related": [],
+              "hint": "From the plan critic (advisory)", "source": "critique"} for m in msgs[:50]]
+    return {**lint, "warnings": int(lint.get("warnings", 0)) + len(found),
+            "findings": [*lint.get("findings", []), *found]}
 
 
 def _proposed_acceptance(p: dict[str, Any]) -> list[dict[str, Any]]:

@@ -316,6 +316,75 @@ def reviewer_prompt(repo: Path, store: Store, task: Task, files: list[str], main
     return "\n\n".join(parts)
 
 
+def _draft_text(t: Task) -> str:
+    """One proposed task, as the plan critic reads it."""
+    lines = [f"### {t.id} · {t.title} ({t.kind}, estimate {t.estimate:g})"]
+    if t.depends_on:
+        lines.append(f"- depends on: {', '.join(t.depends_on)}")
+    lines.append(f"- write scope: {', '.join(t.scope) if t.scope else '(none: the plan default, or anywhere)'}")
+    if t.sizing:
+        lines.append("- sizing: " + ", ".join(f"{k} {v}" for k, v in t.sizing.items()))
+    if t.produces:
+        lines.append(f"- produces: {', '.join(str(c.get('path')) for c in t.produces)}")
+    if t.consumes:
+        lines.append(f"- consumes: {', '.join(t.consumes)}")
+    for c in t.acceptance:
+        lines.append(f"- acceptance check `{c.get('id')}` ({c.get('kind')}): "
+                     f"{c.get('command') or c.get('description') or ''}".rstrip())
+    lines.append("")
+    lines.append(t.body.strip() or "(no description)")
+    return "\n".join(lines)
+
+
+def critique_prompt(repo: Path, store: Store, planner: Task, drafts: list[Task], lint: dict[str, Any] | None,
+                    config: Any = None) -> str:
+    """The briefing for the read-only plan critic (T22): a fresh session that looks for what a planner's
+    proposal misses. It reports objections through ``submit_review``; it never edits or decides the plan."""
+    ctx = repo / ".workgang" / "context"
+    parts = [f"# Critique the proposed plan from {planner.id}: {planner.title}",
+             "You are an independent plan critic. A planning session proposed the tasks below; a person will "
+             "approve, change or reject them. Before they do, find what the proposal gets wrong or leaves out. "
+             "You are read-only: read files, search the repository and use `git log` / `git show` to check the "
+             "plan against the code. You can't edit anything, and you don't approve or reject the plan: your "
+             "objections are shown to the person next to the proposal."]
+    if glob := _read(ctx / "global.md", 4000).strip():
+        if glob != GLOBAL_TEMPLATE.strip():
+            parts.append(f"## Project context\n\n{glob}")
+    if standing := _read(ctx / "standing.md", 6000).strip():
+        if standing != STANDING_TEMPLATE.strip():
+            parts.append(f"## Standing decisions\n\n{standing}")
+    parts.append(f"## What the planner was asked\n\n{planner.body or '(no description)'}")
+    budget = 60_000
+    shown: list[str] = []
+    for t in drafts:
+        text = _draft_text(t)
+        if budget - len(text) < 0:
+            shown.append(f"… and {len(drafts) - len(shown)} more task(s), not shown (too long).")
+            break
+        budget -= len(text)
+        shown.append(text)
+    parts.append("## The proposed tasks\n\n" + ("\n\n".join(shown) or "(none)"))
+    findings = (lint or {}).get("findings") or []
+    if findings:
+        listing = "\n".join(f"- {f.get('severity')} {f.get('rule')}: {f.get('message')}" for f in findings[:60])
+        parts.append("## Plan lint already reports\n\n" + listing + "\n\nDon't repeat these.")
+    parts.append(
+        "## What to look for\n\n"
+        "- Missing migration or compatibility work (data, file formats, APIs, config, old clients).\n"
+        "- Missing tests, or acceptance checks that wouldn't catch the task being done wrong.\n"
+        "- Unclear interfaces between tasks: who produces what another task consumes, and in what form.\n"
+        "- Hidden shared files: tasks that will edit the same files without a dependency between them, or "
+        "write scopes that miss files the work needs.\n"
+        "- Tasks too big to finish in one session, or too small to be worth one.\n"
+        "- Unstated assumptions, and decisions a person should make before the work starts.\n\n"
+        "Be specific: name the task id, what's wrong and what to change. Skip matters of taste and anything "
+        "the plan already covers.\n\n"
+        "Finish by calling `submit_review` once: verdict `changes` with your objections as the comments (one "
+        "per line, starting with the task id), or verdict `approve` if you found nothing worth raising. The "
+        "verdict is advisory and only tells the person whether you had objections.")
+    return "\n\n".join(parts)
+
+
 def render_status(store: Store) -> str:
     """Generated .workgang/STATUS.md: a readable snapshot of all goals, plans and tasks."""
     from .dag import progress

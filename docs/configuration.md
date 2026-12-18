@@ -33,6 +33,7 @@ extra = ["Bash(cargo test*)", "Bash(dotnet test*)"]
 |---|---|
 | `[git]` | Main branch name, worktree location, optional push after each merge, `land = "merge"` or `"pr"` |
 | `[gate]` | Merge-gate commands, timeouts, fix attempts, the optional `reviewer`, [`[[gate.scoped]]`](write-scopes.md#per-package-gate-checks) per-package checks, and the optional [integration checks](review-and-pull-requests.md#integration-checks-before-main-moves) (`integration_commands`, `integration_batch_max`, `integration_timeout_s`, `integration_on_batch_failure`, `integration_keep_days`, `integration_keep_failed`) |
+| `[plan]` | The optional [plan critique](concepts.md#plan-critique) (`critique`, `critique_agent`, `critique_model`) |
 | `[scope]` | Paths every task may write, and whether overlapping scopes may run together |
 | `[limits]` | Concurrency, watchdogs and USD caps; `reserve_for_unblockers` keeps a slot for short tasks that unblock others (see [Concepts](concepts.md#modes)) |
 | `[caps.attended]`, `[caps.unattended]` | Starting caps per mode; see [Ledger and caps](ledger-and-caps.md) |
@@ -48,6 +49,17 @@ extra = ["Bash(cargo test*)", "Bash(dotnet test*)"]
 | `[server]` | Host, port and token for `workgang serve`, and `allowed_hosts` (see [The web server](#the-web-server)) |
 
 Run `workgang doctor` after editing: it checks the gate commands, agent CLIs, `gh` for PR mode and notification settings.
+
+### Plan critique
+
+```toml
+[plan]
+critique = true            # off by default
+critique_agent = ""        # "" = gate.reviewer_agent, else the default agent
+critique_model = "opus"    # "" = the planner's own model
+```
+
+With `critique = true`, every time a planner proposes tasks Workgang starts one more session: a fresh, read-only critic that reads the drafts and lists objections before the review reaches your inbox (see [Concepts](concepts.md#plan-critique)). It costs one extra session per proposal, including each revised proposal after you request changes, and the review appears only once the critic has finished. The critic's spending counts against the planning task's budget and the caps. `critique_agent` must name an agent that can act as a reviewer; Workgang refuses to start otherwise. A cheaper or stronger `critique_model` than the planner's is a common choice.
 
 Permission patterns are `"Tool"` or `"Tool(glob)"`, where the glob matches a Bash command or a file path.
 
