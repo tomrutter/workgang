@@ -23,7 +23,7 @@ def step(name):
 def test_action_is_composite_with_the_expected_inputs():
     assert ACTION["runs"]["using"] == "composite"
     want = {"workgang-version", "mode", "max-tasks", "max-usd", "max-minutes", "fresh", "state-key", "github-token",
-            "pr", "respond", "sync-inbox", "runner", "python-version", "working-directory"}
+            "pr", "respond", "sync-inbox", "cache", "runner", "python-version", "working-directory"}
     assert want <= set(ACTION["inputs"])
     assert ACTION["outputs"]["exit-code"]["value"] == "${{ steps.run.outputs.code }}"
     for s in steps():
@@ -85,3 +85,11 @@ def test_sample_workflow_shape():
 
 def test_sample_says_it_is_optional():
     assert re.search(r"Optional.*Local runs .* stay the recommended way", SAMPLE_TEXT, re.S)
+
+
+def test_smoke_workflow_runs_the_action_twice_from_the_checkout():
+    smoke = yaml.safe_load((ROOT / ".github/workflows/action-smoke.yml").read_text(encoding="utf-8"))
+    uses = [s for s in smoke["jobs"]["smoke"]["steps"] if s.get("uses") == "./"]
+    assert len(uses) == 2
+    assert all(u["with"]["runner"] == "fake" and u["with"]["workgang-version"] == "local" for u in uses)
+    assert uses[0]["with"]["fresh"] == "true" and "fresh" not in uses[1]["with"]

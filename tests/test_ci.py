@@ -252,3 +252,15 @@ def test_one_shot_runs_follow_a_pull_request_until_it_merges(engine, repo, tmp_p
     gh.statuses.append(PrStatus(state="MERGED", head_sha="abc"))
     run(engine.poll_prs(force=True))
     assert engine.store.task(t.id).status == Status.DONE
+
+
+def test_run_with_fake_actually_uses_the_fake_runner(repo, tmp_path, monkeypatch):
+    """`--fake` used to be lost when init_project reloaded the config, leaving tasks waiting for an API key."""
+    from workgang.store import Store
+    _project(repo, tmp_path)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    main(["goal", "Smoke", "--no-plan", "--repo", str(repo)])
+    main(["plan", "G1", "Smoke", "--no-plan", "--repo", str(repo)])
+    main(["task", "P1", "First", "--body", "fake: write a.txt a\nfake: commit add a", "--repo", str(repo)])
+    main(["run", "--repo", str(repo), "--fake", "--mode", "unattended"])
+    assert Store(repo / ".workgang" / "state.db").task("T1").status == Status.DONE

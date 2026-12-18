@@ -27,9 +27,9 @@ def _engine(args: argparse.Namespace) -> Engine:
         from .runner.fake import FakeRunner
         runner = FakeRunner()
     e = Engine(repo, runner=runner)
+    e.init_project()   # may reload the config, so --fake is applied after it
     if getattr(args, "fake", False):
         e.config.data["claude"]["runner"] = "fake"
-    e.init_project()
     e.sync_from_files()
     return e
 
