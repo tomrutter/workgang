@@ -459,6 +459,27 @@ def _run_ci(args: argparse.Namespace) -> int:
     return o.code
 
 
+def cmd_state(args: argparse.Namespace) -> None:
+    """Save, restore or check a state snapshot (for keeping state between CI runs)."""
+    from . import statesnap
+    from .config import Config
+    from .redact import Redactor
+    repo = Path(args.repo).resolve()
+    db, snap = repo / ".workgang" / "state.db", Path(args.dir).resolve()
+    try:
+        if args.action == "save":
+            m = statesnap.save(db, snap, Redactor.from_env(cfg=Config.load(repo)))
+        elif args.action == "restore":
+            m = statesnap.restore(snap, db)
+        else:
+            m = statesnap.check(snap)
+    except statesnap.SnapshotError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(m, indent=2) if args.json else
+          f"{args.action}: ok (Workgang {m['workgang']}, database version {m['db_version']}, {m['bytes']:,} bytes)")
+
+
 def cmd_skills(args: argparse.Namespace) -> None:
     """List, locate or install the Claude Code skills for working with a Workgang project."""
     from . import skills
@@ -683,6 +704,10 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--fresh", action="store_true", help="CI mode: allow a run with no restored state (first run)")
     p.add_argument("--max-tasks", type=int, default=None, help="CI mode: set the cap on tasks for this mode")
     p.add_argument("--max-usd", type=float, default=None, help="CI mode: set the spending cap for this mode")
+    p = add("state", cmd_state, "save, restore or check a state snapshot (keeps state between CI runs)")
+    p.add_argument("action", choices=["save", "restore", "check"])
+    p.add_argument("dir", help="snapshot folder (state.db + manifest.json)")
+    p.add_argument("--json", action="store_true")
     p = add("migrate", cmd_migrate, "import existing plans and tasks (Task Master, Backlog.md, spec-kit, TODO.md ...)")
     p.add_argument("--apply", action="store_true", help="create the plans and tasks (default: dry run)")
     p.add_argument("--json", action="store_true")
