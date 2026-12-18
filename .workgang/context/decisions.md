@@ -65,3 +65,15 @@ Tom's answers supersede the earlier T33 entry where they differ. Q2: in `restric
 ## 2026-12-18 · T49 · Agree the benchmark repos, comparisons and budget
 
 Reopened: Tom asked for more context before deciding. The earlier T49 entry is withdrawn until he answers. T50 must not start.
+
+## 2026-12-18 · T18 · Design the integration-validation stage
+
+Tom approved .workgang/reviews/T18.md with every recommendation. (1) The config keys go in `[gate]`: `integration_commands` (empty means the stage is off, the default), `integration_batch_max` and `integration_timeout_s`. (2) `integration_batch_max = 1` by default. Batching happens only when several tasks finish their own gate during an integration run, and no timer holds a task back. (3) When a multi-task candidate fails, no task is blamed: the batch is split and each task is retried as a single-task candidate in order. A single that fails on a verified main goes back for repair, and Tom gets one notification. `integration_on_batch_failure = "ask"` is opt-in. (4) Failed candidates (`workgang/int/M<n>` plus logs under `.workgang/evidence/integration/`) are kept for 14 days. The 10 most recent failures, and any candidate that still has an unfinished task, are always kept. `workgang integration prune [--all]` cleans up. (5) In PR land mode, integration runs locally before the push, with single-task candidates only, and GitHub CI guards the remote order.
+
+## 2026-12-18 · T38 · Design the agent backend protocol and normalised events
+
+Tom approved .workgang/reviews/T38.md with every recommendation. (1) Events are output only. Anything that needs an answer (permissions, questions, Workgang tool calls) goes through a typed `Host` object that the engine passes in, and the backend awaits it inline. (2) Transcript events keep their type names (`assistant`, `thinking`, `tool_use`, `tool_result`, `mail_delivered`) and gain `v`, `actor = backend` and session/run ids. Lifecycle events are stored as `type = "session"` with `payload.event`. (3) A backend that reports no cost records it as unknown (`cost_usd` NULL, `cost_source = "none"`). Unattended mode refuses to start such a backend while any USD cap is set, giving a scheduling reason. Attended mode warns once. (4) A new `gate.reviewer_agent` setting defaults to the default backend, and config load refuses a backend without the `reviewer` capability. (5) `[claude]` stays as the built-in profile `claude`. `agents.default` replaces `claude.runner`, and `claude.runner = "fake"` keeps working as an alias for the rest of 0.x.
+
+## 2026-12-18 · T49 · Agree the benchmark repos, comparisons and budget
+
+Parked by Tom. No benchmark runs and no spend. T50 stays blocked until Tom reopens T49.
