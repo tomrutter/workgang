@@ -8,7 +8,7 @@ A **goal** is what you want. A **plan** is one way of getting there, made of **t
 
 | Concept | Where it lives |
 |---|---|
-| Goals, plans, task specs (title, kind, deps, acceptance criteria, outcome) | `.workgang/goals/`, `.workgang/plans/P*/plan.md`, `.workgang/plans/P*/tasks/T*.md`, committed to main |
+| Goals, plans, task specs (title, kind, deps, acceptance criteria and checks, outcome) | `.workgang/goals/`, `.workgang/plans/P*/plan.md`, `.workgang/plans/P*/tasks/T*.md`, committed to main |
 | Project context | `.workgang/context/global.md` and `standing.md` (yours, in every briefing) and `decisions.md` (append-only log of answers and approvals; briefings get the relevant entries) |
 | Review documents | `.workgang/reviews/<task>.md`, merged into main once approved |
 | Runtime state (statuses, events, inbox, spend) | `.workgang/state.db` (SQLite, gitignored) |
@@ -29,6 +29,36 @@ Each of these files records its format version as `schema:` in its front matter 
 | `grill` | Asks you questions until a decision is clear, and records the answers |
 | `review` | Writes a document for you to approve, with inline comments |
 | `external` | Waits for something outside Workgang, such as data from a colleague, which you mark as received |
+
+### Acceptance checks
+
+Besides the narrative "Acceptance criteria" in its body, a task can list structured checks in its front matter:
+
+```yaml
+acceptance:
+- id: tests
+  kind: command
+  command: python -m pytest -q
+  required: true
+- id: columns
+  description: The CSV columns match the finance sign-off
+  kind: human
+  required: true
+- id: naming
+  description: Names follow the rest of src/export
+  kind: review
+  required: false
+```
+
+| Key | Meaning |
+|---|---|
+| `id` | Unique within the task: 1–64 letters, digits, `.`, `_` or `-` |
+| `kind` | `command` (a shell command; exit code 0 passes), `human` (a person confirms it) or `review` (advisory: recorded, but it never satisfies `required`, so it can't be required) |
+| `command` | Command checks only |
+| `description` | What the check shows; needed for `human` and `review` checks |
+| `required` | Default `true` (`false` for review checks) |
+
+Invalid checks (an unknown key, a duplicate id, a command check without a command, a required review check, ...) are refused with a message naming the task file and the check, whether they come from a file, the API, MCP or a planner's proposal. Every build task should have at least one `command` check: one without is accepted, but the task carries a warning (`acceptance_warnings` in the API) and a planner proposing it is told. A check's *version* is a SHA-256 of its definition without the description, so rewording a description doesn't change it while changing the command does. Running the checks in the merge gate, evidence and waivers come in later releases.
 
 **Statuses:** `draft`, `blocked`, `ready`, `running`, `needs_input`, `waiting_external`, `merging`, `pr_open`, `done`, `rejected`, `error`, `cancelled`.
 

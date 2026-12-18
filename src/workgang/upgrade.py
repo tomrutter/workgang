@@ -8,7 +8,9 @@ top-level ``schema = <n>``. A file without one is schema 0, the format of Workga
 Each migration's ``files`` function is pure: it takes a file's kind (``goal``, ``plan``, ``task`` or
 ``config``) and text, and returns the new text, without touching the disk. The upgrader then records
 the new schema number in the file itself, so a migration only changes content. A migration can also
-carry a ``db`` step for ``state.db``; the database's level is kept in SQLite's ``user_version``.
+carry a ``db`` step for ``state.db``. The database has its own layout version, :data:`workgang.store.DB_VERSION`,
+kept in SQLite's ``user_version`` and separate from the file schema: ``Store`` migrates an older database in
+place when it opens it (backup first), and :func:`upgrade` runs the same migration.
 
 :func:`upgrade` works out every change first, reports it, backs up ``.workgang/`` (``state.db``
 included) into the git directory, writes the new files, validates that everything loads, and commits
@@ -30,6 +32,7 @@ from typing import Callable
 
 from . import specs
 from .specs import SCHEMA_VERSION, SchemaError
+from .store import DB_VERSION, migrate_db, too_new_db_message
 
 KINDS = ("goal", "plan", "task", "config")
 # The Workgang release that wrote each old schema, for messages.
@@ -62,9 +65,17 @@ def _v0_to_v1(kind: str, text: str) -> str:
     return text
 
 
+def _v1_to_v2(kind: str, text: str) -> str:
+    # 0.2.0 -> schema 2: task files may now carry an optional `acceptance:` list (T14). Nothing existing changes;
+    # the bump makes Workgang 0.2.0 refuse files that may hold checks instead of silently dropping them.
+    return text
+
+
 MIGRATIONS: list[Migration] = [
     Migration(0, "record the format version (`schema: 1`) in goal, plan and task files and config.toml",
               _v0_to_v1),
+    Migration(1, "task files may carry structured acceptance checks (`acceptance:`); existing content is unchanged",
+              _v1_to_v2),
 ]
 
 
@@ -191,8 +202,8 @@ def startup_check(repo: Path) -> list[str]:
         dbv = db_version(repo)
     except UpgradeError:
         dbv = None
-    if dbv is not None and dbv > SCHEMA_VERSION:
-        raise SchemaError(specs.too_new_message(".workgang/state.db", dbv))
+    if dbv is not None and dbv > DB_VERSION:
+        raise SchemaError(too_new_db_message(".workgang/state.db", dbv))
     if not old:
         return []
     oldest = min(v for _, v in old)
@@ -284,10 +295,9 @@ def plan(repo: Path, migrations: list[Migration] | None = None) -> Report:
             report.changes.append(Change(rel, kind, start, target, text, new))
     report.db_from = db_version(repo)
     if report.db_from is not None:
-        if report.db_from > target:
-            raise SchemaError(specs.too_new_message(".workgang/state.db", report.db_from))
-        report.db_to = target
-        lowest = min(lowest, report.db_from)
+        if report.db_from > DB_VERSION:
+            raise SchemaError(too_new_db_message(".workgang/state.db", report.db_from))
+        report.db_to = DB_VERSION
     report.steps = list(migrations[lowest:target])
     return report
 
@@ -347,18 +357,27 @@ def validate(repo: Path, target: int) -> None:
     specs.load_all(repo)
     Config.load(repo)
     dbv = db_version(repo)
-    if dbv is not None and dbv != target:
-        raise UpgradeError(f".workgang/state.db is at user_version {dbv} after the upgrade, expected {target}")
+    if dbv is not None and dbv != DB_VERSION:
+        raise UpgradeError(f".workgang/state.db is at user_version {dbv} after the upgrade, expected {DB_VERSION}")
 
 
-def _upgrade_db(repo: Path, steps: list[Migration], db_from: int, target: int) -> None:
-    con = sqlite3.connect(_db_path(repo))
+def _upgrade_db(repo: Path, steps: list[Migration]) -> None:
+    """Run the file migrations' ``db`` steps and bring the layout to ``DB_VERSION``, in one transaction."""
+    con = sqlite3.connect(_db_path(repo), isolation_level=None)
     try:
-        with con:
+        con.execute("BEGIN IMMEDIATE")
+        try:
             for m in steps:
-                if m.from_schema >= db_from and m.db is not None:
+                if m.db is not None:
                     m.db(con)
-            con.execute(f"PRAGMA user_version = {int(target)}")
+            if not con.in_transaction:   # a step committed: carry on in a new transaction
+                con.execute("BEGIN IMMEDIATE")
+            migrate_db(con)
+            con.execute("COMMIT")
+        except BaseException:
+            if con.in_transaction:
+                con.execute("ROLLBACK")
+            raise
         con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:
         con.close()
@@ -403,8 +422,8 @@ def upgrade(repo: Path, dry_run: bool = False, migrations: list[Migration] | Non
     try:
         for c in report.changes:
             (repo / c.rel).write_text(c.new, encoding="utf-8", newline="")
-        if report.db_from is not None and report.db_from != report.db_to:
-            _upgrade_db(repo, report.steps, report.db_from, report.target)
+        if report.db_from is not None and (report.db_from != report.db_to or any(m.db for m in report.steps)):
+            _upgrade_db(repo, report.steps)
         validate(repo, report.target)
         if git is not None:
             report.committed = git.commit_paths_on_main(

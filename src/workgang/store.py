@@ -1,14 +1,24 @@
 """SQLite store for runtime state. Specs (titles, bodies, deps) are mirrored from files in the repo."""
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
-from .models import Goal, InboxItem, InboxType, Kind, Plan, Status, Task, check_transition
+from .models import ACTORS, REASON_MAX, Goal, InboxItem, InboxType, Kind, Plan, Status, Task, check_transition
+from .specs import SchemaError
+
+# state.db's own layout version, kept in SQLite's ``user_version``. It is separate from the ``.workgang/`` file
+# SCHEMA_VERSION (decision T2/1A): ``Store`` migrates an older database in place when it opens it, after copying
+# it to ``<git dir>/workgang-backups/``. ``user_version`` 0 or 1 is the 0.1/0.2 layout (1 was written by
+# ``workgang upgrade`` for file schema 1), with any subset of the ad-hoc columns below.
+DB_VERSION = 3
+EVENT_V = 1   # the structured event record; ``v = 0`` marks rows written before it
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS goals (id TEXT PRIMARY KEY, title TEXT, body TEXT);
@@ -55,7 +65,7 @@ CREATE INDEX IF NOT EXISTS commits_landed ON commits(landed_at);
 
 TASK_COLS = ["id", "plan_id", "title", "kind", "status", "body", "depends_on", "priority", "estimate",
              "session_id", "outcome", "fix_attempts", "cost_usd", "error", "taken_over",
-             "pending_message", "created_at", "updated_at", "context_tokens", "handoffs", "scope", "model", "effort", "agent", "tier", "pr_number", "pr_url", "deadline"]
+             "pending_message", "created_at", "updated_at", "context_tokens", "handoffs", "scope", "model", "effort", "agent", "tier", "pr_number", "pr_url", "deadline", "acceptance"]
 
 # columns added after the first release: (name, DDL) applied with ALTER TABLE when missing
 MIGRATIONS = [("context_tokens", "INTEGER DEFAULT 0"), ("handoffs", "INTEGER DEFAULT 0"), ("scope", "TEXT DEFAULT '[]'"),
@@ -67,6 +77,120 @@ RUN_MIGRATIONS = [("model", "TEXT DEFAULT ''")]
 # link_group: inbox items the user linked as related or duplicate share a group id (the group's smallest
 # item id); 0 = not linked
 INBOX_MIGRATIONS = [("link_group", "INTEGER DEFAULT 0")]
+
+EVENT_COLUMNS = [("v", "INTEGER DEFAULT 0"), ("goal_id", "TEXT DEFAULT ''"), ("plan_id", "TEXT DEFAULT ''"),
+                 ("session_id", "TEXT DEFAULT ''"), ("run_id", "INTEGER DEFAULT 0"),
+                 ("prev_state", "TEXT DEFAULT ''"), ("new_state", "TEXT DEFAULT ''"),
+                 ("actor", "TEXT DEFAULT 'system'"), ("reason", "TEXT DEFAULT ''"),
+                 ("commit_sha", "TEXT DEFAULT ''"), ("op_id", "TEXT DEFAULT ''")]
+
+
+def _add_missing_columns(con: sqlite3.Connection, table: str, cols: list[tuple[str, str]]) -> None:
+    have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+    for col, ddl in cols:
+        if col not in have:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+
+def _db_migration_1(con: sqlite3.Connection) -> None:
+    """0.1/0.2 -> 1: the columns earlier releases added ad hoc, each only if it is missing."""
+    _add_missing_columns(con, "tasks", MIGRATIONS)
+    _add_missing_columns(con, "plans", PLAN_MIGRATIONS)
+    _add_missing_columns(con, "runs", RUN_MIGRATIONS)
+    _add_missing_columns(con, "inbox", INBOX_MIGRATIONS)
+
+
+def _has_json1(con: sqlite3.Connection) -> bool:
+    try:
+        return con.execute("SELECT json_extract('{\"a\": 1}', '$.a')").fetchone()[0] == 1
+    except sqlite3.OperationalError:
+        return False
+
+
+def _db_migration_2(con: sqlite3.Connection) -> None:
+    """1 -> 2: events become structured (T2 design, section 6) and append-only."""
+    _add_missing_columns(con, "events", EVENT_COLUMNS)
+    # one-off backfill, before the triggers exist (skipped if this SQLite lacks JSON functions)
+    if _has_json1(con):
+        con.execute("UPDATE events SET prev_state = COALESCE(json_extract(data, '$.from'), ''), "
+                    "new_state = COALESCE(json_extract(data, '$.to'), ''), "
+                    "reason = 'recorded before events were structured' "
+                    "WHERE type = 'status' AND v = 0 AND json_valid(data)")
+    con.execute("UPDATE events SET plan_id = COALESCE((SELECT plan_id FROM tasks WHERE tasks.id = events.task_id), '') "
+                "WHERE v = 0")
+    con.execute("CREATE INDEX IF NOT EXISTS events_op ON events(op_id, id)")
+    con.execute("CREATE INDEX IF NOT EXISTS events_ts ON events(ts)")
+    con.execute("CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events "
+                "BEGIN SELECT RAISE(ABORT, 'events are append-only'); END")
+    con.execute("CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events "
+                "BEGIN SELECT RAISE(ABORT, 'events are append-only'); END")
+
+
+def _db_migration_3(con: sqlite3.Connection) -> None:
+    """2 -> 3: tasks keep their acceptance checks (T14), as a JSON list in canonical form."""
+    _add_missing_columns(con, "tasks", [("acceptance", "TEXT DEFAULT '[]'")])
+
+
+# Entry n takes the database from version n to n + 1. Every step must be safe to re-run on a database that
+# already has its changes: a ``user_version`` of 1 may or may not have had migration 1 applied (see above).
+DB_MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None]]] = [
+    ("fold in the columns added ad hoc by 0.1 and 0.2", _db_migration_1),
+    ("structured, append-only events (actor, reason, previous and new state, correlation ids)", _db_migration_2),
+    ("tasks keep structured acceptance checks", _db_migration_3),
+]
+assert len(DB_MIGRATIONS) == DB_VERSION
+
+
+def too_new_db_message(where: str, value: int) -> str:
+    return (f"{where} is at database version {value}, but this Workgang understands version {DB_VERSION} at most. "
+            "Upgrade Workgang (pip install -U workgang) to work on this project.")
+
+
+def migrate_db(con: sqlite3.Connection) -> int:
+    """Bring ``con``'s layout up to :data:`DB_VERSION` and record it in ``user_version``.
+
+    The caller holds the transaction (``BEGIN IMMEDIATE``), so the steps and the new version commit together.
+    Returns the version the database was at. Raises :class:`SchemaError` if it is newer than this Workgang.
+    """
+    start = int(con.execute("PRAGMA user_version").fetchone()[0])
+    if start > DB_VERSION:
+        raise SchemaError(too_new_db_message("state.db", start))
+    for stmt in SCHEMA.split(";"):
+        if stmt.strip():
+            con.execute(stmt)
+    # 0 and 1 are the same unversioned layout; migration 1 is idempotent, so run it for both
+    for _, step in DB_MIGRATIONS[0 if start <= 1 else start:]:
+        step(con)
+    con.execute(f"PRAGMA user_version = {DB_VERSION}")
+    return start
+
+
+def backup_dir_for(db_path: Path) -> Path:
+    """Where a pre-migration copy of ``db_path`` goes: the repository's git directory (never committed), or
+    beside the database when it is not inside a git repository."""
+    from .gitops import Git, GitError
+    db_path = Path(db_path).resolve()
+    repo = db_path.parent.parent if db_path.parent.name == ".workgang" else db_path.parent
+    try:
+        common = Git(repo).out("rev-parse", "--git-common-dir")
+    except (GitError, OSError):
+        return db_path.parent
+    base = Path(common) if Path(common).is_absolute() else (repo / common)
+    return base.resolve() / "workgang-backups"
+
+
+def backup_db(con: sqlite3.Connection, db_path: Path, version: int) -> Path:
+    """Copy the open database with SQLite's online backup (consistent under WAL, works on Windows)."""
+    root = backup_dir_for(db_path)
+    root.mkdir(parents=True, exist_ok=True)
+    stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    dest = root / f"state-v{version}-{stamp}.db"
+    out = sqlite3.connect(str(dest))
+    try:
+        con.backup(out)
+    finally:
+        out.close()
+    return dest
 
 
 def _row_to_task(r: sqlite3.Row) -> Task:
@@ -80,7 +204,7 @@ def _row_to_task(r: sqlite3.Row) -> Task:
         context_tokens=r["context_tokens"] or 0, handoffs=r["handoffs"] or 0,
         scope=json.loads(r["scope"] or "[]"), model=r["model"] or "", effort=r["effort"] or "",
         agent=r["agent"] or "", tier=r["tier"] or 0, pr_number=r["pr_number"] or 0, pr_url=r["pr_url"] or "",
-        deadline=r["deadline"] or "",
+        deadline=r["deadline"] or "", acceptance=json.loads(r["acceptance"] or "[]"),
     )
 
 
@@ -92,53 +216,127 @@ class Store:
         self.db.row_factory = sqlite3.Row
         if self.path != ":memory:":
             self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.executescript(SCHEMA)
-        have = {r["name"] for r in self.db.execute("PRAGMA table_info(tasks)")}
-        for col, ddl in MIGRATIONS:
-            if col not in have:
-                self.db.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
-        have = {r["name"] for r in self.db.execute("PRAGMA table_info(plans)")}
-        for col, ddl in PLAN_MIGRATIONS:
-            if col not in have:
-                self.db.execute(f"ALTER TABLE plans ADD COLUMN {col} {ddl}")
-        have = {r["name"] for r in self.db.execute("PRAGMA table_info(runs)")}
-        for col, ddl in RUN_MIGRATIONS:
-            if col not in have:
-                self.db.execute(f"ALTER TABLE runs ADD COLUMN {col} {ddl}")
-        have = {r["name"] for r in self.db.execute("PRAGMA table_info(inbox)")}
-        for col, ddl in INBOX_MIGRATIONS:
-            if col not in have:
-                self.db.execute(f"ALTER TABLE inbox ADD COLUMN {col} {ddl}")
+        self._tx_depth = 0
+        self.backup_path: Path | None = None   # set when opening migrated an existing database
+        self.migrated_from: int | None = None
+        self._open_migrate()
         self.listeners: list[Callable[[str, dict[str, Any]], None]] = []
+        # T12 sets this to redact.redact_secrets: applied to event data and reasons on write, best effort
+        self.redactor: Callable[[Any], Any] | None = None
+
+    def _open_migrate(self) -> None:
+        version = int(self.db.execute("PRAGMA user_version").fetchone()[0])
+        if version > DB_VERSION:
+            self.db.close()
+            raise SchemaError(too_new_db_message(self.path, version))
+        if version == DB_VERSION:
+            return
+        existing = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone()
+        if existing and self.path != ":memory:":
+            self.backup_path = backup_db(self.db, Path(self.path), version)
+        with self.transaction():
+            # another process may have migrated while this one waited for the write lock
+            if int(self.db.execute("PRAGMA user_version").fetchone()[0]) < DB_VERSION:
+                start = migrate_db(self.db)
+                self.migrated_from = start if existing else None
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """``BEGIN IMMEDIATE ... COMMIT`` (``ROLLBACK`` on any exception), holding the store lock. Nested calls
+        join the outer transaction."""
+        with self._lock:
+            if self._tx_depth:
+                self._tx_depth += 1
+                try:
+                    yield
+                finally:
+                    self._tx_depth -= 1
+                return
+            self.db.execute("BEGIN IMMEDIATE")
+            self._tx_depth = 1
+            try:
+                yield
+            except BaseException:
+                self._tx_depth = 0
+                self.db.execute("ROLLBACK")
+                raise
+            self._tx_depth = 0
+            self.db.execute("COMMIT")
 
     # ---- events -------------------------------------------------------------------------------
-    def emit(self, type_: str, data: dict[str, Any], task_id: str | None = None, persist: bool = True) -> None:
-        ts = time.time()
-        if persist:
-            with self._lock:
-                self.db.execute("INSERT INTO events(task_id,type,data,ts) VALUES(?,?,?,?)",
-                                (task_id, type_, json.dumps(data, default=str), ts))
-        payload = {"type": type_, "task_id": task_id, "data": data, "ts": ts}
+    # Events are append-only: nothing updates or deletes them (triggers in the database enforce it).
+    def _redact(self, value: Any) -> tuple[Any, bool]:
+        if self.redactor is None:
+            return value, False
+        try:
+            return self.redactor(value), False
+        except Exception:   # best effort: a redactor bug never blocks the write; the row says it was skipped
+            return value, True
+
+    def _insert_event(self, type_: str, data: dict[str, Any], task_id: str | None, ts: float, *,
+                      actor: str, reason: str, prev_state: str, new_state: str, commit_sha: str, op_id: str,
+                      session_id: str, run_id: int) -> tuple[int, dict[str, Any], str]:
+        if actor not in ACTORS:
+            raise ValueError(f"unknown event actor {actor!r} (one of {', '.join(ACTORS)})")
+        reason = " ".join(str(reason).split())[:REASON_MAX]
+        data, skipped = self._redact(data)
+        reason, skipped_r = self._redact(reason)
+        if skipped or skipped_r:
+            data = {**data, "redaction_skipped": True}
+        cur = self.db.execute(
+            "INSERT INTO events(task_id,type,data,ts,v,goal_id,plan_id,session_id,run_id,prev_state,new_state,actor,"
+            "reason,commit_sha,op_id) VALUES(?,?,?,?,?,"
+            "COALESCE((SELECT p.goal_id FROM tasks t JOIN plans p ON p.id = t.plan_id WHERE t.id = ?), ''),"
+            "COALESCE((SELECT plan_id FROM tasks WHERE id = ?), ''),"
+            "COALESCE(NULLIF(?, ''), (SELECT session_id FROM tasks WHERE id = ?), ''),?,?,?,?,?,?,?)",
+            (task_id, type_, json.dumps(data, default=str), ts, EVENT_V, task_id, task_id, session_id, task_id,
+             int(run_id or 0), prev_state, new_state, actor, reason, commit_sha, op_id))
+        return int(cur.lastrowid), data, reason
+
+    def _notify(self, type_: str, payload: dict[str, Any]) -> None:
         for fn in list(self.listeners):
             try:
                 fn(type_, payload)
             except Exception:  # listeners must never break the engine
                 pass
 
+    def emit(self, type_: str, data: dict[str, Any], task_id: str | None = None, persist: bool = True, *,
+             actor: str = "system", reason: str = "", prev_state: str = "", new_state: str = "",
+             commit_sha: str = "", op_id: str = "", session_id: str = "", run_id: int = 0) -> int | None:
+        """Record an event (unless ``persist`` is False: UI pushes) and tell the listeners. Returns its id."""
+        ts = time.time()
+        payload: dict[str, Any] = {"type": type_, "task_id": task_id, "data": data, "ts": ts}
+        event_id = None
+        if persist:
+            with self._lock:
+                event_id, stored, reason = self._insert_event(
+                    type_, data, task_id, ts, actor=actor, reason=reason, prev_state=prev_state,
+                    new_state=new_state, commit_sha=commit_sha, op_id=op_id, session_id=session_id, run_id=run_id)
+            payload.update(id=event_id, actor=actor, reason=reason)
+        self._notify(type_, payload)
+        return event_id
+
+    @staticmethod
+    def _event_dict(r: sqlite3.Row) -> dict[str, Any]:
+        return {"id": r["id"], "task_id": r["task_id"], "type": r["type"], "data": json.loads(r["data"]),
+                "ts": r["ts"], "v": r["v"], "goal_id": r["goal_id"], "plan_id": r["plan_id"],
+                "session_id": r["session_id"], "run_id": r["run_id"], "prev_state": r["prev_state"],
+                "new_state": r["new_state"], "actor": r["actor"], "reason": r["reason"],
+                "commit_sha": r["commit_sha"], "op_id": r["op_id"]}
+
     def events(self, task_id: str, after: int = 0, limit: int = 500) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.db.execute(
                 "SELECT * FROM (SELECT * FROM events WHERE task_id=? AND id>? ORDER BY id DESC LIMIT ?) ORDER BY id",
                 (task_id, after, limit)).fetchall()
-        return [{"id": r["id"], "type": r["type"], "data": json.loads(r["data"]), "ts": r["ts"]} for r in rows]
+        return [self._event_dict(r) for r in rows]
 
     def recent_events(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.db.execute(
                 "SELECT * FROM events WHERE type IN ('status','merged','inbox','error') ORDER BY id DESC LIMIT ?",
                 (limit,)).fetchall()
-        return [{"id": r["id"], "task_id": r["task_id"], "type": r["type"], "data": json.loads(r["data"]),
-                 "ts": r["ts"]} for r in rows]
+        return [self._event_dict(r) for r in rows]
 
     # ---- ids ----------------------------------------------------------------------------------
     def next_id(self, prefix: str) -> str:
@@ -198,8 +396,13 @@ class Store:
         vals = t.to_dict()
         vals["depends_on"] = json.dumps(t.depends_on)
         vals["scope"] = json.dumps(t.scope)
+        vals["acceptance"] = json.dumps(t.acceptance)
         vals["taken_over"] = int(t.taken_over)
-        with self._lock:
+        with self.transaction():
+            cur = self.db.execute("SELECT status FROM tasks WHERE id=?", (t.id,)).fetchone()
+            if cur is not None and cur["status"] != str(t.status):
+                # a status change must go through update_task, which records it as an event
+                raise ValueError(f"{t.id} exists as {cur['status']}; change its status with update_task")
             self.db.execute(f"INSERT OR REPLACE INTO tasks({','.join(TASK_COLS)}) VALUES({','.join('?' * len(TASK_COLS))})",
                             [vals[c] for c in TASK_COLS])
         self.emit("task", {"task": t.to_dict()}, task_id=t.id, persist=False)
@@ -218,36 +421,57 @@ class Store:
                 rows = self.db.execute("SELECT * FROM tasks ORDER BY created_at").fetchall()
         return [_row_to_task(r) for r in rows]
 
-    def update_task(self, task_id: str, **fields: Any) -> Task:
-        t = self.task(task_id)
-        if t is None:
-            raise KeyError(task_id)
+    def update_task(self, task_id: str, *, actor: str = "system", reason: str = "", code: str = "",
+                    commit_sha: str = "", **fields: Any) -> Task:
+        """Change a task's fields. A status change is checked against ``models.TRANSITIONS`` and recorded as a
+        ``status`` event (previous and new status, ``actor``, ``reason``, optional ``payload.code`` and
+        ``commit_sha``) in the same SQLite transaction as the change itself."""
         if "status" in fields:
-            new = Status(fields["status"])
-            check_transition(t.status, new)
-            fields["status"] = str(new)
+            fields["status"] = Status(fields["status"])
+        if actor not in ACTORS:
+            raise ValueError(f"unknown event actor {actor!r} (one of {', '.join(ACTORS)})")
         if "depends_on" in fields:
             fields["depends_on"] = json.dumps(fields["depends_on"])
         if "scope" in fields:
             fields["scope"] = json.dumps(list(fields["scope"] or []))
+        if "acceptance" in fields:
+            fields["acceptance"] = json.dumps(list(fields["acceptance"] or []))
         if "kind" in fields:
             fields["kind"] = str(Kind(fields["kind"]))
         if "taken_over" in fields:
             fields["taken_over"] = int(bool(fields["taken_over"]))
         fields["updated_at"] = time.time()
         cols = ",".join(f"{k}=?" for k in fields)
-        with self._lock:
+        status_payload: dict[str, Any] | None = None
+        with self.transaction():   # read, check, write and record under one write lock
+            t = self.task(task_id)
+            if t is None:
+                raise KeyError(task_id)
+            if "status" in fields:
+                check_transition(t.status, fields["status"])
+                fields["status"] = str(fields["status"])
             self.db.execute(f"UPDATE tasks SET {cols} WHERE id=?", [*fields.values(), task_id])
-        new_t = self.task(task_id)
-        assert new_t is not None
-        if "status" in fields and t.status != new_t.status:
-            self.emit("status", {"from": str(t.status), "to": str(new_t.status), "title": new_t.title},
-                      task_id=task_id)
+            new_t = self.task(task_id)
+            assert new_t is not None
+            if "status" in fields and t.status != new_t.status:
+                data: dict[str, Any] = {"from": str(t.status), "to": str(new_t.status), "title": new_t.title}
+                if code:
+                    data["code"] = code
+                ts = time.time()
+                event_id, data, reason = self._insert_event(
+                    "status", data, task_id, ts, actor=actor, reason=reason or "no reason given",
+                    prev_state=str(t.status), new_state=str(new_t.status), commit_sha=commit_sha, op_id="",
+                    session_id="", run_id=0)
+                status_payload = {"type": "status", "task_id": task_id, "data": data, "ts": ts, "id": event_id,
+                                  "actor": actor, "reason": reason}
+        if status_payload is not None:   # listeners hear about committed changes only
+            self._notify("status", status_payload)
         self.emit("task", {"task": new_t.to_dict()}, task_id=task_id, persist=False)
         return new_t
 
-    def set_status(self, task_id: str, status: Status, **extra: Any) -> Task:
-        return self.update_task(task_id, status=status, **extra)
+    def set_status(self, task_id: str, status: Status, *, actor: str = "system", reason: str = "",
+                   **extra: Any) -> Task:
+        return self.update_task(task_id, status=status, actor=actor, reason=reason, **extra)
 
     # ---- inbox --------------------------------------------------------------------------------
     def add_inbox(self, task_id: str, type_: InboxType, payload: dict[str, Any]) -> InboxItem:

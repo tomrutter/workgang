@@ -709,3 +709,142 @@ def test_wait_idle_waits_for_merges_of_finished_sessions(engine):
 
     statuses = run(go())
     assert statuses[a.id] == Status.DONE and statuses[b.id] == Status.DONE, statuses
+
+
+def test_every_status_change_records_one_event_with_actor_and_reason(engine):
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Walk", "build", "fake: write src/w.txt walk\nfake: commit add w")
+    heard = []
+    engine.store.listeners.append(lambda typ, payload: heard.append(payload) if typ == "status" else None)
+    assert engine.store.task(t.id).status == Status.BLOCKED
+
+    run(engine.wait_idle())
+
+    assert engine.store.task(t.id).status == Status.DONE
+    status = [e for e in engine.store.events(t.id) if e["type"] == "status"]
+    assert [(e["prev_state"], e["new_state"]) for e in status] == [
+        ("blocked", "ready"), ("ready", "running"), ("running", "merging"), ("merging", "done")]
+    assert [e["actor"] for e in status] == ["scheduler", "scheduler", "agent", "git"]
+    for e in status:
+        assert e["v"] == 1 and e["reason"] and e["reason"] != "no reason given"
+        assert (e["data"]["from"], e["data"]["to"]) == (e["prev_state"], e["new_state"])
+        assert e["plan_id"] == p.id and e["goal_id"] == p.goal_id
+    assert "landed on main" in status[-1]["reason"]
+    # listeners heard exactly the recorded changes, with the same ids
+    assert [h["id"] for h in heard if h["task_id"] == t.id] == [e["id"] for e in status]
+
+
+def _gate_script(engine, repo, tmp_path, body):
+    """Make the merge gate run a Python script (``body`` sees REPO, MARK and a ``git`` helper)."""
+    import sys
+    script = tmp_path / "gate_hook.py"
+    script.write_text(
+        "import pathlib, subprocess\n"
+        f"REPO = pathlib.Path({str(repo)!r})\n"
+        f"MARK = pathlib.Path({str(tmp_path / 'gate_runs')!r})\n"
+        "def git(*a, cwd=REPO):\n"
+        "    subprocess.run(['git', *a], cwd=cwd, check=True, capture_output=True)\n"
+        "runs = int(MARK.read_text()) if MARK.exists() else 0\n"
+        "MARK.write_text(str(runs + 1))\n" + body, newline="\n")
+    engine.config.data["gate"]["commands"] = [f'"{sys.executable}" "{script}"']
+    return tmp_path / "gate_runs"
+
+
+_MOVE_MAIN = ("(REPO / f'outside{runs}.txt').write_text('x')\n"
+              "git('add', f'outside{runs}.txt')\n"
+              "git('commit', '-m', f'outside commit {runs}')\n")
+
+
+def test_main_moving_during_the_gate_revalidates_before_landing(engine, repo, tmp_path):
+    marks = _gate_script(engine, repo, tmp_path, "if runs == 0:\n" + "".join(
+        "    " + line + "\n" for line in _MOVE_MAIN.splitlines()))
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f")
+    start = git(repo, "rev-parse", "main")
+
+    run(engine.wait_idle())
+
+    task = engine.store.task(t.id)
+    assert task.status == Status.DONE and task.fix_attempts == 0
+    assert marks.read_text() == "2"                     # validated twice: once per main
+    moved = [e for e in engine.store.events(t.id) if e["type"] == "merge_op"]
+    assert len(moved) == 1 and moved[0]["data"]["code"] == "main_moved"
+    assert moved[0]["data"]["expected_old"] == start and moved[0]["actor"] == "git"
+    stale = moved[0]["data"]["candidate"]
+    outside = git(repo, "log", "--format=%H", "--grep", "outside commit 0", "main")
+    # the stale candidate (validated on the old main) never landed; the re-validated one did, on top of
+    # the outside commit
+    assert not engine.git.is_ancestor(stale, "main")
+    landed = next(e for e in engine.store.events(t.id) if e["type"] == "merged")["commit_sha"]
+    assert engine.git.is_ancestor(outside, landed) and git(repo, "rev-parse", "main") != stale
+    assert git(repo, "rev-parse", f"workgang/pre-{t.id}") == outside   # rollback point = the new main
+    assert (repo / "src" / "f.txt").read_text().strip() == "feature"
+    assert (repo / "outside0.txt").exists()
+    assert git(repo, "status", "--porcelain") == ""
+    assert not any(i.task_id == t.id and i.open for i in engine.store.inbox())
+
+
+def test_main_that_keeps_moving_asks_the_user_without_using_fix_attempts(engine, repo, tmp_path):
+    from workgang.engine import MAX_MAIN_MOVES
+    marks = _gate_script(engine, repo, tmp_path, _MOVE_MAIN)
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f")
+
+    run(engine.wait_idle())
+
+    task = engine.store.task(t.id)
+    assert task.status == Status.ERROR and task.fix_attempts == 0
+    assert int(marks.read_text()) == MAX_MAIN_MOVES + 1
+    assert len([e for e in engine.store.events(t.id) if e["type"] == "merge_op"]) == MAX_MAIN_MOVES
+    assert any(i.task_id == t.id and i.payload.get("kind") == "main_moved" for i in engine.store.inbox())
+    assert not (repo / "src" / "f.txt").exists()
+    assert f"workgang/pre-{t.id}" not in git(repo, "tag")
+    assert engine.git.worktree_exists(t.id)
+
+
+def test_lands_the_validated_commit_not_a_later_branch_tip(engine, repo, tmp_path):
+    # a commit lands on the task branch while the gate runs (as a take-over could): it is validated too
+    _gate_script(engine, repo, tmp_path,
+                 "if runs == 0:\n"
+                 "    import os\n"
+                 "    (pathlib.Path(os.getcwd()) / 'late.txt').write_text('late')\n"
+                 "    git('add', 'late.txt', cwd=os.getcwd())\n"
+                 "    git('commit', '-m', 'late commit', cwd=os.getcwd())\n")
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f")
+
+    run(engine.wait_idle())
+
+    assert engine.store.task(t.id).status == Status.DONE
+    assert (tmp_path / "gate_runs").read_text() == "2"
+    moved = [e["data"]["code"] for e in engine.store.events(t.id) if e["type"] == "merge_op"]
+    assert moved == ["branch_moved"]
+    assert (repo / "late.txt").exists()
+
+
+def test_landing_keeps_uncommitted_edits_in_the_primary_checkout(engine, repo):
+    p = plan_of(engine)
+    clash = engine.create_task(p.id, "Clash", "build", "fake: write README.md changed\nfake: commit edit readme")
+    (repo / "README.md").write_text("my unsaved edit\n")
+    (repo / "notes.txt").write_text("untracked notes\n")
+    before = git(repo, "rev-parse", "main")
+
+    run(engine.wait_idle())
+
+    task = engine.store.task(clash.id)
+    assert task.status == Status.ERROR and task.fix_attempts == 0
+    item = next(i for i in engine.store.inbox() if i.task_id == clash.id)
+    assert item.payload["kind"] == "checkout" and item.payload["files"] == ["README.md"]
+    assert (repo / "README.md").read_text() == "my unsaved edit\n"     # nothing was overwritten
+    assert git(repo, "rev-parse", "main") == before
+    assert f"workgang/pre-{clash.id}" not in git(repo, "tag")
+
+    # an edit to a file the landing does not touch survives it
+    (repo / "README.md").write_text("hello\n")
+    ok = engine.create_task(p.id, "Other", "build", "fake: write src/o.txt other\nfake: commit add o")
+    (repo / "README.md").write_text("still mine\n")
+    run(engine.wait_idle())
+    assert engine.store.task(ok.id).status == Status.DONE
+    assert (repo / "src" / "o.txt").read_text().strip() == "other"
+    assert (repo / "README.md").read_text() == "still mine\n"
+    assert (repo / "notes.txt").exists()

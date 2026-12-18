@@ -77,7 +77,8 @@ gate runs the project's checks after rebasing onto main. Run the tests yourself 
 complete_task.""",
     Kind.PLAN: """Break the goal or plan into a DAG of small tasks (ideally each under ~2 hours of work).
 Each task needs a kind: build, grill (interview the user), review (a doc for the user to approve) or
-external (waiting on outside data). Give each one acceptance criteria and its dependencies. Put
+external (waiting on outside data). Give each one acceptance criteria and its dependencies, and give each
+build task at least one `acceptance` check of kind `command` (the command that proves it is done). Put
 grill/review tasks early, where decisions unblock building. If the project has no tests, add an early
 build task that sets up a test harness, because merges are gated on tests.
 Give each build task a `scope`: glob patterns of the paths it may change (e.g. `packages/api/**`,

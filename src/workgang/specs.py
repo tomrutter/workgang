@@ -24,12 +24,21 @@ from typing import Any
 
 import yaml
 
-from .models import Goal, Kind, Plan, Task
+from .models import (  # noqa: F401  (acceptance helpers are re-exported for callers of specs)
+    ACCEPTANCE_KINDS,
+    Goal,
+    Kind,
+    Plan,
+    Task,
+    acceptance_warnings,
+    check_version,
+    normalise_acceptance,
+)
 from .scopes import normalise_patterns
 
 # The .workgang/ file format this Workgang writes and understands. Bump it only together with a new
-# migration in upgrade.MIGRATIONS (see docs/compatibility.md).
-SCHEMA_VERSION = 1
+# migration in upgrade.MIGRATIONS (see docs/compatibility.md). 2: task files may carry ``acceptance:`` (T14).
+SCHEMA_VERSION = 2
 
 FM = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n?(.*)\Z", re.S)
 OUTCOME_HDR = "\n## Outcome\n"
@@ -103,6 +112,21 @@ def deadline_ts(text: str) -> float | None:
         return None
 
 
+def acceptance_front_matter(checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Checks as written to a task file: canonical key order, empty description and command left out."""
+    out = []
+    for c in checks:
+        item: dict[str, Any] = {"id": c["id"]}
+        if c.get("description"):
+            item["description"] = c["description"]
+        item["kind"] = c["kind"]
+        if c.get("command"):
+            item["command"] = c["command"]
+        item["required"] = bool(c["required"])
+        out.append(item)
+    return out
+
+
 def parse(text: str) -> tuple[dict[str, Any], str]:
     m = FM.match(text)
     if not m:
@@ -163,6 +187,8 @@ def write_task(repo: Path, t: Task) -> Path:
     for k in ("model", "effort", "agent", "deadline"):
         if getattr(t, k):
             meta[k] = getattr(t, k)
+    if t.acceptance:
+        meta["acceptance"] = acceptance_front_matter(t.acceptance)
     body = t.body.strip()
     if t.outcome:
         body += f"\n{OUTCOME_HDR}\n{t.outcome.strip()}\n"
@@ -210,6 +236,11 @@ def load_all(repo: Path) -> tuple[list[Goal], list[Plan], list[Task]]:
             deadline = normalise_deadline(meta.get("deadline"))
         except ValueError:
             deadline = str(meta.get("deadline"))  # kept as written; the scheduler ignores it, sync warns
+        try:
+            acceptance = normalise_acceptance(meta.get("acceptance"))
+        except ValueError as e:
+            where = f.relative_to(repo).as_posix() if f.is_relative_to(repo) else str(f)
+            raise ValueError(f"{where}: {e}") from None
         deps = meta.get("depends_on") or []
         if isinstance(deps, str):
             deps = [d.strip() for d in deps.split(",") if d.strip()]
@@ -219,7 +250,8 @@ def load_all(repo: Path) -> tuple[list[Goal], list[Plan], list[Task]]:
                           estimate=float(meta.get("estimate", 1.0) or 1.0), outcome=outcome,
                           scope=normalise_patterns(meta.get("scope")),
                           model=str(meta.get("model") or ""), effort=str(meta.get("effort") or ""),
-                          agent=str(meta.get("agent") or ""), deadline=deadline))
+                          agent=str(meta.get("agent") or ""), deadline=deadline,
+                          acceptance=acceptance))
     return goals, plans, tasks
 
 

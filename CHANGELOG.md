@@ -4,6 +4,19 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- Structured acceptance checks. A task's front matter can list `acceptance:` checks, each with an `id`, `kind` (`command`, `human`, or advisory `review`), `command`, `description` and `required`. They round-trip through task files, `POST`/`PATCH /api/tasks`, the MCP `create_task`/`edit_task` tools and planner proposals. Invalid checks are refused with a message naming the check; a build task without a command check is accepted with a warning (`acceptance_warnings`). Running the checks in the merge gate comes later. See [Concepts](https://tomrutter.github.io/workgang/concepts/#acceptance-checks).
+
+### Changed
+
+- **`.workgang/` schema 2.** Task files may now carry `acceptance:`, so Workgang writes `schema: 2` (and `schema = 2` in `config.toml`). Run `workgang upgrade` on a 0.2.0 project; only the schema markers change. Workgang 0.2.0 refuses schema 2 files rather than dropping the checks. `state.db` moves to `user_version` 3 (a new `acceptance` column), upgraded automatically when it opens.
+
+- Every task status change is recorded as a structured event in the same database transaction as the change: previous and new status, who caused it (`user`, `scheduler`, `agent`, `backend`, `git`, `ci` or `system`) and a one-line reason, plus the plan, goal and session. Events are append-only; the database refuses to change or delete them.
+- `.workgang/state.db` now has its own version (`user_version` 2), separate from the `.workgang/` file schema. Workgang upgrades an older database in place when it opens it, after backing it up to `.git/workgang-backups/`. Older Workgang releases cannot open an upgraded database. See [Compatibility and upgrades](https://tomrutter.github.io/workgang/compatibility/#the-statedb-version).
+- The merge gate lands exactly the commit it validated, with a compare-and-swap on `refs/heads/main` (`git update-ref` with the expected old value) instead of `git merge --ff-only <branch>`, which landed whatever the branch pointed at by then. If main moves while the gate runs (or a commit lands on the task branch), nothing lands: Workgang records why (a `merge_op` event with code `main_moved` or `branch_moved`) and rebases and re-runs the gate against the new main, without using a fix attempt. After 5 re-validations in a row it stops and asks you in the inbox. The primary checkout is brought forward with `git read-tree -m -u`, so uncommitted edits to other files are kept; if you have uncommitted edits to a file the task changes, nothing lands and the inbox asks you to commit or stash them (before, the fast-forward refused and the task went to error).
+- With `git.land = "pr"`, Workgang pushes the validated commit with an explicit lease (the SHA it last pushed, or what the remote had), so a push by someone else to the task's branch is no longer overwritten: the task goes to error and the inbox says so. Updating local main after a pull request merges is a compare-and-swap too, and keeps your uncommitted edits.
+
 ### Security
 
 - The web server refuses requests a web page in your browser could forge. Without a token, any page could send state-changing requests to `127.0.0.1:8765`: the server parsed bodies as JSON whatever their content type, so a `text/plain` POST, which needs no CORS preflight, went through. Now every request other than `GET`/`HEAD`/`OPTIONS`, and every WebSocket connection, is refused with a 403 when its `Origin` is another site, and requests with a body must send `Content-Type: application/json`. The `Host` header must be `localhost`, an IP address, the bind host or a name in the new `server.allowed_hosts`, which blocks DNS rebinding. **If you reach Workgang by a host name (for example a Tailscale MagicDNS name), add it to `server.allowed_hosts`.** See [Configuration](https://tomrutter.github.io/workgang/configuration/#the-web-server).

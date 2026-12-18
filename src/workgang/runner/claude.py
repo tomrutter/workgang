@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 from .. import auth, permissions
+from ..models import ACCEPTANCE_SCHEMA
 from ..questions import ask_user_question_result, format_answers, normalise
 from .base import NOTE_KINDS, AskLive, Bridge, Mailbox, RunContext, RunResult, _never, format_mail
 
@@ -85,7 +86,9 @@ def build_tools(bridge: Bridge, ask_live: AskLive = _never, role: str = "task"):
             "key": {"type": "string", "description": "Short local key, e.g. 'a'; used in depends_on"},
             "title": {"type": "string"},
             "kind": {"type": "string", "enum": ["build", "grill", "review", "external"]},
-            "description": {"type": "string", "description": "Markdown, including acceptance criteria"},
+            "description": {"type": "string", "description": "Markdown: the work and its narrative acceptance "
+                                                             "criteria"},
+            "acceptance": ACCEPTANCE_SCHEMA,
             "depends_on": {"type": "array", "items": {"type": "string"},
                            "description": "Keys of proposed tasks or ids of existing tasks"},
             "estimate": {"type": "number", "description": "Relative size, 1 = typical"},
