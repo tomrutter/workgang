@@ -1,3 +1,6 @@
+import json
+import time
+
 import pytest
 
 httpx = pytest.importorskip("httpx")
@@ -181,3 +184,176 @@ def test_grants_list_and_revoke(engine):
         assert out["grant"]["state"] == "revoked"
         assert c.get("/api/grants").json() == [] and len(c.get("/api/grants?all=1").json()) == 1
         assert c.post("/api/grants/999/revoke", json={}).status_code == 404
+
+
+def test_revoking_a_grant_reaches_a_running_session_at_its_next_tool_call(engine):
+    """T32: a grant revoked from the Permissions page (the HTTP API) while a session runs stops matching at
+    that session's next tool call; the call before it ran on the grant."""
+    import asyncio
+
+    from conftest import run
+
+    from workgang.models import Status
+    g = engine.grant_permission(pattern="Bash(make clean*)", scope="project", by="Tom")
+    p = engine.create_plan(engine.create_goal("G", "", auto_plan=False).id, "P", "", with_planner=False)
+    t = engine.create_task(p.id, "Clean twice", "build",
+                           "fake: permission make clean\nfake: sleep 1.5\nfake: permission make clean -q")
+    transport = httpx.ASGITransport(app=create_app(engine, start_engine=False))
+
+    async def go():
+        idle = asyncio.create_task(engine.wait_idle())
+        for _ in range(500):                                   # the first call ran on the grant
+            if engine.store.grant(g.id).uses:
+                break
+            await asyncio.sleep(0.01)
+        assert engine.store.grant(g.id).uses == 1 and engine.store.task(t.id).status == Status.RUNNING
+        async with httpx.AsyncClient(transport=transport, base_url=LOCAL) as c:
+            active = (await c.get("/api/grants", params={"task": t.id})).json()
+            assert [x["id"] for x in active] == [g.id] and active[0]["uses"] == 1
+            r = await c.post(f"/api/grants/{g.id}/revoke", json={"reason": "no more cleaning", "by": "Tom"})
+            assert r.status_code == 200 and r.json()["grant"]["state"] == "revoked"
+            assert (await c.get("/api/grants")).json() == []
+            (row,) = (await c.get("/api/grants", params={"all": "1"})).json()
+            assert row["state"] == "revoked" and row["revoked_by"] == "Tom" and row["uses"] == 1
+        await idle
+
+    run(go())
+    assert engine.store.task(t.id).status == Status.NEEDS_INPUT   # the next call has to ask again
+    assert engine.store.grant(g.id).uses == 1
+    (item,) = [i for i in engine.store.inbox(task_id=t.id) if i.type == "permission"]
+    assert "make clean -q" in json.dumps(item.payload)
+
+
+def test_cli_grants_lists_filters_and_revokes(engine, capsys):
+    from workgang import cli
+    p = engine.create_plan(engine.create_goal("G", "", auto_plan=False).id, "P", "", with_planner=False)
+    t = engine.create_task(p.id, "Wait", "external")
+    other = engine.create_task(p.id, "Other", "external")
+    proj = engine.grant_permission(pattern="Bash(make clean*)", scope="project", kind="external", by="Tom",
+                                   expires_at=time.time() + 3600)
+    mine = engine.grant_permission(pattern="Bash(npm test*)", scope="task", scope_ref=t.id, by="Ann")
+    repo = str(engine.repo)
+    cli.main(["grants", "--repo", repo])
+    out = capsys.readouterr().out
+    assert f"#{proj.id}" in out and "Bash(make clean*)" in out and "[project (external tasks)]" in out
+    assert "granted by Tom" in out and "expires " in out and f"[task {t.id}]" in out and "no expiry" in out
+    cli.main(["grants", "--repo", repo, "--task", other.id, "--json"])
+    assert [g["id"] for g in json.loads(capsys.readouterr().out)] == [proj.id]
+    cli.main(["grants", "revoke", str(mine.id), "--repo", repo, "--reason", "done"])
+    assert f"revoked grant #{mine.id}" in capsys.readouterr().out
+    cli.main(["grants", "--repo", repo, "--revoke", str(proj.id)])
+    capsys.readouterr()
+    assert engine.list_grants() == []                          # the other engine sees it at once
+    cli.main(["grants", "--repo", repo])
+    assert "No active grants" in capsys.readouterr().out
+    cli.main(["grants", "--repo", repo, "--all", "--json"])
+    rows = json.loads(capsys.readouterr().out)
+    assert {g["id"]: g["state"] for g in rows} == {proj.id: "revoked", mine.id: "revoked"}
+    cli.main(["grants", "--repo", repo, "--all"])
+    assert "revoked by " in capsys.readouterr().out
+    for argv in (["grants", "revoke", "999"], ["grants", "--task", "T999"], ["grants", "revoke"], ["grants", "7"]):
+        with pytest.raises(SystemExit):
+            cli.main([*argv, "--repo", repo])
+
+
+# ---- acceptance status in the API, the CLI and MCP (T17) ---------------------------------------------
+CHECKS_T17 = [
+    {"id": "unit", "command": "python -c \"print('all good')\""},
+    {"id": "lint", "command": "python -c \"import sys; print('boom'); sys.exit(3)\"", "required": False},
+    {"id": "looks", "kind": "human", "description": "Looks right"},
+    {"id": "style", "kind": "review", "description": "Reads well"},
+]
+
+
+def _checked_task(engine):
+    from conftest import run
+    g = engine.create_goal("G", "", auto_plan=False)
+    p = engine.create_plan(g.id, "P", "", with_planner=False)
+    t = engine.create_task(p.id, "Build", "build", "fake: write src/x.txt x\nfake: commit x", acceptance=CHECKS_T17)
+    plain = engine.create_task(p.id, "No checks", "external")
+    run(engine.wait_idle())   # gate runs the command checks, then waits on the human one
+    return t, plain
+
+
+def test_task_detail_and_board_show_acceptance_evidence_and_waivers(engine):
+    t, plain = _checked_task(engine)
+    with TestClient(create_app(engine, start_engine=False), base_url=LOCAL) as c:
+        acc = c.get(f"/api/tasks/{t.id}").json()["acceptance"]
+        by = {x["id"]: x for x in acc["checks"]}
+        assert [x["id"] for x in acc["checks"]] == ["unit", "lint", "looks", "style"]
+        assert by["unit"]["state"] == "passed" and by["unit"]["outcome"] == "passed"
+        ev = by["unit"]["evidence"]
+        assert ev["sha"] == acc["head"] and ev["exit_code"] == 0 and "all good" in ev["output"] and not ev["stale"]
+        assert ev["log_path"].startswith(f".workgang/evidence/{t.id}/") and ev["finished_at"]
+        assert by["lint"]["state"] == "failed" and by["lint"]["evidence"]["exit_code"] == 3 and not by["lint"]["required"]
+        assert by["looks"]["state"] == "awaiting_human" and by["looks"]["outcome"] == "pending"
+        (item,) = [i for i in engine.store.inbox(task_id=t.id) if i.type == "check"]
+        assert by["looks"]["inbox_id"] == item.id
+        assert by["style"]["outcome"] == "advisory" and by["style"]["evidence"] is None
+        assert acc["summary"] == {"state": "pending", "total": 4, "required": 2, "required_ok": 1, "passed": 1,
+                                  "failed": 1, "waived": 0, "pending": 1, "advisory": 1, "awaiting_human": 1}
+        # the full log, and nothing outside the evidence folder
+        log = c.get(f"/api/tasks/{t.id}/evidence/{by['lint']['evidence']['id']}/log")
+        assert log.status_code == 200 and "boom" in log.text
+        assert c.get(f"/api/tasks/{t.id}/evidence/9999/log").status_code == 404
+        assert c.get(f"/api/tasks/{plain.id}/evidence/{ev['id']}/log").status_code == 404   # another task's row
+        tasks = {x["id"]: x for x in c.get("/api/state").json()["tasks"]}
+        assert tasks[t.id]["acceptance_summary"]["state"] == "pending"
+        assert "acceptance_summary" not in tasks[plain.id]
+        assert c.get(f"/api/tasks/{plain.id}").json()["acceptance"]["checks"] == []
+        # a waiver shows who and why, and the badge turns green
+        r = c.post(f"/api/tasks/{t.id}/checks/looks/waive", json={"reason": "eyeballed it", "by": "Tom"})
+        assert r.status_code == 200
+        looks = {x["id"]: x for x in r.json()["report"]["checks"]}["looks"]
+        assert looks["state"] == "waived" and looks["waiver"]["by"] == "Tom"
+        assert looks["waiver"]["reason"] == "eyeballed it" and looks["waiver"]["at"]
+        assert c.get("/api/state").json()["tasks"][0]["acceptance_summary"]["state"] == "passed"
+
+
+def test_a_new_commit_makes_command_evidence_stale(engine):
+    from conftest import git
+    t, _ = _checked_task(engine)
+    wt = engine.git.worktree_path(t.id)
+    (wt / "later.txt").write_text("later\n")
+    git(wt, "add", "-A")
+    git(wt, "commit", "-m", "later")
+    with TestClient(create_app(engine, start_engine=False), base_url=LOCAL) as c:
+        acc = c.get(f"/api/tasks/{t.id}").json()["acceptance"]
+    unit = {x["id"]: x for x in acc["checks"]}["unit"]
+    assert unit["state"] == "stale" and unit["outcome"] == "pending"
+    assert unit["evidence"]["stale"] and unit["evidence"]["sha"] != acc["head"] and unit["stale_runs"] == 1
+
+
+def test_cli_checks_show_and_status_print_acceptance(engine, capsys):
+    import json
+
+    from conftest import run
+
+    from workgang import cli
+    t, _ = _checked_task(engine)
+    run(engine.waive_check(t.id, "looks", "eyeballed it", by="Tom"))
+    repo = str(engine.repo)
+    cli.main(["checks", t.id, "--repo", repo])
+    out = capsys.readouterr().out
+    assert "unit" in out and "passed" in out and "exit 0" in out and f".workgang/evidence/{t.id}/" in out
+    assert "lint" in out and "exit 3" in out and "| boom" in out          # a failing check's output tail
+    assert "waived by Tom" in out and "eyeballed it" in out and "advisory" in out
+    cli.main(["show", t.id, "--repo", repo])
+    out = capsys.readouterr().out
+    assert out.startswith(f"{t.id} Build") and "Acceptance (" in out
+    cli.main(["checks", t.id, "--repo", repo, "--json"])
+    doc = json.loads(capsys.readouterr().out)
+    assert {x["id"]: x["state"] for x in doc["checks"]}["looks"] == "waived"
+    cli.main(["status", "--repo", repo])
+    assert "checks: " in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        cli.main(["checks", "T999", "--repo", repo])
+
+
+def test_mcp_get_task_includes_acceptance(engine):
+    from workgang.mcp_server import Project, Server
+    t, _ = _checked_task(engine)
+    res = Server(Project(engine.repo)).call_tool("get_task", {"task_id": t.id})
+    import json
+    doc = json.loads(res["content"][0]["text"])
+    assert {x["id"]: x["state"] for x in doc["acceptance"]["checks"]}["looks"] == "awaiting_human"

@@ -225,3 +225,116 @@ def is_stale(row: dict[str, Any], head: str, version: str | None = None) -> bool
     """Whether an evidence row no longer speaks for the branch at ``head`` (and the check at ``version``)."""
     return row["sha"] != head or (version is not None and row["check_version"] != version)
 
+
+
+# ---- display (T17): one view of a task's checks for the API, the UI, the CLI and MCP ---------------------------
+OUTPUT_TAIL = 4_000        # characters of output shown per check (the full inline tail and the log stay reachable)
+FAILED_STATES = (FAILED, TIMED_OUT, ERROR)
+_BY = re.compile(r"^(?:waived|confirmed|failed) by (?P<by>.*?)(?:: (?P<why>.*))?$", re.DOTALL)
+
+
+def _by_and_why(text: str) -> tuple[str, str]:
+    """Who and why from a person's row (``record_human``/``record_waiver`` write ``"<word> by <who>: <text>"``)."""
+    m = _BY.match((text or "").strip())
+    return (m.group("by").strip(), (m.group("why") or "").strip()) if m else ("", (text or "").strip())
+
+
+def _evidence_view(row: dict[str, Any], *, stale: bool) -> dict[str, Any]:
+    started, finished = row.get("started_at"), row.get("finished_at")
+    out = row.get("output") or ""
+    view = {"id": row["id"], "status": row["status"], "sha": row["sha"], "exit_code": row["exit_code"],
+            "started_at": started, "finished_at": finished,
+            "duration_s": round(finished - started, 3) if started is not None and finished is not None else None,
+            "op_id": row.get("op_id", ""), "session_id": row.get("session_id", ""), "command": row.get("command", ""),
+            "output": out[-OUTPUT_TAIL:], "output_truncated": bool(row.get("output_truncated")) or len(out) > OUTPUT_TAIL,
+            "log_path": row.get("log_path", ""), "log_bytes": row.get("log_bytes", 0), "stale": stale,
+            "by": ""}
+    if row["kind"] != "command":   # a person's verdict
+        view["by"], view["note"] = _by_and_why(out)
+    return view
+
+
+def outcome(state: str, kind: str) -> str:
+    """The coarse word for a check's state: passed, failed, waived, pending, or advisory (review checks)."""
+    if kind == "review":
+        return "advisory"
+    if state in FAILED_STATES:
+        return "failed"
+    return state if state in (PASSED, WAIVED) else "pending"
+
+
+def report(store: Any, task: Any, head: str, open_items: Any = ()) -> dict[str, Any]:
+    """Each check of ``task`` with its state (:func:`status`), the evidence behind it (tested SHA, exit code, times,
+    output tail, log path; for a ``stale`` check the latest older row, marked ``stale``), its waiver (who, why,
+    when) and, for a human check the merge is waiting on, the open ``check`` inbox item (``state`` then reads
+    ``awaiting_human``). ``summary`` gives the counts behind the board badge."""
+    by_id = {r["id"]: r for r in store.evidence(task.id)}
+    asking = {i.payload.get("check_id"): i.id for i in open_items
+              if str(getattr(i, "type", "")) == "check" and getattr(i, "open", True)}
+    checks = []
+    for check, s in zip(task.acceptance or [], status(store, task, head)):
+        row = by_id.get(s["evidence_id"]) if s["evidence_id"] else None
+        ev = _evidence_view(row, stale=False) if row else None
+        if ev is None:
+            older = [by_id[i] for i in s["stale_ids"] if i in by_id and by_id[i]["status"] != WAIVED]
+            ev = _evidence_view(older[-1], stale=True) if older else None
+        waiver = None
+        if s["waiver_id"] and s["waiver_id"] in by_id:
+            w = by_id[s["waiver_id"]]
+            who, why = _by_and_why(w.get("output") or "")
+            waiver = {"id": w["id"], "by": who, "reason": why, "at": w.get("created_at") or w.get("finished_at"),
+                      "sha": w["sha"]}
+        state = s["state"]
+        item = asking.get(check["id"])
+        if check["kind"] == "human" and item and state not in (PASSED, WAIVED):
+            state = "awaiting_human"
+        checks.append({"id": check["id"], "kind": check["kind"], "required": bool(check.get("required", True)),
+                       "description": check.get("description", ""), "command": check.get("command", ""),
+                       "version": s["version"], "state": state, "outcome": outcome(state, check["kind"]),
+                       "evidence": ev, "waiver": waiver, "inbox_id": item, "stale_runs": len(s["stale_ids"])})
+    return {"head": head, "checks": checks, "summary": summary(checks)}
+
+
+def summary(checks: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Counts for a badge: ``state`` is ``failed`` if a required check fails, ``pending`` while a required one has
+    no passing evidence (``awaiting_human`` counts the human checks the merge waits on), else ``passed``. ``None``
+    for a task without checks."""
+    if not checks:
+        return None
+    counts = {k: 0 for k in ("passed", "failed", "waived", "pending", "advisory")}
+    for c in checks:
+        counts[c["outcome"]] += 1
+    req = [c for c in checks if c["required"] and c["kind"] != "review"]
+    if any(c["outcome"] == "failed" for c in req):
+        state = "failed"
+    elif any(c["outcome"] == "pending" for c in req):
+        state = "pending"
+    else:
+        state = "passed"
+    return {"state": state, "total": len(checks), "required": len(req), **counts,
+            "awaiting_human": sum(c["state"] == "awaiting_human" for c in checks),
+            "required_ok": sum(c["outcome"] in (PASSED, WAIVED) for c in req)}
+
+
+def task_report(engine: Any, task: Any) -> dict[str, Any]:
+    """:func:`report` for a task of a running ``Engine``: evidence against ``Engine.evidence_head``, open items."""
+    return report(engine.store, task, engine.evidence_head(task.id), engine.store.inbox(task_id=task.id))
+
+
+def add_summaries(engine: Any, snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Give each task with checks in an ``Engine.snapshot()`` its ``acceptance_summary`` (the board badge), in
+    place. Tasks without checks are skipped, so a project that uses none pays nothing."""
+    with_checks = [d for d in snapshot.get("tasks", []) if d.get("acceptance")]
+    if not with_checks:
+        return snapshot
+    items = engine.store.inbox()
+    for d in with_checks:
+        t = engine.store.task(d["id"])
+        if t is None:
+            continue
+        try:
+            head = engine.evidence_head(t.id)
+        except Exception:  # noqa: BLE001 - a worktree mid-removal must not break the board
+            head = ""
+        d["acceptance_summary"] = report(engine.store, t, head, [i for i in items if i.task_id == t.id])["summary"]
+    return snapshot

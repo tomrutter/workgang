@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -229,11 +230,13 @@ class Git:
                 return GateResult(False, "gate", "\n\n".join(log)[-20_000:])
         return GateResult(True, "gate", "\n\n".join(log)[-5_000:])
 
-    def advance_main(self, new: str, expected_old: str, message: str) -> LandResult:
+    def advance_main(self, new: str, expected_old: str, message: str,
+                     after_cas: Callable[[], None] | None = None) -> LandResult:
         """Move main from ``expected_old`` to ``new`` with a compare-and-swap, then bring the primary
         checkout forward the way a fast-forward does. Nothing moves if main is no longer ``expected_old``
         (stage "main_moved") or if the checkout has uncommitted edits to paths the move changes (stage
-        "checkout"); uncommitted edits elsewhere are kept."""
+        "checkout"); uncommitted edits elsewhere are kept. ``after_cas`` runs between the swap and the checkout
+        sync (a fault-injection point for crash tests)."""
         if self.current_branch() != self.main:
             return LandResult(False, "merge", f"primary checkout is not on {self.main}")
         current = self.head()
@@ -251,6 +254,8 @@ class Git:
                 return LandResult(False, "main_moved", f"{self.main} is at {current}, expected {expected_old}")
             return LandResult(False, "merge", (p.stderr or p.stdout).strip())
         # main has landed: from here on a failure only leaves the checkout behind
+        if after_cas is not None:
+            after_cas()
         sync = self.run("read-tree", "-m", "-u", expected_old, new, check=False)
         out = "" if sync.returncode == 0 else (
             f"{self.main} moved to {new[:12]}, but the primary checkout could not be brought forward: "
@@ -333,11 +338,14 @@ class Git:
         p = self.run("config", "--get", f"branch.{self.branch(task_id)}.workgang-pushed", check=False)
         return p.stdout.strip() if p.returncode == 0 else None
 
-    def sync_main(self, remote: str) -> tuple[bool, str]:
-        """Bring main up to the remote's main (the primary checkout must be on main). Returns (ok, message)."""
+    def sync_main(self, remote: str, after_fetch: Callable[[], None] | None = None) -> tuple[bool, str]:
+        """Bring main up to the remote's main (the primary checkout must be on main). Returns (ok, message).
+        ``after_fetch`` runs once the fetch succeeded, before main moves (a fault-injection point for crash tests)."""
         p = self.run("fetch", remote, self.main, check=False, timeout=600)
         if p.returncode != 0:
             return False, p.stderr.strip() or p.stdout.strip()
+        if after_fetch is not None:
+            after_fetch()
         if self.current_branch() != self.main:
             return False, f"primary checkout is not on {self.main}"
         old = self.head()

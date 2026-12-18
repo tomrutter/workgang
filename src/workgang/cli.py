@@ -111,9 +111,11 @@ def cmd_task(args: argparse.Namespace) -> None:
 
 
 def cmd_status(args: argparse.Namespace) -> None:
+    from .evidence import add_summaries
+
     e = _engine(args)
     e.refresh()
-    snap = e.snapshot()
+    snap = add_summaries(e, e.snapshot())
     if args.json:
         print(json.dumps(snap, indent=2, default=str))
         return
@@ -128,6 +130,91 @@ def cmd_status(args: argparse.Namespace) -> None:
         why = t.get("schedule_reason")
         if why and why["rule"] != "finished":
             print(f"  {'':>5} why: {why['text']} [{why['rule']}]")
+        if t.get("acceptance_summary"):
+            print(f"  {'':>5} checks: {_summary_line(t['acceptance_summary'])}")
+
+
+def _summary_line(s: dict) -> str:
+    """One line for a task's acceptance summary (T17), e.g. ``pending: 1/2 required ok, 1 awaiting you``."""
+    parts = [f"{s['required_ok']}/{s['required']} required ok"]
+    for key, word in (("failed", "failed"), ("waived", "waived"), ("awaiting_human", "awaiting you"),
+                      ("advisory", "advisory")):
+        if s.get(key):
+            parts.append(f"{s[key]} {word}")
+    return f"{s['state']}: " + ", ".join(parts)
+
+
+def _when(ts: float | None) -> str:
+    import time
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else "-"
+
+
+def render_checks(report: dict, lines: int = 8) -> str:
+    """A task's acceptance checks as text (T17): state, kind, required, tested SHA, exit code, time, the log path,
+    waivers (who and why) and the last ``lines`` lines of output for checks that are not passing."""
+    checks = report.get("checks") or []
+    if not checks:
+        return "No acceptance checks."
+    out = [f"Acceptance ({_summary_line(report['summary'])})"
+           + (f", evidence must match {report['head'][:12]}" if report.get("head") else "")]
+    width = max(len(c["id"]) for c in checks)
+    for c in checks:
+        state = "advisory" if c["kind"] == "review" and c["state"] == "none" else c["state"].replace("_", " ")
+        req = "required" if c["required"] else "optional"
+        out.append(f"  {c['id']:<{width}}  {state:<14} {c['kind']:<8} {req}"
+                   + (f"  {c['description']}" if c["description"] else ""))
+        pad = " " * (width + 4)
+        if c["command"]:
+            out.append(f"{pad}$ {c['command']}")
+        ev = c.get("evidence")
+        if ev:
+            bits = [("last tested " if ev["stale"] else "tested ") + (ev["sha"][:12] or "-")]
+            if ev["exit_code"] is not None:
+                bits.append(f"exit {ev['exit_code']}")
+            bits.append(_when(ev["finished_at"]))
+            if ev["duration_s"]:
+                bits.append(f"{ev['duration_s']:.1f}s")
+            if ev.get("by"):
+                bits.append(f"by {ev['by']}" + (f": {ev['note']}" if ev.get("note") else ""))
+            if ev["stale"]:
+                bits.append("stale: the branch or the check changed since")
+            out.append(pad + " · ".join(bits))
+            if ev["log_path"]:
+                out.append(f"{pad}log: {ev['log_path']}")
+            if lines and c["outcome"] == "failed" and ev["output"].strip():
+                out.extend(f"{pad}| {ln}" for ln in ev["output"].rstrip().splitlines()[-lines:])
+        if c.get("waiver"):
+            w = c["waiver"]
+            out.append(f"{pad}waived by {w['by'] or '?'} ({_when(w['at'])}): {w['reason']}")
+        if c.get("inbox_id"):
+            out.append(f"{pad}waiting for your verdict: inbox item #{c['inbox_id']}")
+    return "\n".join(out)
+
+
+def cmd_checks(args: argparse.Namespace) -> None:
+    """`workgang checks <task>` / `workgang show <task>`: a task's acceptance checks and their evidence."""
+    from .evidence import task_report
+
+    e = _engine(args)
+    t = e.store.task(args.task)
+    if t is None:
+        sys.exit(f"error: no task {args.task}")
+    report = task_report(e, t)
+    if args.json:
+        print(json.dumps(report if args.cmd == "checks" else {"task": t.to_dict(), "acceptance": report},
+                         indent=2, default=str))
+        return
+    if args.cmd == "show":
+        print(f"{t.id} {t.title}\n  {t.status} · {t.kind}"
+              + (f" · after {', '.join(t.depends_on)}" if t.depends_on else "")
+              + (f" · scope {', '.join(t.scope)}" if t.scope else ""))
+        why = e.schedule_reason(t.id)
+        if why and why.get("rule") != "finished":
+            print(f"  why: {why['text']} [{why['rule']}]")
+        if t.error and str(t.status) == "error":
+            print(f"  error: {t.error.strip()[-500:]}")
+        print()
+    print(render_checks(report, args.lines))
 
 
 def cmd_doctor(args: argparse.Namespace) -> None:
@@ -194,6 +281,69 @@ def cmd_waive(args: argparse.Namespace) -> None:
     except (KeyError, ValueError) as ex:
         raise SystemExit(f"error: {ex}") from None
     print(f"waived {args.task}:{args.check}")
+
+
+def render_grants(rows: list[dict]) -> str:
+    """Permission grants as text (T32): id, state, what they allow, where they apply, who granted them, expiry, uses."""
+    import time
+    if not rows:
+        return "No grants."
+    out = []
+    now = time.time()
+    for g in rows:
+        what = (f"one use of {g['action'] or g['pattern']}" + (f" in {g['cwd']}" if g["cwd"] else "")) if g["once"] \
+            else g["pattern"]
+        where = "project" if g["scope"] == "project" else f"{g['scope']} {g['scope_ref']}"
+        if g["kind"]:
+            where += f" ({g['kind']} tasks)"
+        bits = [f"granted by {g['granted_by'] or '?'} {_when(g['created_at'])}"]
+        if g["task_id"]:
+            bits.append(f"asked by {g['task_id']}" + (f" (inbox #{g['inbox_id']})" if g["inbox_id"] else ""))
+        if g["expires_at"]:
+            bits.append(("expired " if g["expires_at"] <= now else "expires ") + _when(g["expires_at"]))
+        elif not g["once"]:
+            bits.append("no expiry")
+        bits.append(f"{g['uses']} use{'' if g['uses'] == 1 else 's'}"
+                    + (f", last {_when(g['used_at'])}" if g["used_at"] else ""))
+        if g["revoked_at"]:
+            bits.append(f"revoked by {g['revoked_by'] or '?'} {_when(g['revoked_at'])}")
+        out.append(f"#{g['id']:<4} {g['state']:<8} {what}  [{where}]\n      " + " · ".join(bits))
+    return "\n".join(out)
+
+
+def cmd_grants(args: argparse.Namespace) -> None:
+    """`workgang grants [--all] [--task T] [--json]` lists permission grants; `workgang grants revoke <id>` (or
+    `--revoke <id>`) revokes one. The running server reads grants at every tool call, so a revocation from here
+    reaches its sessions at their next call."""
+    revoke = args.revoke
+    if args.action == "revoke":
+        if args.id is None:
+            sys.exit("error: workgang grants revoke <id>")
+        revoke = args.id
+    elif args.id is not None:
+        sys.exit(f"error: unexpected argument {args.id}; did you mean `workgang grants revoke {args.id}`?")
+    e = _engine(args)
+    if revoke is not None:
+        try:
+            g = e.revoke_grant(revoke, by=args.by, reason=args.reason)
+        except KeyError as ex:
+            sys.exit(f"error: {ex.args[0] if ex.args else ex}")
+        if args.json:
+            print(json.dumps(g, indent=2, default=str))
+        else:
+            print(f"revoked grant #{g['id']} ({g['pattern'] or g['action']}); sessions lose it at their next tool call")
+        return
+    try:
+        rows = e.list_grants(include_inactive=args.all, task_id=args.task or None)
+    except KeyError:
+        sys.exit(f"error: no task {args.task}")
+    if args.json:
+        print(json.dumps(rows, indent=2, default=str))
+        return
+    if not rows:
+        print("No grants." if args.all else "No active grants (--all shows used, expired and revoked ones).")
+        return
+    print(render_grants(rows))
 
 
 def cmd_lint(args: argparse.Namespace) -> None:
@@ -435,6 +585,12 @@ def main(argv: list[str] | None = None) -> None:
     p = add("status", cmd_status, "print plans and tasks")
     p.add_argument("--json", action="store_true")
     add("inbox", cmd_inbox, "list items waiting on you")
+    for name, help_ in (("checks", "show a task's acceptance checks: state, evidence, waivers"),
+                        ("show", "show a task: status, why it waits, and its acceptance checks")):
+        p = add(name, cmd_checks, help_)
+        p.add_argument("task")
+        p.add_argument("--json", action="store_true")
+        p.add_argument("--lines", type=int, default=8, help="output lines shown for failing checks (default 8)")
     p = add("events", cmd_events, "show the event timeline, or export it as redacted JSON")
     p.add_argument("--task", default="", help="only this task's events")
     p.add_argument("--json", action="store_true",
@@ -450,6 +606,15 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("check")
     p.add_argument("--reason", required=True, help="why the check is waived (goes to decisions.md)")
     p.add_argument("--by", default="", help="who waives it (default: git user.name)")
+    p = add("grants", cmd_grants, "list the permission grants you gave sessions, or revoke one")
+    p.add_argument("action", nargs="?", choices=["list", "revoke"], default="list")
+    p.add_argument("id", nargs="?", type=int, help="with revoke: the grant to revoke")
+    p.add_argument("--all", action="store_true", help="include used, expired and revoked grants")
+    p.add_argument("--task", default="", help="only grants that apply to this task (its own, its plan's, the project's)")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--revoke", type=int, metavar="ID", help="revoke this grant (same as `grants revoke ID`)")
+    p.add_argument("--reason", default="", help="why it is revoked (goes into the event log)")
+    p.add_argument("--by", default="", help="who revokes it (default: git user.name)")
     p = add("lint", cmd_lint, "check plans for problems before approval (errors exit 1)")
     p.add_argument("target", nargs="?", default="",
                    help="a plan (P3), goal (G1: all its plans), task, or planning task (its drafts); default: all")

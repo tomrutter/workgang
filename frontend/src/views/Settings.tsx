@@ -93,6 +93,7 @@ export function Settings({ snap }: { snap: Snapshot }) {
             <Fragment key={k}><dt>{k}</dt><dd><code>{v.join("  ")}</code></dd></Fragment>
           ))}
         </dl>
+        <p className="muted">Every grant, with its scope, expiry and uses, and a way to revoke it: <a href="#/permissions">Permissions</a>.</p>
       </section>
       <section>
         <h3>Roll back main</h3>

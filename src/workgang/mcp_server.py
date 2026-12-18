@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
-from . import __version__
+from . import __version__, evidence
 from .config import Config
 from .models import ACCEPTANCE_SCHEMA, EFFORTS, Kind, Mode, Status
 
@@ -211,9 +211,11 @@ def t_get_task(p: Project, a: dict[str, Any]) -> Any:
         d = h.call("GET", f"/api/tasks/{tid}")
     else:
         try:
-            d = p.engine().task_detail(tid)
+            e = p.engine()
+            d = e.task_detail(tid)
         except KeyError:
             raise ToolError(f"no task {tid}") from None
+        d["acceptance"] = evidence.task_report(e, e.store.task(tid))   # what GET /api/tasks/<id> adds (T17)
     d = dict(d)
     d["events"] = d.get("events", [])[-int(a.get("events", 20)):]
     d["runs"] = d.get("runs", [])[:10]
@@ -395,7 +397,8 @@ TOOLS = [
          _obj({"status": {"type": "array", "items": {"type": "string", "enum": [str(s) for s in Status]}},
                "plan_id": STR, "kind": {"type": "string", "enum": KINDS}}), t_list_tasks, read_only=True),
     Tool("get_task", "One task in full: spec, outcome, status, error, inbox items, comments, notes, its latest "
-         "events, session runs and commits.",
+         "events, session runs and commits, and its acceptance checks (state, tested SHA, exit code, output tail, "
+         "log path, waivers).",
          _obj({"task_id": STR, "events": {"type": "integer", "description": "How many recent events (default 20)"}},
               ["task_id"]), t_get_task, read_only=True),
     Tool("inbox", "Open inbox items: questions, reviews, permission requests, external waits and errors that need "

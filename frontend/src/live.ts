@@ -51,7 +51,7 @@ class LiveStore {
         this.snapshot = { ...this.snapshot, tasks };
         this.emitChange();
       }
-      if (["status", "inbox", "settings", "merged", "rate_limit", "proposal", "rollback", "task"].includes(msg.type)) {
+      if (["status", "inbox", "settings", "merged", "rate_limit", "proposal", "rollback", "task", "evidence", "waiver"].includes(msg.type)) {
         this.scheduleRefresh();
       }
     };

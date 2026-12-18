@@ -3,6 +3,7 @@ import { api } from "../api";
 import { live } from "../live";
 import type { Snapshot, Status, Task } from "../types";
 import { KindTag, ScopeChips, StatusMark, WhyNot, ago, money } from "../components/bits";
+import { ChecksBadge } from "../components/Acceptance";
 
 const LANES: { title: string; hint: string; statuses: Status[] }[] = [
   { title: "Needs you", hint: "Questions, reviews, permissions and errors", statuses: ["needs_input", "error", "waiting_external"] },
@@ -24,6 +25,7 @@ function Ticket({ t }: { t: Task }) {
       <WhyNot reason={t.schedule_reason} />
       <div className="ticket-meta">
         {t.depends_on.length > 0 && <span>after {t.depends_on.join(", ")}</span>}
+        <ChecksBadge s={t.acceptance_summary} />
         {t.fix_attempts > 0 && <span>fix attempt {t.fix_attempts}</span>}
         {(t.model || t.tier > 0) && <span title="model">{t.effective_model || t.model}{t.tier > 0 ? " ↑" : ""}</span>}
         {t.agent && <span>agent {t.agent}</span>}

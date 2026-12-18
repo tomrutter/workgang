@@ -42,7 +42,44 @@ export interface Task {
   blocked_by_rejected?: string[];
   is_running?: boolean;
   schedule_reason?: ScheduleReason | null;
+  acceptance?: AcceptanceCheck[];
+  acceptance_warnings?: string[];
+  /** Board badge (T17): present in the snapshot for tasks with acceptance checks. */
+  acceptance_summary?: AcceptanceSummary | null;
 }
+
+/** One acceptance check as written in the task spec (T13/T14). */
+export interface AcceptanceCheck { id: string; description: string; kind: "command" | "human" | "review"; command: string; required: boolean }
+
+export type CheckState = "passed" | "failed" | "timed_out" | "error" | "stale" | "none" | "waived" | "awaiting_human";
+export type CheckOutcome = "passed" | "failed" | "waived" | "pending" | "advisory";
+
+/** The evidence behind a check's state (T15): a gate run, or a person's verdict (`by`, `note`). */
+export interface CheckEvidence {
+  id: number; status: string; sha: string; exit_code: number | null; started_at: number | null; finished_at: number | null;
+  duration_s: number | null; op_id: string; session_id: string; command: string; output: string; output_truncated: boolean;
+  log_path: string; log_bytes: number; stale: boolean; by: string; note?: string;
+}
+
+export interface CheckWaiver { id: number; by: string; reason: string; at: number | null; sha: string }
+
+export interface AcceptanceCheckView extends AcceptanceCheck {
+  version: string;
+  state: CheckState;
+  outcome: CheckOutcome;
+  evidence: CheckEvidence | null;
+  waiver: CheckWaiver | null;
+  inbox_id: number | null;
+  stale_runs: number;
+}
+
+export interface AcceptanceSummary {
+  state: "passed" | "failed" | "pending";
+  total: number; required: number; required_ok: number;
+  passed: number; failed: number; waived: number; pending: number; advisory: number; awaiting_human: number;
+}
+
+export interface AcceptanceReport { head: string; checks: AcceptanceCheckView[]; summary: AcceptanceSummary | null }
 
 /** Why a task is not running (absent while it runs). Rules are open-ended: show `text` for unknown ones. */
 export interface ScheduleReason {
@@ -154,6 +191,7 @@ export interface TaskDetail {
   notes: Note[];
   queued_mail: string[];
   schedule_reason?: ScheduleReason | null;
+  acceptance?: AcceptanceReport | null;
 }
 
 export interface Note { id: number; task_id: string; plan_id: string; kind: string; text: string; ts: number }
@@ -161,3 +199,30 @@ export interface Note { id: number; task_id: string; plan_id: string; kind: stri
 export interface DoctorCheck { name: string; status: "ok" | "warn" | "fail"; detail: string; fix: string }
 
 export interface LiveMessage { type: string; task_id: string | null; data: any; ts: number }
+
+// One permission grant from GET /api/grants (T31); the Permissions page lists and revokes them (T32)
+export type GrantState = "active" | "used" | "expired" | "revoked";
+export interface Grant {
+  id: number;
+  scope: "task" | "plan" | "project";
+  scope_ref: string;        // the task or plan id; "" for project
+  kind: string;             // only tasks of this kind ("" = any kind)
+  tool: string;
+  pattern: string;          // persistent: Tool(glob); one-time: the description shown
+  action: string;           // one-time: the exact action it is bound to
+  cwd: string;              // one-time: the working directory it is bound to
+  once: boolean;
+  expires_at: number | null;
+  created_at: number;
+  granted_by: string;
+  actor: string;
+  task_id: string;          // the task that asked
+  session_id: string;
+  inbox_id: number;
+  note: string;
+  used_at: number | null;
+  uses: number;
+  revoked_at: number | null;
+  revoked_by: string;
+  state: GrantState;
+}

@@ -4,6 +4,7 @@ import { live, useLiveMessages } from "../live";
 import type { Comment, Task, TaskDetail, TaskEvent, TimelineEvent } from "../types";
 import { KindTag, ScopeChips, StatusMark, TaskLink, WhyNot, ago, go, money } from "../components/bits";
 import { Markdown } from "../components/Markdown";
+import { AcceptancePanel } from "../components/Acceptance";
 import { Terminal } from "../components/Terminal";
 import { Item } from "./Inbox";
 import { RunsTable } from "./Ledger";
@@ -26,7 +27,7 @@ export function TaskView({ id, tab }: { id: string; tab?: string }) {
   useEffect(() => { load(); setTermEnded(false); }, [load]);
   useLiveMessages((m) => {
     if (m.task_id !== id) return;
-    if (["task", "inbox", "status", "comment", "takeover", "proposal", "note", "mail_queued"].includes(m.type)) load();
+    if (["task", "inbox", "status", "comment", "takeover", "proposal", "note", "mail_queued", "evidence", "waiver"].includes(m.type)) load();
     else if (d) setD({ ...d, events: [...d.events, { id: Date.now(), type: m.type, data: m.data, ts: m.ts }] });
   }, [id, d]);
 
@@ -83,6 +84,8 @@ export function TaskView({ id, tab }: { id: string; tab?: string }) {
 
       {openItems.map((it) => <Item key={it.id} it={it} onDone={load} />)}
 
+      {d.acceptance && <AcceptancePanel taskId={id} report={d.acceptance} onChanged={() => { load(); live.scheduleRefresh(0); }} />}
+
       <nav className="tabs" role="tablist">
         {tabs.map((x) => (
           <a key={x} role="tab" aria-selected={current === x} className={current === x ? "on" : ""}
@@ -99,7 +102,7 @@ export function TaskView({ id, tab }: { id: string; tab?: string }) {
           <Markdown text={t.body || "_No description._"} />
           {t.outcome && <><h3>Outcome</h3><Markdown text={t.outcome} /></>}
           {d.drafts.length > 0 && <p className="muted">Proposed tasks awaiting approval: {d.drafts.map((x) => <TaskLink key={x} id={x} />)}</p>}
-          {d.grants.length > 0 && <p className="muted">Extra permissions for this task: {d.grants.join(", ")}</p>}
+          {d.grants.length > 0 && <p className="muted">Extra permissions for this task: {d.grants.join(", ")} (<a href={`#/permissions/active/${t.id}`}>manage</a>)</p>}
           {d.notes.length > 0 && <><h3>Notes this task shared</h3><ul className="notes-list">
             {d.notes.map((n) => <li key={n.id}><span className="note-kind">{n.kind}</span>{n.text}</li>)}</ul></>}
         </div>
@@ -289,11 +292,57 @@ function EventRow({ e }: { e: TaskEvent }) {
     case "question_parked": body = <span className="muted">No live answer in time; the task parks when the session ends its turn</span>; break;
     case "merged": body = <span className="good">Merged into main ({e.data.files?.length ?? 0} files)</span>; break;
     case "error": body = <span className="bad">{e.data.error}</span>; break;
+    case "session": body = <SessionEvent d={e.data} />; break;
+    case "evidence": body = <span className={e.data.status === "passed" ? "good" : e.data.status === "waived" ? "warn" : ["failed", "timed_out", "error"].includes(e.data.status) ? "bad" : ""}>
+      Acceptance check <code>{e.data.check_id}</code> {String(e.data.status).replace("_", " ")}{e.data.exit_code != null ? ` (exit ${e.data.exit_code})` : ""}</span>; break;
+    case "waiver": body = <span className="warn">{e.data.by || "Someone"} waived check <code>{e.data.check_id}</code>: {e.data.reason}</span>; break;
     case "inbox": body = e.data.item?.open ? <span className="warn">Waiting for you: {e.data.item.type}</span> : null; break;
     default: body = <span className="muted">{e.type}</span>;
   }
   if (!body) return null;
   return <li className={`ev ev-${e.type}`}><time>{time}</time><div>{body}</div></li>;
+}
+
+/** T39's lifecycle events (`type: "session"`, `data.event`): small rows, like the old result/permission ones. */
+function SessionEvent({ d }: { d: any }) {
+  const cost = (c: unknown, src?: string) => (typeof c === "number" ? money(c) : src === "none" ? "cost unknown" : "");
+  switch (d.event) {
+    case "started":
+      return <span className="muted">{d.backend || "Agent"} session {d.resumed ? "resumed" : "started"}{d.model ? ` · ${d.model}` : ""}
+        {d.ref ? <> · <code title={d.ref}>{String(d.ref).slice(0, 8)}</code></> : null}</span>;
+    case "progress":
+      if (d.kind === "rate_limit_warning") return <span className="warn">Close to a rate limit{d.resets_at ? `; resets ${new Date(d.resets_at * 1000).toLocaleTimeString()}` : ""}</span>;
+      return d.text ? <span className="muted">{d.text}</span> : null;
+    case "permission_required":
+      return <span className="warn">Asked permission for <code>{d.describe || d.tool}</code>{d.reason ? <span className="muted"> ({d.reason})</span> : null}</span>;
+    case "user_question": {
+      const qs: any[] = Array.isArray(d.questions) ? d.questions : [];
+      const first = qs[0] && (typeof qs[0] === "string" ? qs[0] : qs[0].question || qs[0].text || "");
+      return <span className="warn">Asked you {qs.length || "a"} question{qs.length === 1 ? "" : "s"}{first ? `: ${first}` : ""}</span>;
+    }
+    case "usage": {
+      const turn = d.turn;
+      if (!turn) return null;   // running totals: the Sessions tab has them
+      const bits = ["Turn ended"];
+      const turns = turn.turns ?? d.turns;
+      if (turns) bits.push(`${turns} turns`);
+      if (turn.exit_code != null) bits.push(`exit ${turn.exit_code}`);
+      const c = cost(turn.cost_usd ?? d.cost_usd, d.cost_source);
+      if (c) bits.push(c);
+      return <span className={turn.is_error ? "bad" : "muted"}>{bits.join(" · ")}</span>;
+    }
+    case "completed":
+      return d.summary
+        ? <details><summary className="muted">Session ended{d.signal && d.signal !== "none" ? ` · ${d.signal}` : ""}</summary><Markdown text={d.summary} /></details>
+        : <span className="muted">Session ended{d.signal && d.signal !== "none" ? ` · ${d.signal}` : ""}</span>;
+    case "failed":
+      return <span className="bad">Session failed: {String(d.code || "error").replace(/_/g, " ")}{d.message ? ` · ${d.message}` : ""}
+        {d.retry_at ? <span className="muted"> (retry after {new Date(d.retry_at * 1000).toLocaleTimeString()})</span> : null}</span>;
+    case "interrupted":
+      return <span className="warn">Session interrupted{d.by ? ` by ${d.by}` : ""}{d.reason ? ` · ${d.reason}` : ""}</span>;
+    default:
+      return <span className="muted">session {d.event}</span>;
+  }
 }
 
 function Timeline({ id, status }: { id: string; status: string }) {
