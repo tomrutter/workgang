@@ -157,12 +157,47 @@ def run_checks(repo: Path, config: Config | None = None) -> list[Check]:
                 "webhook" if (cfg.get("notify.webhook_url") or env) else "",
                 "desktop" if cfg.get("notify.desktop") else "") if x)))
 
+    from .ci import in_ci
+    if in_ci():   # the optional GitHub Action sets WORKGANG_CI (docs/github-actions.md)
+        out.extend(ci_checks(repo, cfg))
+
     if (STATIC / "index.html").exists():
         add(Check("Web UI", "ok", "built"))
     else:
         node = _version(["node", "--version"])
         add(Check("Web UI", "warn", "not built" + ("" if node else "; Node.js not found"),
                   "Run `python scripts/build_frontend.py` (needs Node.js 20.19+), or install the wheel from CI."))
+    return out
+
+
+def ci_checks(repo: Path, cfg: Config) -> list[Check]:
+    """What a CI run needs (G2): the things docs/github-actions.md lists as required."""
+    out: list[Check] = []
+    auth_mode = str(cfg.get("claude.auth", "api_key") or "api_key")
+    out.append(Check("CI: authentication", "fail" if auth_mode == "subscription" else "ok", f"claude.auth = {auth_mode}",
+                     'A personal claude.ai login is not allowed in CI: use "api_key" with an ANTHROPIC_API_KEY '
+                     'secret, or "endpoint".' if auth_mode == "subscription" else ""))
+    land, push = str(cfg.get("git.land") or "merge"), bool(cfg.get("git.push_after_merge"))
+    lost = land != "pr" and not push
+    out.append(Check("CI: landing", "fail" if lost else "ok",
+                     f"git.land = {land}" + ("" if land == "pr" else f", push_after_merge = {str(push).lower()}"),
+                     'Set git.land = "pr" (recommended) or git.push_after_merge = true, or merged work stays on '
+                     "the runner and is lost." if lost else ""))
+    caps = cfg.get("caps.unattended") or {}
+    capped = bool(caps.get("max_tasks")) and bool(caps.get("max_usd"))
+    out.append(Check("CI: caps", "ok" if capped else "warn",
+                     f"max_tasks = {caps.get('max_tasks') or 0}, max_usd = {caps.get('max_usd') or 0}",
+                     "" if capped else "An unattended CI run needs both caps: set [caps.unattended] or pass "
+                     "--max-tasks and --max-usd (the action's max-tasks / max-usd inputs)."))
+    token = bool(os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"))
+    out.append(Check("CI: GitHub token", "ok" if token else "warn", "set" if token else "GH_TOKEN is not set",
+                     "" if token else "Pass github-token to the action: pull requests and the inbox on GitHub "
+                     "need it."))
+    shallow = subprocess.run(["git", "rev-parse", "--is-shallow-repository"], cwd=str(repo), capture_output=True,
+                             text=True, check=False).stdout.strip() == "true"
+    out.append(Check("CI: checkout", "warn" if shallow else "ok", "shallow clone" if shallow else "full history",
+                     "Use actions/checkout with fetch-depth: 0, so rebases and merges have the history they need."
+                     if shallow else ""))
     return out
 
 

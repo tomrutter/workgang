@@ -1,0 +1,112 @@
+name: Action smoke test
+
+# Runs the optional GitHub Action from this checkout with the scripted fake runner (no tokens spent):
+# twice in one job, the second time in a fresh clone with only the saved state, as a new runner would be.
+on:
+  pull_request:
+    paths: [action.yml, "src/workgang/**", .github/workflows/action-smoke.yml]
+  push:
+    branches: [main]
+    paths: [action.yml, "src/workgang/**", .github/workflows/action-smoke.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: action-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: A throwaway project with a remote
+        run: |
+          python -m pip install --quiet .
+          git config --global user.email "smoke@example.com"
+          git config --global user.name "Smoke"
+          git config --global init.defaultBranch main
+          T="$RUNNER_TEMP/smoke"; R="$T/remote.git"
+          mkdir -p "$T/run1" && git init -q --bare "$R"
+          cd "$T/run1" && git init -q && echo hi > README.md && git add -A && git commit -qm init
+          git remote add origin "$R" && git push -q origin main
+          workgang init
+          python -c "
+          from pathlib import Path
+          p = Path('.workgang/config.toml'); s = p.read_text()
+          s = s.replace('push_after_merge = false', 'push_after_merge = true')
+          s = s.replace('commands = [\"pytest -q\"]', 'commands = [\"git --version\"]')
+          p.write_text(s, newline='\n')"
+          git commit -qam "smoke config"
+          workgang goal Smoke --no-plan && workgang plan G1 Smoke --no-plan
+          workgang task P1 First --body $'fake: write a.txt a\nfake: commit add a'
+          workgang task P1 Second --after T1 --body $'fake: write b.txt part\nfake: commit add part\nfake: sleep 900'
+          git push -q origin main
+          echo "T=$T" >> "$GITHUB_ENV"
+
+      - name: First run (T1 lands, T2 is cut off at the deadline)
+        id: first
+        uses: ./
+        with:
+          workgang-version: local
+          runner: fake
+          working-directory: ${{ env.T }}/run1
+          fresh: "true"
+          cache: "false"
+          state-key: smoke-test-only
+          max-minutes: "0.5"
+          sync-inbox: "false"
+
+      - name: Check the first run
+        env:
+          CODE: ${{ steps.first.outputs.exit-code }}
+        run: |
+          test "$CODE" = "2"
+          git -C "$T/remote.git" show main:a.txt | grep -qx a
+          git -C "$T/remote.git" show refs/workgang-wip/T2:b.txt | grep -qx part
+
+      - name: A new runner (fresh clone) and T2 told to finish
+        run: |
+          git clone -q "$T/remote.git" "$T/run2"
+          cd "$T/run2"
+          python -c "
+          from pathlib import Path
+          p = Path('.workgang/plans/P1/tasks/T2.md'); head = p.read_text().split('\n---\n')[0]
+          p.write_text(head + '\n---\n\nfake: commit finish\n', newline='\n')"
+          git commit -qam "T2: finish" && git push -q origin main
+          test ! -f .workgang/state.db
+
+      - name: Second run (restores state, carries T2 on from its saved branch)
+        id: second
+        uses: ./
+        with:
+          workgang-version: local
+          runner: fake
+          working-directory: ${{ env.T }}/run2
+          cache: "false"
+          state-key: smoke-test-only
+          max-minutes: "2"
+          sync-inbox: "false"
+
+      - name: Check the second run
+        env:
+          CODE: ${{ steps.second.outputs.exit-code }}
+        run: |
+          test "$CODE" = "0"
+          cd "$T/run2"
+          test "$(git log --format=%s main | grep -cx 'add a')" = "1"   # T1 did not run again
+          grep -qx part b.txt                                           # T2's work from the first runner
+          workgang status | grep -E "T2 +done"
