@@ -291,6 +291,18 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
             return _err(e)
         return _json(t.to_dict())
 
+    async def waive_check(r: Request) -> Response:
+        """A person waives one acceptance check (T16): ``{"reason": "...", "by": "..."}``; the reason is mandatory."""
+        b = await r.json()
+        try:
+            row = await engine.waive_check(r.path_params["id"], r.path_params["check"], str(b.get("reason", "")),
+                                           by=b.get("by", ""))
+        except KeyError as e:
+            return _err(e, 404)
+        except ValueError as e:
+            return _err(e)
+        return _json({"ok": True, "waiver": row, "acceptance": engine.acceptance_status(r.path_params["id"])})
+
     async def send_message(r: Request) -> Response:
         b = await r.json()
         try:
@@ -556,6 +568,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         Route("/api/tasks/{id}/review", review_doc),
         Route("/api/tasks/{id}/action", task_action, methods=["POST"]),
         Route("/api/tasks/{id}/comments", add_comment, methods=["POST"]),
+        Route("/api/tasks/{id}/checks/{check}/waive", waive_check, methods=["POST"]),
         Route("/api/tasks/{id}/message", send_message, methods=["POST"]),
         Route("/api/broadcast", broadcast, methods=["POST"]),
         Route("/api/notes", notes),

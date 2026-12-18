@@ -41,6 +41,7 @@ class OpState(str, Enum):
     PREPARING = "PREPARING"
     REBASING = "REBASING"
     VALIDATING = "VALIDATING"
+    AWAITING_CHECKS = "AWAITING_CHECKS"   # the gate passed; required human checks are waiting on a person (T16)
     MAIN_MOVED = "MAIN_MOVED"
     ROLLBACK_POINT_CREATED = "ROLLBACK_POINT_CREATED"
     LANDING = "LANDING"
@@ -67,13 +68,18 @@ TERMINAL_OPS = {S.COMPLETED, S.FAILED_RETRYABLE, S.FAILED_CONFLICT, S.FAILED_CHE
 _FAIL_ANY = {S.FAILED_RETRYABLE, S.FAILED_FATAL}
 # The design's state diagram, plus: PREPARING -> COMPLETED (nothing to land), VALIDATING/ROLLBACK_POINT_CREATED/
 # MAIN_MOVED -> FAILED_POLICY (main kept moving, checkout off main), QUEUED -> SYNCING_MAIN (a pull request merged
-# with no op open), AWAITING_PR -> ABORTED (cancel or reject while the PR is open).
+# with no op open), AWAITING_PR -> ABORTED (cancel or reject while the PR is open). T16 adds AWAITING_CHECKS: the
+# gate passed but required human checks have no verdict yet. It holds no lock and no git work; once they are
+# resolved it lands the recorded candidate if nothing moved (ROLLBACK_POINT_CREATED / PUSHING), else rebases again
+# (REBASING / MAIN_MOVED). A person failing a check ends it in FAILED_CHECKS.
 OP_TRANSITIONS: dict[OpState, set[OpState]] = {
     S.QUEUED: {S.PREPARING, S.SYNCING_MAIN, S.ABORTED} | _FAIL_ANY,
     S.PREPARING: {S.REBASING, S.COMPLETED, S.FAILED_POLICY, S.ABORTED} | _FAIL_ANY,
     S.REBASING: {S.VALIDATING, S.FAILED_CONFLICT, S.ABORTED} | _FAIL_ANY,
     S.VALIDATING: {S.ROLLBACK_POINT_CREATED, S.PUSHING, S.FAILED_CHECKS, S.MAIN_MOVED, S.FAILED_POLICY,
-                   S.ABORTED} | _FAIL_ANY,
+                   S.AWAITING_CHECKS, S.ABORTED} | _FAIL_ANY,
+    S.AWAITING_CHECKS: {S.ROLLBACK_POINT_CREATED, S.PUSHING, S.REBASING, S.MAIN_MOVED, S.FAILED_CHECKS,
+                        S.FAILED_POLICY, S.ABORTED} | _FAIL_ANY,
     S.MAIN_MOVED: {S.REBASING, S.FAILED_POLICY, S.ABORTED} | _FAIL_ANY,
     S.ROLLBACK_POINT_CREATED: {S.LANDING, S.MAIN_MOVED, S.FAILED_POLICY, S.ABORTED} | _FAIL_ANY,
     S.LANDING: {S.LANDED, S.MAIN_MOVED, S.FAILED_POLICY} | _FAIL_ANY,
@@ -87,8 +93,9 @@ OP_TRANSITIONS: dict[OpState, set[OpState]] = {
 # A cancel or take-over is honoured at the next step boundary while the op is in one of these (decision T2/5).
 # After the compare-and-swap (LANDING, LANDED) it is too late: the landing stands. In PR mode nothing lands on
 # main, so a cancel during the push is honoured once the pull request is recorded.
-CANCELLABLE = (S.QUEUED, S.PREPARING, S.REBASING, S.VALIDATING, S.MAIN_MOVED, S.ROLLBACK_POINT_CREATED,
-               S.PUSHING, S.PR_OPENING, S.AWAITING_PR)
+CANCELLABLE = (S.QUEUED, S.PREPARING, S.REBASING, S.VALIDATING, S.AWAITING_CHECKS, S.MAIN_MOVED,
+               S.ROLLBACK_POINT_CREATED, S.PUSHING, S.PR_OPENING, S.AWAITING_PR)
+IDLE_OPS = (S.QUEUED, S.AWAITING_CHECKS, S.AWAITING_PR)   # no git work in flight: a cancel aborts at once
 
 MAX_MAIN_MOVES = 5                       # re-validations in a row before asking the user (decision T2/6)
 RETRY_DELAYS = (30.0, 120.0, 600.0)      # retryable failures: retried after these, then error + inbox (T2/6)
@@ -128,6 +135,7 @@ class Outcome:
     output: str = ""
     files: list[str] = field(default_factory=list)
     land: LandResult | None = None
+    pending: list[dict[str, Any]] = field(default_factory=list)   # AWAITING_CHECKS: the human checks to ask
 
 
 class MergeOps:
@@ -200,10 +208,10 @@ class MergeOps:
         if op is None:
             return "none"
         what = "take-over" if kind == CANCEL_TAKEOVER else "cancel"
-        if S(op["state"]) in (S.QUEUED, S.AWAITING_PR):   # no git work in flight: abort now
+        if S(op["state"]) in IDLE_OPS:   # no git work in flight: abort now
             with self.store.transaction():
                 cur = self.store.merge_op(op["id"])
-                if cur is not None and cur["finished_at"] is None and S(cur["state"]) in (S.QUEUED, S.AWAITING_PR):
+                if cur is not None and cur["finished_at"] is None and S(cur["state"]) in IDLE_OPS:
                     self.store.update_merge_op(op["id"], actor="user", phase="intent", cancel_requested=kind,
                                                reason=f"the user asked for a {what} before the merge started",
                                                data={"code": f"{what}_requested"})
@@ -227,6 +235,7 @@ class MergeOps:
         with self.store.transaction():
             self.step(op, S.ABORTED, actor="user", phase="observed", error_class=str(S.ABORTED), error=what,
                       reason=f"the user's {what} was honoured at a step boundary; nothing landed")
+            self.close_check_items(op["task_id"], what)
             t = self.store.task(op["task_id"])
             if t is None:
                 return
@@ -250,7 +259,8 @@ class MergeOps:
     async def merge(self, task_id: str, actor: str = "agent", op: dict[str, Any] | None = None,
                     entry: str = "prepare") -> None:
         """Run the merge gate for a task whose work is complete (``Engine._merge``). ``entry`` resumes an op that
-        :meth:`reconcile` checked after a restart: ``rebase``, ``validate``, ``land`` or ``push``."""
+        :meth:`reconcile` checked after a restart: ``rebase``, ``validate``, ``land`` or ``push``; ``checks``
+        carries on an op in AWAITING_CHECKS once its human checks are resolved (T16)."""
         e = self.e
         t = self.store.task(task_id)
         assert t is not None
@@ -276,6 +286,8 @@ class MergeOps:
             cur = self.store.merge_op(op["id"])
             if cur is None or cur["finished_at"] is not None:   # aborted while it waited for the lock
                 return
+            if entry == "checks" and cur["state"] != str(S.AWAITING_CHECKS):   # another resolution carried it on
+                return
             self.store.emit("merge_start", {}, task_id=task_id, op_id=op["id"])
             try:
                 out = await asyncio.to_thread(self._work, cur, ctx, entry)
@@ -284,6 +296,11 @@ class MergeOps:
             except Exception as ex:   # noqa: BLE001 - classified below
                 out = Outcome(S.FAILED_RETRYABLE if is_transient(ex) else S.FAILED_FATAL, "exception", str(ex))
             op = self.store.merge_op(op["id"]) or op
+            if out.state == S.AWAITING_CHECKS and op["cancel_requested"]:
+                out = Outcome(S.ABORTED)
+            if out.state == S.AWAITING_CHECKS:
+                self._await_checks(op, out)
+                return
             if out.state == S.ABORTED:
                 kind = int(op["cancel_requested"] or CANCEL_USER)
                 tag = f"{TAG_PREFIX}{task_id}" if op["state"] == str(S.ROLLBACK_POINT_CREATED) else None
@@ -335,6 +352,15 @@ class MergeOps:
         ``land`` (ROLLBACK_POINT_CREATED or LANDING: main is still ``expected_old`` and the branch is still
         ``validated_sha``, so land without re-validating, decision T2/2) or ``push`` (PUSHING)."""
         g, task_id = self.git, op["task_id"]
+        if entry == "checks":   # T16: land what was validated if nothing moved while a person decided
+            same = (g.head() == op["expected_old"] and g.worktree_exists(task_id)
+                    and g.worktree_head(task_id) == op["validated_sha"])
+            entry = "land" if same else "rebase"
+            self.store.emit("merge_step", {"step": op["state"], "phase": "observed", "code": "checks_resolved",
+                                           "entry": entry}, task_id=task_id, actor="system", op_id=op["id"],
+                            reason="human checks resolved; " + (
+                                "nothing moved, landing the validated candidate" if same else
+                                "main or the branch moved meanwhile, rebasing and validating again"))
         if entry == "push":
             validated = op["validated_sha"]
             return self._push(op, validated, c["remote"], g.files_between(op["expected_old"], validated))
@@ -429,6 +455,14 @@ class MergeOps:
                 op = self.observe(op, validated_sha=validated, data=data,
                                   reason=(f"gate passed on {validated[:12]}" if ran else "no gate commands to run")
                                   + (f"; acceptance check(s) not passing: {', '.join(bad)}" if bad else ""))
+                if t is not None and t.acceptance and validated == rebased:   # enforcement (T16)
+                    failed, pending = evidence.blocking(evidence.status(self.store, t, validated))
+                    if failed:
+                        return Outcome(S.FAILED_CHECKS, "acceptance",
+                                       evidence.failure_text(self.store, t, failed, validated), files,
+                                       pending=failed)
+                    if pending:
+                        return Outcome(S.AWAITING_CHECKS, "acceptance", "", files, pending=pending)
             if validated != rebased:
                 res: GateResult = GateResult(False, "branch_moved",
                                              f"the branch moved from {rebased} to {validated} during the gate")
@@ -536,7 +570,76 @@ class MergeOps:
                     extra["files"] = _scope_files(out.output)
                 e._fail(task_id, f"cannot land: {out.output}", extra=extra, actor="git")
             else:
-                e._gate_failed_now(task_id, out.stage, out.output)
+                e._gate_failed_now(task_id, out.stage, out.output,
+                                   extra={"checks": [p["id"] for p in out.pending]} if out.stage == "acceptance"
+                                   else None)
+            self.close_check_items(task_id, "the merge operation ended")
+
+    # ---- human acceptance checks (T16) ------------------------------------------------------------
+    def _await_checks(self, op: dict[str, Any], out: Outcome) -> None:
+        """The gate passed but required human checks have no verdict: park the op in AWAITING_CHECKS and ask a
+        person, one inbox item per check. The task stays ``merging``; nothing holds the merge lock meanwhile."""
+        ids = [p["id"] for p in out.pending]
+        with self.store.transaction():
+            op = self.step(op, S.AWAITING_CHECKS, phase="observed", actor="system",
+                           data={"pending": ids, "candidate": op["validated_sha"]},
+                           reason=f"gate passed on {op['validated_sha'][:12]}; waiting for a person to confirm "
+                                  f"human check(s): {', '.join(ids)}"[:300])
+            self.ensure_check_items(op, out.pending)
+        self.e.poke()
+
+    def ensure_check_items(self, op: dict[str, Any], pending: list[dict[str, Any]]) -> list[int]:
+        """An open ``check`` inbox item for each pending human check that has none. Returns the new item ids."""
+        task_id = op["task_id"]
+        have = {it.payload.get("check_id") for it in self.store.inbox(task_id=task_id) if it.type == InboxType.CHECK}
+        t = self.store.task(task_id)
+        title = t.title if t else task_id
+        made = []
+        for p in pending:
+            if p["id"] in have:
+                continue
+            item = self.store.add_inbox(task_id, InboxType.CHECK, {
+                "kind": "acceptance_check", "check_id": p["id"], "description": p.get("description", ""),
+                "check_version": p["version"], "required": bool(p["required"]), "op_id": op["id"],
+                "candidate": op["validated_sha"], "branch": self.git.branch(task_id),
+                "reason": f"{task_id} ({title}) passed the merge gate; confirm the human check '{p['id']}' "
+                          "before it lands: pass, fail (sends it back for a fix) or waive (with a reason)."})
+            made.append(item.id)
+        return made
+
+    def close_check_items(self, task_id: str, reason: str) -> None:
+        for it in self.store.inbox(task_id=task_id):
+            if it.type == InboxType.CHECK:
+                self.store.resolve_inbox(it.id, {"closed": reason})
+
+    def pending_checks(self, op: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """(failed, pending) for an op's recorded candidate (``evidence.blocking``)."""
+        t = self.store.task(op["task_id"])
+        if t is None:
+            return [], []
+        return evidence.blocking(evidence.status(self.store, t, op["validated_sha"]))
+
+    async def checks_resolved(self, task_id: str, actor: str = "user") -> bool:
+        """After a verdict, a waiver or an edit of the checks: carry on an op in AWAITING_CHECKS whose required
+        human checks are all passed or waived. True if the merge was resumed."""
+        op = self.store.open_merge_op(task_id)
+        if op is None or op["state"] != str(S.AWAITING_CHECKS):
+            return False
+        _failed, pending = self.pending_checks(op)
+        if pending:
+            self.ensure_check_items(op, pending)
+            return False
+        self.e._track(asyncio.create_task(self.merge(task_id, actor, op, "checks"), name=f"merge-checks-{task_id}"))
+        return True
+
+    async def human_failed(self, task_id: str, check_id: str, text: str) -> None:
+        """A person failed a human check: end the waiting op in FAILED_CHECKS and send the task back for a fix."""
+        async with self.e.merge_lock:
+            op = self.store.open_merge_op(task_id)
+            if op is None or op["state"] != str(S.AWAITING_CHECKS):
+                return
+            await self._failed(op, Outcome(S.FAILED_CHECKS, "acceptance", text, pending=[{"id": check_id}]), "user")
+        self.e.poke()
 
     def close_open(self, task_id: str, state: OpState, reason: str, actor: str = "git") -> None:
         """Close the task's open op (a pull request op that CI, review or a close ended)."""
@@ -689,6 +792,15 @@ class MergeOps:
         if st == S.AWAITING_PR:
             self._note(op, "awaiting_pr", "the pull request is open; polling carries on")
             return False
+        if st == S.AWAITING_CHECKS:   # T16: nothing in flight; a person's answer (or one given meanwhile) moves it
+            _failed, pending = self.pending_checks(op)
+            if not pending:
+                self._note(op, "checks_resolved", "the human checks are resolved; carrying on with the merge")
+                return True
+            made = self.ensure_check_items(op, pending)
+            self._note(op, "awaiting_checks", f"still waiting for a person on {', '.join(p['id'] for p in pending)}"
+                       + (f"; re-opened {len(made)} inbox item(s)" if made else ""), pending=[p["id"] for p in pending])
+            return False
         if st == S.LANDED:
             self._note(op, "finish", "landed before the restart; running the finish steps again (each runs once)")
             return True
@@ -840,6 +952,8 @@ class MergeOps:
                 await self.merge(task_id, "system", op, "rebase")
             elif st == S.VALIDATING:
                 await self.merge(task_id, "system", op, "validate")
+            elif st == S.AWAITING_CHECKS:
+                await self.merge(task_id, "system", op, "checks")
             elif st in (S.ROLLBACK_POINT_CREATED, S.LANDING):
                 await self.merge(task_id, "system", op, "land")
             elif st == S.PUSHING:

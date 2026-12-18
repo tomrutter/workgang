@@ -640,8 +640,9 @@ class Store:
         d["output_truncated"] = bool(d["output_truncated"])
         return d
 
-    def insert_evidence(self, row: dict[str, Any], *, reason: str = "") -> dict[str, Any]:
-        """Record one evidence row and its ``evidence`` event (correlated by op and commit) in one transaction."""
+    def insert_evidence(self, row: dict[str, Any], *, reason: str = "", actor: str = "git") -> dict[str, Any]:
+        """Record one evidence row and its ``evidence`` event (correlated by op and commit) in one transaction.
+        ``actor`` is ``git`` for the merge gate's runs and ``user`` for human verdicts and waivers (T16)."""
         unknown = set(row) - set(EVIDENCE_COLS)
         if unknown or "id" in row:
             raise ValueError(f"bad evidence columns: {sorted(unknown | ({'id'} & set(row)))}")
@@ -654,7 +655,7 @@ class Store:
                                    "status": row["status"], "exit_code": row.get("exit_code"),
                                    "required": bool(row.get("required", True)),
                                    "check_version": row["check_version"]},
-                      task_id=row["task_id"], actor="git", reason=reason, commit_sha=row["sha"],
+                      task_id=row["task_id"], actor=actor, reason=reason, commit_sha=row["sha"],
                       op_id=row.get("op_id", ""), session_id=row.get("session_id") or "")
             out = self.db.execute("SELECT * FROM evidence WHERE id=?", (eid,)).fetchone()
         return self._evidence_dict(out)

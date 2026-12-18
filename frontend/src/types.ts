@@ -92,7 +92,7 @@ export interface Snapshot {
 export interface InboxItem {
   id: number;
   task_id: string;
-  type: "question" | "review" | "permission" | "external" | "error";
+  type: "question" | "review" | "permission" | "external" | "error" | "check";
   payload: any;
   open: boolean;
   response: any;

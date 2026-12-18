@@ -260,6 +260,7 @@ class InboxType(StrEnum):
     PERMISSION = "permission"
     EXTERNAL = "external"
     ERROR = "error"
+    CHECK = "check"        # a required human acceptance check the merge waits on (T16)
 
 
 @dataclass

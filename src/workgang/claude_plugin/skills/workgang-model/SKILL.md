@@ -45,6 +45,10 @@ Invalid checks (unknown keys, a duplicate id, a command check without a command,
 a message naming the check. A build task without a command check is accepted with a warning
 (`acceptance_warnings` on the task in the API).
 
+The merge gate enforces checks: a required command check that fails sends the task back for a fix, and
+a required human check holds the merge until a person answers its `check` inbox item. Only a person can
+waive a check, with a reason that goes to the decision log; agents can't waive or answer human checks.
+
 Runtime fields, kept by Workgang: `status`, `session_id`, `outcome` (summary for dependants), `error`,
 `fix_attempts`, `cost_usd`, `context_tokens`, `handoffs`, `tier` (model escalations), `pr_number`,
 `pr_url`, `taken_over`.
@@ -135,6 +139,7 @@ Everything that needs the user is an inbox item with a numeric id, a task, a typ
 | `permission` | A tool call was outside the allowlist, or a write was outside the scope |
 | `external` | An `external` task is waiting |
 | `error` | A task failed, reported a blocker, hit a budget, or got pull-request feedback |
+| `check` | A required `human` acceptance check: the merge gate passed and the merge waits (`AWAITING_CHECKS`) for a person to pass, fail or waive it |
 
 The response shapes are in the `workgang-orchestrate` skill. The answers to questions and approvals
 are appended to `.workgang/context/decisions.md`.
