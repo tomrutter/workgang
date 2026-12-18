@@ -119,6 +119,39 @@ class GitHubCli:
         return out[-max_chars:]
 
 
+    # ---- issues, for the inbox on GitHub (G2, T69) ------------------------------------------------------------
+    def _api(self, path: str, method: str = "GET", body: dict[str, Any] | None = None) -> Any:
+        args = ["api", "-X", method, path]
+        if body is not None:
+            args += ["--input", "-"]
+        out = self._run(*args, stdin=json.dumps(body) if body is not None else None)
+        return json.loads(out) if out.strip() else None
+
+    def create_issue(self, title: str, body: str, labels: list[str]) -> tuple[int, str]:
+        d = self._api("repos/{owner}/{repo}/issues", "POST", {"title": title, "body": body, "labels": labels})
+        return int(d["number"]), str(d.get("html_url", ""))
+
+    def comment_issue(self, number: int, body: str) -> None:
+        self._api(f"repos/{{owner}}/{{repo}}/issues/{number}/comments", "POST", {"body": body})
+
+    def close_issue(self, number: int) -> None:
+        self._api(f"repos/{{owner}}/{{repo}}/issues/{number}", "PATCH", {"state": "closed", "state_reason": "completed"})
+
+    def issue_comments(self, number: int) -> list[dict[str, Any]]:
+        """``{id, user, body}`` for each comment, oldest first (first 100; an inbox thread is short)."""
+        data = self._api(f"repos/{{owner}}/{{repo}}/issues/{number}/comments?per_page=100") or []
+        return [{"id": int(c["id"]), "user": str((c.get("user") or {}).get("login", "")),
+                 "body": str(c.get("body") or "")} for c in data]
+
+    def permission(self, user: str) -> str:
+        """The user's permission on the repository: admin, maintain, write, triage, read or none."""
+        try:
+            d = self._api(f"repos/{{owner}}/{{repo}}/collaborators/{user}/permission") or {}
+        except GitHubError:
+            return "none"
+        return str(d.get("role_name") or d.get("permission") or "none")
+
+
 def _login(d: dict[str, Any]) -> str:
     a = d.get("author") or {}
     return str(a.get("login", "")) if isinstance(a, dict) else str(a)

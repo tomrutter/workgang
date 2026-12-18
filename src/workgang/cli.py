@@ -489,6 +489,26 @@ def cmd_state(args: argparse.Namespace) -> None:
           f"{args.action}: ok (Workgang {m['workgang']}, database version {m['db_version']}, {m['bytes']:,} bytes)")
 
 
+def cmd_github(args: argparse.Namespace) -> None:
+    """The inbox on GitHub issues (an optional extra for CI runs)."""
+    from . import inbox_github
+    from .github import GitHubError
+    e = _engine(args)
+    gh = e._gh()
+    try:
+        if args.action == "sync-inbox":
+            r = inbox_github.sync(e, gh)
+            print(f"opened {len(r.opened)} issue(s), closed {len(r.closed)}")
+        else:
+            r = asyncio.run(inbox_github.respond(e, gh, issue=args.issue or None))
+            print(f"answered {len(r.answered)} item(s), refused {len(r.refused)} comment(s)")
+            for why in r.refused:
+                print(f"  refused {why}")
+    except GitHubError as err:
+        print(f"error: {err}", file=sys.stderr)
+        sys.exit(1)
+
+
 def cmd_skills(args: argparse.Namespace) -> None:
     """List, locate or install the Claude Code skills for working with a Workgang project."""
     from . import skills
@@ -715,6 +735,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--max-usd", type=float, default=None, help="CI mode: set the spending cap for this mode")
     p.add_argument("--pr", type=int, default=0,
                    help="CI mode: only follow up this pull request (CI result, review, merge), then stop")
+    p = add("github", cmd_github, "the inbox on GitHub issues: post new items, take answers from comments (for CI)")
+    p.add_argument("action", choices=["sync-inbox", "respond"])
+    p.add_argument("--issue", type=int, default=0, help="respond: only this issue (default: every open one)")
     p = add("state", cmd_state, "save, restore or check a state snapshot (keeps state between CI runs)")
     p.add_argument("action", choices=["save", "restore", "check"])
     p.add_argument("dir", help="snapshot folder (state.db + manifest.json)")
