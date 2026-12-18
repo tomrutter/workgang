@@ -25,7 +25,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from . import auth, evidence, timeline
 from .config import redact
 from .engine import Engine
-from .models import Mode, normalise_sizing
+from .models import InboxType, Mode, Status, normalise_sizing
 from .pty_bridge import PtySession, takeover_command
 
 log = logging.getLogger("workgang.server")
@@ -418,6 +418,13 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
             g = groups.get(i.id, 0)
             d["link_group"] = g
             d["links"] = sorted(x for x, xg in groups.items() if g and xg == g and x != i.id)
+            if i.open and i.type == InboxType.REVIEW and i.payload.get("drafts"):
+                # T23: the proposed tasks as they stand, so a person can accept, edit or reject each one
+                d["draft_tasks"] = [{k: getattr(dt, k) if k not in ("kind", "status") else str(getattr(dt, k))
+                                     for k in ("id", "title", "kind", "status", "body", "depends_on", "estimate",
+                                               "scope")}
+                                    for dt in (tasks.get(x) for x in i.payload["drafts"])
+                                    if dt is not None and dt.status == Status.DRAFT]
             out.append(d)
         return _json(out)
 

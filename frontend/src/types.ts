@@ -153,7 +153,26 @@ export interface InboxItem {
   /** Link group id (0 = not linked) and the other items in it. */
   link_group?: number;
   links?: number[];
+  /** Open plan reviews (T23): the proposed tasks as they stand, to accept, edit or reject one by one. */
+  draft_tasks?: DraftTask[];
 }
+
+export interface DraftTask {
+  id: string;
+  title: string;
+  kind: Kind;
+  status: Status;
+  body: string;
+  depends_on: string[];
+  estimate: number;
+  scope: string[];
+}
+
+/** One draft's part of an approving plan review response (T23); drafts not listed are accepted as proposed. */
+export type DraftDecision =
+  | { action: "accept" }
+  | { action: "reject"; reason?: string }
+  | { action: "edit"; fields: Partial<Pick<DraftTask, "title" | "body" | "depends_on" | "estimate" | "scope">> };
 
 export interface InboxTriage {
   item: number;

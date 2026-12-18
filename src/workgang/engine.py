@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -693,9 +694,27 @@ class Engine:
         return t
 
     def edit_task(self, task_id: str, **fields: Any) -> Task:
-        allowed = {k: v for k, v in fields.items()
-                   if k in ("title", "body", "depends_on", "estimate", "priority", "kind", "scope", "model",
-                            "effort", "agent", "deadline", "acceptance", "produces", "consumes", "sizing")}
+        allowed = self._checked_edit(task_id, fields)
+        t = self.store.update_task(task_id, **allowed)
+        self._commit_main([specs.write_task(self.repo, t)], f"workgang: edit task {t.id}")
+        if "acceptance" in allowed and t.status == Status.MERGING:   # a waiting merge may be unblocked (T16)
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                self._track(loop.create_task(self.merger.checks_resolved(task_id)))
+        self.poke()
+        return t
+
+    EDIT_FIELDS = ("title", "body", "depends_on", "estimate", "priority", "kind", "scope", "model", "effort", "agent",
+                   "deadline", "acceptance", "produces", "consumes", "sizing")
+
+    def _checked_edit(self, task_id: str, fields: dict[str, Any],
+                      graph_edits: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+        """Validate and normalise an edit of a task's spec fields (unknown keys dropped) without applying it.
+        ``graph_edits``: other edits to check the task graph with, made at the same time (task id -> fields)."""
+        allowed = {k: v for k, v in fields.items() if k in self.EDIT_FIELDS}
         _check_model_fields(allowed, self.config)
         if str(allowed.get("effort") or "").strip() and (cur := self.store.task(task_id)) is not None:
             self._check_effort(str(allowed.get("agent", cur.agent) or "").strip(), str(allowed["effort"]).strip())
@@ -714,21 +733,23 @@ class Engine:
             raise KeyError(task_id)
         if "produces" in allowed or "acceptance" in allowed:
             contracts.validate_task(allowed.get("produces", t.produces), allowed.get("acceptance", t.acceptance))
+        if "kind" in allowed:
+            allowed["kind"] = Kind(str(allowed["kind"]))
+        if "estimate" in allowed:
+            allowed["estimate"] = float(allowed["estimate"])
+        if "priority" in allowed:
+            allowed["priority"] = int(allowed["priority"])
+        if "depends_on" in allowed:
+            allowed["depends_on"] = [str(d) for d in allowed["depends_on"] or []]
         if {"depends_on", "produces", "consumes"} & set(allowed):
+            others = {k: v for k, v in (graph_edits or {}).items() if k != task_id}
             graph = {k: allowed[k] for k in ("depends_on", "produces", "consumes") if k in allowed}
-            trial = [x if x.id != task_id else Task(**{**x.__dict__, **graph}) for x in self.store.tasks()]
+            keys = ("depends_on", "produces", "consumes")
+            trial = [Task(**{**x.__dict__, **graph}) if x.id == task_id else
+                     Task(**{**x.__dict__, **{k: v for k, v in others[x.id].items() if k in keys}}) if x.id in others
+                     else x for x in self.store.tasks()]
             dag.validate(trial)
-        t = self.store.update_task(task_id, **allowed)
-        self._commit_main([specs.write_task(self.repo, t)], f"workgang: edit task {t.id}")
-        if "acceptance" in allowed and t.status == Status.MERGING:   # a waiting merge may be unblocked (T16)
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                loop = None
-            if loop is not None:
-                self._track(loop.create_task(self.merger.checks_resolved(task_id)))
-        self.poke()
-        return t
+        return allowed
 
     async def publish_contract(self, task_id: str, paths: list[str] | None = None,
                                actor: str = "agent") -> dict[str, Any]:
@@ -1729,21 +1750,31 @@ class Engine:
     def lint_limits(self) -> planlint.Limits:
         return planlint.Limits.from_config(self.config.get)
 
-    def lint_drafts(self, planner_id: str, only: list[str] | None = None) -> dict[str, Any]:
-        """Plan lint (T21) on a planner's drafts (or the ``only`` subset of them), beside every other task."""
+    def lint_drafts(self, planner_id: str, only: list[str] | None = None,
+                    decisions: DraftDecisions | None = None) -> dict[str, Any]:
+        """Plan lint (T21) on a planner's drafts (or the ``only`` subset of them), beside every other task.
+        ``decisions`` (T23): lint the drafts as the review response would leave them: edits applied, rejected drafts
+        left out (but still known, as rejected tasks, so a dependency on one is flagged rather than unknown)."""
         drafts = set(self._drafts_of(planner_id) if only is None else only)
         tasks = self.store.tasks()
+        if decisions is not None:
+            drafts -= set(decisions.rejected)
+            tasks = [Task(**{**t.__dict__, **decisions.edits[t.id]}) if t.id in decisions.edits else
+                     Task(**{**t.__dict__, "status": Status.REJECTED}) if t.id in decisions.rejected else t
+                     for t in tasks]
         subjects = [t for t in tasks if t.id in drafts and t.status == Status.DRAFT]
         context = [t for t in tasks if t.id not in drafts and t.status != Status.DRAFT]
         found = planlint.lint(subjects, context, {p.id: p.scope for p in self.store.plans()}, self.lint_limits())
         return planlint.report(found)
 
-    def _plan_lint_gate(self, t: Task, response: dict[str, Any], actor: str) -> dict[str, Any] | None:
-        """Before a planner's review is approved: refuse while its drafts have lint errors, unless the response
-        carries ``override: true`` from a person. Returns the overridden report (to be logged), else None."""
+    def _plan_lint_gate(self, t: Task, response: dict[str, Any], actor: str,
+                        decisions: DraftDecisions | None = None) -> dict[str, Any] | None:
+        """Before a planner's review is approved: refuse while its drafts (as the response leaves them: edited,
+        some rejected) have lint errors, unless the response carries ``override: true`` from a person. Returns the
+        overridden report (to be logged), else None."""
         if t.kind != Kind.PLAN or str(response.get("verdict", "approve")) != "approve" or not self._drafts_of(t.id):
             return None
-        rep = self.lint_drafts(t.id)
+        rep = self.lint_drafts(t.id, decisions=decisions)
         if rep["ok"]:
             return None
         if not response.get("override"):
@@ -1763,8 +1794,10 @@ class Engine:
         return (f"Approved with a lint override ({len(errs)} error(s))" + (f": {reason}" if reason else "") +
                 f"\n{lines}")
 
-    def _activate_drafts(self, planner_id: str) -> list[Path]:
-        files = []
+    def _activate_drafts(self, planner_id: str) -> tuple[list[Path], list[str]]:
+        """Turn a planner's remaining drafts live. Returns the spec files to commit and the approved task ids."""
+        files: list[Path] = []
+        approved: list[str] = []
         plan_dir = None
         for tid in self._drafts_of(planner_id):
             t = self.store.task(tid)
@@ -1772,11 +1805,108 @@ class Engine:
                 t = self.store.set_status(tid, Status.BLOCKED, actor="user",
                                           reason=f"proposal from {planner_id} was approved")
                 files.append(specs.write_task(self.repo, t))
+                approved.append(tid)
                 plan_dir = specs.task_path(self.repo, t.plan_id, tid).parent
         if plan_dir:  # deleted drafts from earlier proposals
             files.append(plan_dir)
         self.store.set_setting(f"drafts:{planner_id}", [])
-        return files
+        return files, approved
+
+    # ==== per-draft decisions on a plan review (T23) ============================================
+    DRAFT_ACTIONS = ("accept", "edit", "reject")
+    DRAFT_EDIT_FIELDS = EDIT_FIELDS
+
+    def _draft_decisions(self, t: Task, response: dict[str, Any]) -> DraftDecisions | None:
+        """Read and validate the per-draft part of an approving plan review response, without changing anything.
+
+        ``response["drafts"]`` maps a draft's id to ``"accept"``, ``"reject"`` or an object ``{"action": "accept" |
+        "edit" | "reject", "reason": str, "fields": {...}}`` (``fields``, the edited spec fields, may also sit at the
+        top level of the object; ``action`` defaults to ``edit`` when there are fields). Drafts not listed are
+        accepted unchanged, so a plain approve still approves them all. Only for an ``approve`` verdict."""
+        raw = response.get("drafts")
+        if raw in (None, {}, []) or t.kind != Kind.PLAN or str(response.get("verdict", "approve")) != "approve":
+            return None
+        if isinstance(raw, list):   # [{"id": ..., "action": ...}, ...]
+            if not all(isinstance(x, dict) and x.get("id") for x in raw):
+                raise ValueError("each per-draft decision needs an 'id'")
+            raw = {str(x["id"]): x for x in raw}
+        if not isinstance(raw, dict):
+            raise ValueError("'drafts' maps a proposed task's id to accept, edit or reject")
+        drafts = self._drafts_of(t.id)
+        out = DraftDecisions()
+        edits_raw: dict[str, dict[str, Any]] = {}
+        for tid, d in raw.items():
+            tid = str(tid)
+            if tid not in drafts:
+                raise ValueError(f"{tid} is not one of {t.id}'s proposed tasks ({', '.join(drafts) or 'none'})")
+            if isinstance(d, str):
+                d = {"action": d}
+            if not isinstance(d, dict):
+                raise ValueError(f"{tid}: a decision is 'accept', 'reject' or an object with an action")
+            fields = dict(d.get("fields") or {})
+            fields.update({k: v for k, v in d.items() if k in self.DRAFT_EDIT_FIELDS})
+            action = str(d.get("action") or ("edit" if fields else "accept")).strip().lower()
+            if action not in self.DRAFT_ACTIONS:
+                raise ValueError(f"{tid}: unknown action {action!r} (one of {', '.join(self.DRAFT_ACTIONS)})")
+            if action == "reject":
+                out.rejected[tid] = str(d.get("reason") or d.get("text") or "").strip()[:500]
+            elif action == "edit" and fields:
+                unknown = sorted(str(k) for k in fields if k not in self.DRAFT_EDIT_FIELDS)
+                if unknown:
+                    raise ValueError(f"{tid}: cannot edit {', '.join(unknown)}")
+                edits_raw[tid] = fields
+        for tid, fields in edits_raw.items():
+            try:
+                checked = self._checked_edit(tid, fields, graph_edits=edits_raw)
+            except dag.CycleError as e:
+                raise ValueError(f"{tid}: the edit makes a dependency cycle: {e}") from e
+            except (ValueError, TypeError) as e:
+                raise ValueError(f"{tid}: {e}") from e
+            if checked.get("kind") == Kind.PLAN:
+                raise ValueError(f"{tid}: proposed tasks cannot be planning tasks")
+            out.edits[tid] = checked
+        return out
+
+    def _apply_draft_decisions(self, planner: Task, decisions: DraftDecisions) -> list[str]:
+        """Apply validated per-draft decisions: edit drafts in place, reject the others (status ``rejected``, no
+        longer drafts of the planner) and flag their dependants. Returns the flagged dependants."""
+        for tid, fields in decisions.edits.items():
+            if (d := self.store.task(tid)) and d.status == Status.DRAFT:
+                self.store.update_task(tid, actor="user", **fields)
+                self.store.emit("draft_edited", {"fields": sorted(fields)}, task_id=tid, actor="user",
+                                reason=f"edited in the review of {planner.id}")
+        flagged: list[str] = []
+        for tid, why in decisions.rejected.items():
+            if (d := self.store.task(tid)) and d.status == Status.DRAFT:
+                self.store.set_status(tid, Status.REJECTED, actor="user",
+                                      reason=f"the user rejected it in the review of {planner.id}"
+                                      + (f": {why}" if why else ""))
+            for dep in dag.dependants(self.store.tasks()).get(tid, []):
+                if dep not in decisions.rejected and dep not in flagged:
+                    flagged.append(dep)
+            self._flag_dependants(tid)
+        if decisions.rejected:
+            self.store.set_setting(f"drafts:{planner.id}",
+                                   [x for x in self._drafts_of(planner.id) if x not in decisions.rejected])
+        self.store.set_setting(f"draft_decisions:{planner.id}", {
+            "rejected": decisions.rejected, "edited": sorted(decisions.edits), "flagged": flagged})
+        return flagged
+
+    async def _plan_approved(self, planner_id: str, approved: list[str]) -> None:
+        """Record the approval of a planner's proposal (T23): the task ids that went live, the drafts rejected or
+        edited on the way, and the main commit holding the approved specs."""
+        dec = self.store.get_setting(f"draft_decisions:{planner_id}", None) or {}
+        if not approved and not dec.get("rejected"):
+            return
+        sha = self.git.run("rev-parse", "--verify", "--quiet", self.git.main, check=False).stdout.strip()
+        rejected = dict(dec.get("rejected") or {})
+        self.store.emit("plan_approved", {"approved": approved, "rejected": sorted(rejected),
+                                          "rejected_reasons": rejected, "edited": list(dec.get("edited") or []),
+                                          "flagged": list(dec.get("flagged") or []), "main_sha": sha},
+                        task_id=planner_id, actor="user", commit_sha=sha,
+                        reason=f"approved {len(approved)} proposed task(s)"
+                        + (f", rejected {len(rejected)}" if rejected else ""))
+        self.store.set_setting(f"draft_decisions:{planner_id}", None)
 
     def _reject_drafts(self, planner_id: str) -> None:
         for tid in self._drafts_of(planner_id):
@@ -2011,8 +2141,10 @@ class Engine:
         t = self.store.task(task_id)
         assert t is not None
         files: list[Path] = []
+        approved: list[str] | None = None
         if t.kind == Kind.PLAN:
-            files += self._activate_drafts(task_id)
+            got, approved = self._activate_drafts(task_id)
+            files += got
         if notes := self.store.notes(task_id=task_id):
             shared = "\n".join(f"- [{n['kind']}] {n['text']}" for n in notes)
             if "Notes shared with other tasks:" not in t.outcome:
@@ -2024,6 +2156,8 @@ class Engine:
         assert t is not None
         files.append(specs.write_task(self.repo, t))
         await self._main_commit_async(files, f"workgang: {t.id} done — {t.title}", t.id)
+        if approved is not None:
+            await self._plan_approved(task_id, approved)
         faults.point("finish.after_spec_commit")
         if self.git.worktree_exists(task_id):
             if faults._armed:   # `git worktree remove` finished; the branch is not yet deleted
@@ -2173,14 +2307,17 @@ class Engine:
             self.store.emit("user_answer", {"text": text, "live": True}, task_id=t.id)
             return
         plan = self._permission_plan(t, item, response, actor) if item.type == InboxType.PERMISSION else None
-        overridden = self._plan_lint_gate(t, response, actor) if item.type == InboxType.REVIEW else None
+        decisions = self._draft_decisions(t, response) if item.type == InboxType.REVIEW else None
+        if decisions is not None and (decisions.rejected or decisions.edits):
+            self._require_person(actor, "reject or edit proposed tasks")
+        overridden = self._plan_lint_gate(t, response, actor, decisions) if item.type == InboxType.REVIEW else None
         self.store.resolve_inbox(item_id, response)
         typ = item.type
         if typ == InboxType.QUESTION:
             await self._answer_questions(t, item.payload, response)
         elif typ == InboxType.REVIEW:
             override = self._log_lint_override(t, overridden, response) if overridden else ""
-            await self._review_verdict(t, item.payload, response, override)
+            await self._review_verdict(t, item.payload, response, override, decisions)
         elif typ == InboxType.PERMISSION:
             assert plan is not None
             self._permission_decision(t, item, plan)
@@ -2305,7 +2442,7 @@ class Engine:
                               reason="the user answered the agent's questions")
 
     async def _review_verdict(self, t: Task, payload: dict[str, Any], response: dict[str, Any],
-                              override: str = "") -> None:
+                              override: str = "", decisions: DraftDecisions | None = None) -> None:
         verdict = str(response.get("verdict", "approve"))
         comments = self.store.comments(t.id, open_only=True)
         general = str(response.get("text", "")).strip()
@@ -2319,6 +2456,14 @@ class Engine:
                 summary += f"\n\nReviewer notes:\n{notes}"
             if override:
                 summary += f"\n\n{override}"
+            if decisions is not None and (decisions.rejected or decisions.edits):
+                self._apply_draft_decisions(t, decisions)
+                if decisions.rejected:
+                    summary += "\n\nRejected proposed tasks: " + "; ".join(
+                        f"{tid} ({self._task_title(tid)})" + (f": {why}" if why else "")
+                        for tid, why in decisions.rejected.items())
+                if decisions.edits:
+                    summary += "\n\nEdited before approval: " + ", ".join(decisions.edits)
             await self._main_commit_async(
                 [ctxmod.append_decision(self.repo, t, f"Approved `{payload.get('path', '')}`. {summary}")],
                 f"workgang: {t.id} approved")
@@ -2482,6 +2627,8 @@ class Engine:
                                       reason="the user widened the write scope; retrying the merge")
                 await self._merge(task_id, "user")
         elif action == "reopen":
+            if not specs.task_path(self.repo, t.plan_id, task_id).exists():   # e.g. a draft rejected in its review
+                self._commit_main([specs.write_task(self.repo, t)], f"workgang: reopen task {task_id}", task_id)
             self.store.set_status(task_id, Status.READY, session_id=None, outcome="", fix_attempts=0, tier=0,
                                   pr_number=0, pr_url="", actor="user", reason="the user reopened the task")
         else:
@@ -2676,6 +2823,14 @@ class Engine:
             if p.is_file() and p.is_relative_to(root):
                 return p.read_text(encoding="utf-8", errors="replace")
         raise FileNotFoundError(path)
+
+
+@dataclass
+class DraftDecisions:
+    """Per-draft decisions in a plan review response (T23): rejected draft ids with their reasons, and validated
+    edits of spec fields. Drafts in neither are accepted as proposed."""
+    rejected: dict[str, str] = field(default_factory=dict)
+    edits: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def _item_words(item: Any) -> set[str]:

@@ -2041,3 +2041,120 @@ def test_plan_critic_must_be_able_to_review_and_respects_cost_caps(engine, repo)
     crit = item.payload["critique"]
     assert crit["state"] == "skipped" and "reports no cost" in crit["reason"]
     assert not [c for c in engine._agent_backend("blind").calls if c["role"] == "reviewer"]
+
+
+# ---- per-draft decisions on a plan review (T23) ------------------------------------------------------
+_FOUR = [{"key": "keep", "title": "Keep", "kind": "build", "scope": ["fake/**"],
+          "description": "Acceptance criteria:\n- it builds"},
+         {"key": "drop", "title": "Drop", "kind": "build", "scope": ["fake/**"],
+          "description": "Acceptance criteria:\n- it builds"},
+         {"key": "after", "title": "After drop", "kind": "build", "depends_on": ["drop"], "scope": ["fake/**"],
+          "description": "Acceptance criteria:\n- it builds"},
+         {"key": "edit", "title": "Edit me", "kind": "build", "scope": ["fake/**"],
+          "description": "Acceptance criteria:\n- it builds"}]
+
+
+def _four_drafts(engine):
+    p = plan_of(engine)
+    planner = engine.create_task(p.id, "Plan", "plan", f"fake: propose {json.dumps(_FOUR)}\n"
+                                 "fake: review .workgang/reviews/plan.md")
+    return planner
+
+
+def _approve_with_one_rejected(engine, planner):
+    async def go():
+        await engine.wait_idle()
+        (item,) = engine.store.inbox(task_id=planner.id)
+        ids = {engine.store.task(i).title: i for i in item.payload["drafts"]}
+        # bad decisions are refused and change nothing
+        with pytest.raises(ValueError, match="not one of"):
+            await engine.respond(item.id, {"verdict": "approve", "drafts": {"T999": "reject"}})
+        with pytest.raises(ValueError, match="unknown action"):
+            await engine.respond(item.id, {"verdict": "approve", "drafts": {ids["Keep"]: "maybe"}})
+        with pytest.raises(ValueError, match="cycle|itself"):
+            await engine.respond(item.id, {"verdict": "approve", "drafts": {
+                ids["Keep"]: {"action": "edit", "fields": {"depends_on": [ids["Keep"]]}}}})
+        with pytest.raises(ValueError, match="only a person"):
+            await engine.respond(item.id, {"verdict": "approve", "drafts": {ids["Drop"]: "reject"}}, actor="agent")
+        assert engine.store.inbox_item(item.id).open
+        assert all(engine.store.task(i).status == Status.DRAFT for i in ids.values())
+        await engine.respond(item.id, {"verdict": "approve", "drafts": {
+            ids["Keep"]: "accept",
+            ids["Drop"]: {"action": "reject", "reason": "not needed yet"},
+            ids["Edit me"]: {"action": "edit", "fields": {"title": "Edited", "estimate": 0.5}}}})
+        await engine.wait_idle()
+        return ids
+
+    return run(go())
+
+
+def test_approve_with_one_draft_rejected_only_the_others_go_live(engine, repo):
+    """T23: the review response rejects one draft and edits another; only the others go live, the rejected one is
+    `rejected`, its dependant is flagged, and the approval event lists the approved ids and the main SHA of the
+    committed specs."""
+    planner = _four_drafts(engine)
+    ids = _approve_with_one_rejected(engine, planner)
+    keep, drop, after, edit = ids["Keep"], ids["Drop"], ids["After drop"], ids["Edit me"]
+    assert engine.store.task(planner.id).status == Status.DONE
+    assert engine.store.task(drop).status == Status.REJECTED
+    assert engine.store.task(keep).status == Status.DONE and engine.store.task(edit).status == Status.DONE
+    assert engine.store.task(edit).title == "Edited" and engine.store.task(edit).estimate == 0.5
+    assert engine.store.task(after).status == Status.BLOCKED      # waits on a rejected task
+    assert engine.schedule_reason(after) and drop in json.dumps(engine.schedule_reason(after))
+    assert any(e["type"] == "warning" and drop in e["data"]["text"] for e in engine.store.events(after))
+
+    (ev,) = [e for e in engine.store.events(planner.id) if e["type"] == "plan_approved"]
+    assert sorted(ev["data"]["approved"]) == sorted([keep, after, edit])
+    assert ev["data"]["rejected"] == [drop] and ev["data"]["rejected_reasons"][drop] == "not needed yet"
+    assert ev["data"]["edited"] == [edit] and ev["data"]["flagged"] == [after]
+    sha = ev["data"]["main_sha"]
+    assert sha and ev["commit_sha"] == sha
+    committed = git(repo, "ls-tree", "-r", "--name-only", sha)
+    for tid in (keep, after, edit):
+        assert f"/tasks/{tid}.md" in committed
+    assert f"/tasks/{drop}.md" not in committed
+    assert "title: Edited" in git(repo, "show", f"{sha}:.workgang/plans/{planner.plan_id}/tasks/{edit}.md")
+    decisions = (repo / ".workgang/context/decisions.md").read_text(encoding="utf-8")
+    assert f"Rejected proposed tasks: {drop} (Drop): not needed yet" in decisions
+
+
+def test_rejected_draft_is_not_rescheduled_unless_reopened(engine, repo):
+    planner = _four_drafts(engine)
+    ids = _approve_with_one_rejected(engine, planner)
+    drop, after = ids["Drop"], ids["After drop"]
+
+    async def idle_again():
+        for _ in range(3):
+            engine.refresh()
+            await engine.wait_idle()
+
+    run(idle_again())
+    t = engine.store.task(drop)
+    assert t.status == Status.REJECTED and t.session_id is None
+    assert drop not in [c.id for c in engine.candidates()]
+    assert engine.schedule_reason(drop)["rule"] == "finished"
+    assert engine.store.task(after).status == Status.BLOCKED
+
+    async def reopen():
+        await engine.task_action(drop, "reopen")
+        await engine.wait_idle()
+
+    run(reopen())
+    assert engine.store.task(drop).status == Status.DONE
+    assert engine.store.task(after).status == Status.DONE        # its dependant follows once it is done
+    assert (repo / ".workgang/plans" / planner.plan_id / "tasks" / f"{drop}.md").exists()
+
+
+def test_plain_approve_still_approves_every_draft_and_records_it(engine):
+    planner = _four_drafts(engine)
+
+    async def go():
+        await engine.wait_idle()
+        (item,) = engine.store.inbox(task_id=planner.id)
+        await engine.respond(item.id, {"verdict": "approve"})
+        return item.payload["drafts"]
+
+    drafts = run(go())
+    (ev,) = [e for e in engine.store.events(planner.id) if e["type"] == "plan_approved"]
+    assert sorted(ev["data"]["approved"]) == sorted(drafts) and ev["data"]["rejected"] == []
+    assert all(engine.store.task(i).status not in (Status.DRAFT, Status.REJECTED) for i in drafts)

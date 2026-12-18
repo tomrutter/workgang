@@ -322,6 +322,10 @@ function EventRow({ e }: { e: TaskEvent }) {
     case "session": body = <SessionEvent d={e.data} />; break;
     case "evidence": body = <span className={e.data.status === "passed" ? "good" : e.data.status === "waived" ? "warn" : ["failed", "timed_out", "error"].includes(e.data.status) ? "bad" : ""}>
       Acceptance check <code>{e.data.check_id}</code> {String(e.data.status).replace("_", " ")}{e.data.exit_code != null ? ` (exit ${e.data.exit_code})` : ""}</span>; break;
+    case "plan_approved": body = <span className="good">Plan approved: {(e.data.approved || []).length} task(s) live
+      {(e.data.rejected || []).length > 0 && <>, rejected {e.data.rejected.join(", ")}</>}
+      {e.data.main_sha && <> · specs in <code>{String(e.data.main_sha).slice(0, 10)}</code></>}</span>; break;
+    case "draft_edited": body = <span className="muted">Edited in the plan review: {(e.data.fields || []).join(", ")}</span>; break;
     case "waiver": body = <span className="warn">{e.data.by || "Someone"} waived check <code>{e.data.check_id}</code>: {e.data.reason}</span>; break;
     case "inbox": body = e.data.item?.open ? <span className="warn">Waiting for you: {e.data.item.type}</span> : null; break;
     default: body = <span className="muted">{e.type}</span>;
