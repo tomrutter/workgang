@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import context as ctxmod
-from . import auth, dag, evidence, ledger, merge, permissions, planlint, redact, scopes, specs
+from . import auth, dag, evidence, faults, ledger, merge, permissions, planlint, redact, scopes, specs
 from .config import DEFAULT_TOML, Config
 from .gitops import Git, GitError
 from .models import (ACTIVE, HUMAN_KINDS, TERMINAL, Goal, InboxType, Kind, Mode, Plan, Status, Task)
@@ -1766,11 +1766,19 @@ class Engine:
                 self.store.update_task(task_id, outcome=f"{t.outcome.strip()}\n\nNotes shared with other tasks:\n{shared}")
         if t.status != Status.DONE:   # already done: a restart is repeating the finish steps
             self.store.set_status(task_id, Status.DONE, actor=actor, reason=reason)
+        faults.point("finish.after_status_done")
         t = self.store.task(task_id)
         assert t is not None
         files.append(specs.write_task(self.repo, t))
         await self._main_commit_async(files, f"workgang: {t.id} done — {t.title}", t.id)
+        faults.point("finish.after_spec_commit")
         if self.git.worktree_exists(task_id):
+            if faults._armed:   # `git worktree remove` finished; the branch is not yet deleted
+                faults.point("finish.during_worktree_removal", cwd=str(self.repo), settle=120,
+                             argv=["git", "worktree", "remove", "--force", str(self.git.worktree_path(task_id))])
+            await asyncio.to_thread(self.git.remove_worktree, task_id)
+        elif self.git.run("rev-parse", "--verify", "--quiet", f"refs/heads/{self.git.branch(task_id)}",
+                          check=False).returncode == 0:   # a crash during removal left the branch behind
             await asyncio.to_thread(self.git.remove_worktree, task_id)
         for g in self.store.grants(active_only=True, scope="task", scope_ref=task_id):
             self.store.revoke_grant(g.id, by="Workgang", actor="system", reason=f"{task_id} finished")

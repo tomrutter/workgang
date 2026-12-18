@@ -7,7 +7,7 @@ the row change; an op's terminal state and the task's status change commit toget
 
 ``Engine.merge_lock`` still serialises everything that moves main. The reviewer step runs before an op exists.
 On restart ``reconcile()`` checks each open op against the repository and ``resume()`` carries it on (T7, design
-section 5); fault points are T8 (``_fault()``).
+section 5); ``_fault()`` marks the fault-injection points (``faults.py``, T8).
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import evidence, scopes
+from . import evidence, faults, scopes
 from .github import GitHubError
 from .gitops import TAG_PREFIX, GateResult, LandResult
 from .models import InboxType, Status
@@ -122,7 +122,8 @@ def gate_digest(commands: list[str]) -> str:
 
 
 def _fault(name: str) -> None:
-    """Fault-injection point (design section 9). T8 arms these from tests; until then it does nothing."""
+    """Fault-injection point (design section 9; :mod:`workgang.faults`). Does nothing unless a test armed it."""
+    faults.point(name)
 
 
 class _Abort(Exception):
@@ -178,6 +179,8 @@ class MergeOps:
              **fields: Any) -> dict[str, Any]:
         """Move ``op`` to ``state`` and persist ``fields`` with a ``merge_step`` event, in one transaction. With
         ``guard``, a pending cancel raises :class:`_Abort` instead (atomically with the cancel request)."""
+        if phase == "observed":
+            _fault("db.write_fails")
         with self.store.transaction():
             cur = self.store.merge_op(op["id"])
             assert cur is not None
@@ -193,6 +196,7 @@ class MergeOps:
     def observe(self, op: dict[str, Any], *, reason: str, actor: str = "git", commit_sha: str = "",
                 data: dict[str, Any] | None = None, **fields: Any) -> dict[str, Any]:
         """Persist what a git mutation left behind (the op stays in its state)."""
+        _fault("db.write_fails")
         return self.store.update_merge_op(op["id"], actor=actor, reason=reason, phase="observed",
                                           commit_sha=commit_sha, data=data, **fields)
 
@@ -273,6 +277,7 @@ class MergeOps:
                                           reason="task completed; running the merge gate")
                 op = self.create(task_id, "pr" if e.land_mode() == "pr" else "merge", actor=actor,
                                  reason="task completed; queued for the merge gate")
+            _fault("op.created")
         elif op["retry_at"] and op["retry_at"] > time.time():
             await asyncio.sleep(op["retry_at"] - time.time())
         cfg = e.config
@@ -380,6 +385,7 @@ class MergeOps:
         _fault("prepare.after_commit")
         if c["land_pr"]:   # rebase onto what the remote has, not a stale local main
             ok, why = g.sync_main(c["remote"])
+            _fault("prepare.after_fetch")
             if not ok:
                 self.store.emit("warning", {"text": f"could not update {g.main} from {c['remote']}: {why}"},
                                 task_id=task_id, op_id=op["id"])
@@ -411,6 +417,9 @@ class MergeOps:
                                branch_sha=g.worktree_head(task_id),
                                reason=f"rebasing onto {g.main} at {expected_old[:12]}")
                 _fault("rebase.before")
+                if faults._armed:   # git stops part-way, leaving the rebase in progress (as if it were killed)
+                    faults.point("rebase.during", cwd=str(g.worktree_path(task_id)), settle=120,
+                                 argv=["git", "rebase", "--force-rebase", "--exec", "exit 1", expected_old])
                 r = g.rebase_onto_main(task_id, expected_old)
                 if not r.ok:
                     return Outcome(S.FAILED_CONFLICT, r.stage, r.output, files)
@@ -437,6 +446,8 @@ class MergeOps:
                 if cmds or checks:
                     _fault("gate.before")
                 if cmds:
+                    if faults._armed:
+                        faults.point("gate.during", argv=cmds[0], cwd=str(g.worktree_path(task_id)))
                     r = g.run_gate(task_id, cmds, c["timeout"])
                     if not r.ok:
                         return Outcome(S.FAILED_CHECKS, r.stage, r.output, files)
@@ -489,14 +500,16 @@ class MergeOps:
                 op = self.step(op, S.LANDING, guard=True, data={"candidate": validated},
                                reason=f"compare-and-swap of {g.main} from {expected_old[:12]} to {validated[:12]}")
                 _fault("land.before_cas")
-                res = g.advance_main(validated, expected_old, f"workgang: land {task_id} ({op['id']})")
+                res = g.advance_main(validated, expected_old, f"workgang: land {task_id} ({op['id']})",
+                                     after_cas=lambda: _fault("land.after_cas"))
                 if res.ok:
-                    _fault("land.after_cas")
+                    _fault("land.after_checkout_sync")
                     landed = g.head()
                     op = self.step(op, S.LANDED, phase="observed", landed_sha=landed,
                                    checkout_synced=int(res.checkout_synced), commit_sha=landed,
                                    reason=f"{g.main} moved from {expected_old[:12]} to {landed[:12]}"
                                           + ("" if res.checkout_synced else "; the primary checkout was not synced"))
+                    _fault("land.after_record")
                     self.e._record_commits(expected_old, validated, task_id, "task")
                     _fault("finish.after_ledger")
                     return Outcome(S.LANDED, "ok", res.output, files, res)
@@ -704,8 +717,10 @@ class MergeOps:
             before = await asyncio.to_thread(self.git.head)
             op = self.step(op, S.SYNCING_MAIN, actor="git", expected_old=before, pr_merge_sha=merge_commit,
                            reason=f"pull request #{t.pr_number} merged; updating {self.git.main} from {remote}")
-            ok, why = await asyncio.to_thread(self.git.sync_main, remote)
+            hook = {"after_fetch": lambda: _fault("prsync.after_fetch")} if faults._armed else {}
+            ok, why = await asyncio.to_thread(self.git.sync_main, remote, **hook)
             if ok:
+                _fault("prsync.after_cas")
                 await asyncio.to_thread(e._record_commits, before, self.git.main, t.id, "task")
                 landed = self.git.head()
                 if merge_commit and not self.git.is_ancestor(merge_commit, landed):

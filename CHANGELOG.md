@@ -38,6 +38,10 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 - The docs browser (`GET /api/docs/file`) and review documents (`GET /api/tasks/<id>/review`) compared paths as strings, so a sibling directory whose name starts with the repository's (`/repo-other/...`) was readable. They now check that the resolved path is inside the repository or worktree.
 - Claude sessions check every tool call against Workgang's allowlist in a `PreToolUse` hook. Before, the check ran only in `can_use_tool`, which Claude Code skips for calls that a `permissions.allow` rule in the repository's `.claude/settings.json` already allows (Workgang loads project settings so that `CLAUDE.md` and project skills work). A repository, or a session writing that file in its worktree, could approve tools such as `Bash(*)` behind the allowlist's back. The handoff summary run now refuses tools the same way.
 
+### Fixed
+
+- A restart after a crash during worktree removal at the end of a merge no longer leaves the task's `workgang/<task>` branch behind. Found by the new crash tests, which crash at every merge, pull-request, finish and rollback step (fault points in `workgang.faults`), restart, crash once more during reconciliation, and check that the end state matches an uninterrupted run.
+
 ## [0.2.0] - 2026-12-17
 
 Workgang 0.2.0 makes runs easier to trust and easier to start. The scheduler explains every task that isn't running and the inbox puts the decisions holding up the most work first. A Claude Code plugin gives any Claude Code session skills and MCP tools for driving a project, and `workgang migrate` brings in the plans and tasks a repository already keeps.
