@@ -9,11 +9,15 @@ gate (tests, write scope checked against the real diff, optional reviewer) is wh
 The briefing goes in a file in the worktree (``.workgang-briefing.md``, excluded from git) and the
 command gets a short instruction pointing at it, so no long or quoted text is passed on a command
 line (which is fragile with Windows ``.cmd`` shims).
+
+Under the ``restricted`` security profile (T34) a profile must give a ``restricted_command`` (and, to resume,
+``restricted_resume_command``) that uses the CLI's own limits, e.g. ``codex exec --sandbox workspace-write``;
+without one the agent can't run restricted. The CLI then gets only the minimal environment, the names in
+``security.env`` and the profile's ``pass_env``, plus the values in its ``env`` table.
 """
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 import shutil
 import subprocess
@@ -22,6 +26,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from .. import profiles
 from ..gitops import Git
 from ..models import EFFORTS
 from .host import LegacyRunner
@@ -138,7 +143,7 @@ def cli_capabilities(raw: dict[str, Any]) -> Capabilities:
         resume=resume, summarise=False, live_messages="none", live_questions=False, workgang_tools="markers",
         tool_gating="none", transcript="lines", interrupt="kill", usage=frozenset(), budget_enforcement="none",
         reviewer=True, takeover=False, efforts=EFFORTS if prof.get("effort_args") else (),
-        security_profiles=frozenset({"trusted-local"}),
+        security_profiles=frozenset({"trusted-local", *(("restricted",) if prof.get("restricted_command") else ())}),
         session_identity="at_exit" if prof.get("session_pattern") else "none",
         model_selection=bool(prof.get("model_args")), worktree=True)
     over = prof.get("capabilities")
@@ -172,6 +177,7 @@ class CliBackend(LegacyRunner):
         return self._caps
 
     async def start(self, spec: SessionSpec, host: Host) -> StreamSession:
+        host = profiles.guard(host, spec, self._caps, self.name)
         return StreamSession(lambda s: self._produce(s, spec, host, None, spec.message), backend=self.name,
                              host=host, live_messages=False)
 
@@ -179,6 +185,7 @@ class CliBackend(LegacyRunner):
         if not self._resume:
             raise unsupported(self.name, "resuming a session (the profile needs `resume_command` and "
                                          "`session_pattern`)", "resume")
+        host = profiles.guard(host, spec, self._caps, self.name)
         return StreamSession(lambda s: self._produce(s, spec, host, ref, message), backend=self.name, host=host,
                              ref=ref, resumed=True, live_messages=False)
 
@@ -189,10 +196,16 @@ class CliBackend(LegacyRunner):
     def takeover_argv(self, ref: SessionRef | None, spec: SessionSpec) -> list[str] | None:
         return None
 
-    def _argv(self, ctx: Any, prompt: str) -> list[str]:
-        """The command line; ``ctx`` needs ``session_id``, ``model``, ``effort`` and ``cwd``."""
+    def _argv(self, ctx: Any, prompt: str, restricted: bool = False) -> list[str]:
+        """The command line; ``ctx`` needs ``session_id``, ``model``, ``effort`` and ``cwd``. ``restricted`` uses
+        the profile's ``restricted_command``/``restricted_resume_command`` (ValueError when it has none)."""
         resume = bool(ctx.session_id and self._resume)
-        template = list(self.profile["resume_command"] if resume else self.profile["command"])
+        key = ("restricted_resume_command" if resume else "restricted_command") if restricted else \
+            ("resume_command" if resume else "command")
+        if not self.profile.get(key):
+            raise ValueError(f"agent '{self.name}' can't run under the restricted security profile: its profile "
+                             f"needs `{key}`, a command line that uses the CLI's own limits")
+        template = list(self.profile[key])
         values = {"prompt": prompt, "session_id": ctx.session_id or "", "model": ctx.model, "effort": ctx.effort,
                   "cwd": str(ctx.cwd)}
         argv = _fill(template, values)
@@ -231,8 +244,16 @@ class CliBackend(LegacyRunner):
         instruction = (f"Read {BRIEFING} in the current directory and do what it says. "
                        "End with the report it asks for.")
         prompt = message if mode == "arg" else instruction
-        argv = self._argv(SimpleNamespace(session_id=ref, model=spec.model, effort=spec.effort, cwd=cwd), prompt)
-        env = {**os.environ, **{str(k): str(v) for k, v in (self.profile.get("env") or {}).items()}}
+        security = profiles.of(spec)
+        try:
+            argv = self._argv(SimpleNamespace(session_id=ref, model=spec.model, effort=spec.effort, cwd=cwd), prompt,
+                              restricted=security.restricted)
+        except ValueError as e:
+            s.fail("backend_error", str(e))
+            return
+        passed = [str(x) for x in (self.profile.get("pass_env") or [])]
+        env = {**profiles.filtered_env(security, passed),
+               **{str(k): str(v) for k, v in (self.profile.get("env") or {}).items()}}
         shown = [Path(argv[0]).name, *argv[1:]][:40]
         try:
             proc = await asyncio.create_subprocess_exec(

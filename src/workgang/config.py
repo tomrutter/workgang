@@ -150,9 +150,20 @@ DEFAULTS: dict[str, Any] = {
         "live_wait_min_attended": 10,
         "live_wait_min_unattended": 0,
     },
+    # Security profile (T33/T34; see profiles.py and docs/configuration.md). A config without `profile` means
+    # trusted-local, with a start-up warning; `workgang init` writes "restricted". Unknown names fail at start-up.
+    "security": {
+        "profile": "trusted-local",
+        "network": True,          # restricted: false turns WebFetch, WebSearch, other MCP servers, curl... off
+        "env": [],                # restricted: extra environment variable names passed to sessions
+        "kinds": {},              # per task kind, e.g. {review = "trusted-local"}
+        "tasks": {},              # per task id, e.g. {T12 = "trusted-local"}
+    },
     # allowed_hosts: extra names the server answers to (the Host header), e.g. a Tailscale MagicDNS name.
     # localhost, loopback and IP addresses are always allowed; "*" turns the check off.
-    "server": {"host": "127.0.0.1", "port": 8765, "token": "", "allowed_hosts": []},
+    # require_key: `workgang serve` makes a fresh control key each run and puts it in the URL it prints and opens;
+    # requests that change something must carry it (sessions never get it). false = any local program may.
+    "server": {"host": "127.0.0.1", "port": 8765, "token": "", "allowed_hosts": [], "require_key": True},
 }
 
 DEFAULT_TOML = """# Workgang configuration. Anything omitted falls back to built-in defaults.
@@ -249,6 +260,14 @@ handoff_context_tokens = 120000   # hand off to a fresh session once a session's
 live_wait_min_attended = 10       # minutes a session waits for a live answer before parking
 live_wait_min_unattended = 0
 
+[security]
+# "restricted": every tool call is checked against the allowlists below, sessions write only inside their
+# worktree and get a minimal environment. "trusted-local": sessions run as you, with your whole environment.
+profile = "restricted"
+# env = ["DATABASE_URL"]        # extra environment variable names restricted sessions get
+# network = false               # turn off WebFetch, WebSearch, other MCP servers, curl/wget and remote git
+# kinds = { review = "trusted-local" }   # per task kind; [security.tasks] per task id
+
 # Extra permissions per task kind are appended to the defaults, e.g.
 # [permissions.build]
 # extra = ["Bash(cargo test*)"]
@@ -312,6 +331,7 @@ class Config:
     def __init__(self, data: dict[str, Any], path: Path | None = None):
         self.data = data
         self.path = path
+        self.warnings: list[str] = []     # start-up warnings found while loading
 
     @classmethod
     def load(cls, repo: Path) -> "Config":
@@ -320,12 +340,16 @@ class Config:
         if path.exists():
             user = tomllib.loads(path.read_text(encoding="utf-8"))
         data = _merge(DEFAULTS, user)
+        from . import profiles
+        warnings = profiles.validate(data, user)    # unknown security profiles fail here, at start-up
         # "extra" permissions are appended rather than replacing the defaults
         for kind, perms in data.get("permissions", {}).items():
             extra = perms.pop("extra", [])
             perms.setdefault("allow", [])
             perms["allow"] = [*perms["allow"], *extra]
-        return cls(data, path)
+        cfg = cls(data, path)
+        cfg.warnings = warnings
+        return cfg
 
     def __getitem__(self, key: str) -> Any:
         return self.data[key]

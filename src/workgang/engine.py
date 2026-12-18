@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import context as ctxmod
-from . import auth, contracts, dag, evidence, faults, integration, ledger, merge, permissions, planlint, redact, scopes, specs
+from . import auth, contracts, dag, evidence, faults, integration, ledger, merge, permissions, planlint, profiles, redact, scopes, specs
 from .config import DEFAULT_TOML, Config
 from .gitops import Git, GitError
 from .models import (ACTIVE, HUMAN_KINDS, TERMINAL, Goal, InboxType, Kind, Mode, Plan, Status, Task)
@@ -143,7 +143,7 @@ class Engine:
         self.integration_lock = self.integrator.lock
         self._resume: list[tuple[str, str]] = []    # what recover() found to carry on with (merge.reconcile)
         self.wake = asyncio.Event()
-        self.warnings: list[str] = []
+        self.warnings: list[str] = list(getattr(self.config, "warnings", []))   # e.g. no security.profile (T34)
         self._status_dirty = True
         self._loop_task: asyncio.Task[Any] | None = None
         self.live_waits: dict[int, asyncio.Future[dict[str, Any]]] = {}
@@ -1314,7 +1314,8 @@ class Engine:
         return SessionSpec(task_id=task.id, cwd=cwd, message=message, role=role, model=model, effort=effort,
                            budget_usd=self.budget_for(task), write_scope=self.effective_scope(task),
                            scope_always=self.scope_always(), allow=self.allow_for(task),
-                           timeouts=Timeouts.from_config(self.config), task=task)
+                           timeouts=Timeouts.from_config(self.config), task=task,
+                           security=profiles.for_task(self.config, task).as_dict())
 
     def _host(self, task: Task, spec: SessionSpec) -> BridgeHost:
         """The engine side of a run (``Host``): Workgang's permission decision with the user's grants (T31), the

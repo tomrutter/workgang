@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .. import auth, permissions
+from .. import auth, permissions, profiles
 from ..models import ACCEPTANCE_SCHEMA, EFFORTS, SIZING_SCHEMA
 from ..questions import ask_user_question_result, format_answers, normalise
 from .base import NOTE_KINDS, AskLive, Bridge, Mailbox, RunContext, _never, format_mail
@@ -169,10 +169,12 @@ class ClaudeBackend:
         return claude_capabilities(self.config)
 
     async def start(self, spec: SessionSpec, host: Host) -> StreamSession:
+        host = profiles.guard(host, spec, self.capabilities(), self.name)
         return StreamSession(lambda s: self._produce(s, spec, host, None, spec.message), backend=self.name,
                              host=host)
 
     async def resume(self, ref: SessionRef, message: str, spec: SessionSpec, host: Host) -> StreamSession:
+        host = profiles.guard(host, spec, self.capabilities(), self.name)
         return StreamSession(lambda s: self._produce(s, spec, host, ref, message), backend=self.name, host=host,
                              ref=ref, resumed=True)
 
@@ -203,6 +205,8 @@ class ClaudeBackend:
             return name + "\0" + json.dumps(args, sort_keys=True, default=str)
 
         reviewer = spec.role == "reviewer"
+        # restricted (T34): Claude Code's prompt-free built-ins are checked too, so nothing is waved through
+        restricted = profiles.of(spec).restricted
         nudge = REVIEWER_NUDGE if reviewer else NUDGE
 
         async def deliver_mail(_input: Any, _tool_use_id: Any, _context: Any) -> dict[str, Any]:
@@ -259,7 +263,7 @@ class ClaudeBackend:
             name = str(data.get("tool_name") or "")
             args = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
             if (not name or name.startswith("mcp__workgang__") or name == "AskUserQuestion"
-                    or name in permissions.NO_PROMPT_TOOLS):
+                    or (name in permissions.NO_PROMPT_TOOLS and not restricted)):
                 return {"continue_": True}    # Workgang's tools, questions, prompt-free built-ins: as before
             decision = host.check_tool(name, args)
             if isinstance(tool_use_id, str) and tool_use_id:
@@ -296,7 +300,7 @@ class ClaudeBackend:
             opts_kwargs["effort"] = spec.effort
         if cfg.get("claude.cli_path"):
             opts_kwargs["cli_path"] = cfg.get("claude.cli_path")
-        if env := auth.session_env(cfg):
+        if env := session_env(cfg, spec):
             opts_kwargs["env"] = env
         tracks_cost = auth.tracks_cost(cfg)
         if spec.budget_usd is not None and tracks_cost:
@@ -420,7 +424,7 @@ class ClaudeBackend:
             kwargs["cli_path"] = cfg.get("claude.cli_path")
         if model := (spec.model or cfg.get("claude.model")):
             kwargs["model"] = model
-        if env := auth.session_env(cfg):
+        if env := session_env(cfg, spec):
             kwargs["env"] = env
         if problem := auth.problem(cfg):
             raise RuntimeError(problem)
@@ -439,16 +443,24 @@ class ClaudeBackend:
 
 def claude_capabilities(config: Any = None) -> Capabilities:
     """Claude Code through the SDK. Token counts arrive with T43; cost is known unless ``claude.auth = "local"``
-    (Claude Code prices local models at Anthropic's rates, which means nothing). ``restricted`` and ``sandboxed``
-    arrive with T33. Cancelling closes the SDK client (T39 decision 6), so ``interrupt`` is ``kill``."""
+    (Claude Code prices local models at Anthropic's rates, which means nothing). ``restricted`` arrived with T34,
+    ``sandboxed`` comes with T36. Cancelling closes the SDK client (T39 decision 6), so ``interrupt`` is ``kill``."""
     cost = config is None or auth.tracks_cost(config)
     return Capabilities(
         resume=True, summarise=True, live_messages="tool_boundary", live_questions=True, workgang_tools="native",
         tool_gating="per_call", transcript="structured", interrupt="kill",
         usage=frozenset({"context", "turns", *(("cost",) if cost else ())}),
         budget_enforcement="backend" if cost else "none", reviewer=True, takeover=True, efforts=EFFORTS,
-        security_profiles=frozenset({"trusted-local"}), session_identity="at_start", model_selection=True,
-        worktree=True)
+        security_profiles=frozenset({"trusted-local", "restricted"}), session_identity="at_start",
+        model_selection=True, worktree=True)
+
+
+def session_env(cfg: Any, spec: Any = None) -> dict[str, str]:
+    """Environment overrides for a session's Claude Code process. The SDK merges them over Workgang's own
+    environment, so under restricted every variable the session may not see is blanked (T34): what is left is
+    the minimal set, Claude Code's credentials for ``claude.auth`` and ``security.env``."""
+    profile = profiles.of(spec)
+    return {**profiles.blanked_env(profile, profiles.claude_env_names(cfg)), **auth.session_env(cfg)}
 
 
 class ClaudeRunner(LegacyRunner):
