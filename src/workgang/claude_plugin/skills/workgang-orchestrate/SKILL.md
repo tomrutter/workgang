@@ -84,6 +84,7 @@ Respond with `workgang respond <item> '<json>'` or `POST /api/inbox/<item>/respo
 | `permission` | `{"decision": "once"}`, `"always"` (for every task of this kind), `"deny"`, or for an out-of-scope write `"widen"` with an optional `"pattern": "packages/api/**"` |
 | `external` | `{"note": "what arrived and where it is"}` |
 | `error` | `{"action": "retry", "text": "hint for the session"}`, or `"restart"`, `"reject"`, `"cancel"` |
+| `check` | The user answers these themselves (`{"verdict": "pass"}`, `"fail"` or `"waive"` with a `"reason"`) in the Workgang inbox or with `workgang respond` / `workgang waive`. The `respond` tool refuses them, and any waiver, because only a person may decide acceptance checks |
 
 A question answered while its session is still waiting live (attended mode) goes straight back into
 that session, which only works through the server's API.

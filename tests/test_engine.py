@@ -3,7 +3,9 @@ import time
 
 from conftest import git, run
 
+from workgang.engine import Engine
 from workgang.models import InboxType, Kind, Mode, Status
+from workgang.runner.fake import FakeRunner
 
 
 def plan_of(engine):
@@ -248,6 +250,46 @@ def test_recovery_after_crash(engine):
     engine.recover()
     task = engine.store.task(t.id)
     assert task.status == Status.READY and "restarted" in task.pending_message
+
+
+def _merging_without_op(engine, repo, land):
+    """A task left `merging` with no merge operation (0.2 and earlier, or during the reviewer step)."""
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "A", "build")
+    engine.refresh()
+    engine.store.set_status(t.id, Status.RUNNING, session_id="abc")
+    wt = engine.git.create_worktree(t.id)
+    (wt / "a.txt").write_text("work\n")
+    git(wt, "add", "a.txt")
+    git(wt, "commit", "-m", "task work")
+    if land:   # the old gate landed it, then the process died before recording anything
+        git(repo, "tag", "-f", f"workgang/pre-{t.id}", "main")
+        git(repo, "merge", "--ff-only", f"workgang/{t.id}")
+    engine.store.set_status(t.id, Status.MERGING)
+    return t
+
+
+def test_recovery_finishes_a_merging_task_whose_work_landed(engine, repo):
+    t = _merging_without_op(engine, repo, land=True)
+    e2 = Engine(repo, runner=FakeRunner())
+    e2.recover()
+    run(e2.wait_idle())
+    task = e2.store.task(t.id)
+    assert task.status == Status.DONE and not task.pending_message
+    assert git(repo, "log", "--format=%s", "main").splitlines().count("task work") == 1
+    assert [c["subject"] for c in e2.store.commits(task_id=t.id)].count("task work") == 1
+    assert [e["data"]["code"] for e in e2.store.events(t.id) if e["type"] == "reconcile"] == ["landed_without_op"]
+    assert sum(1 for e in e2.store.events(t.id) if e["type"] == "merged") == 1
+    assert not e2.git.worktree_exists(t.id) and e2.store.merge_ops(t.id) == []
+
+
+def test_recovery_sends_an_unlanded_merging_task_back(engine, repo):
+    t = _merging_without_op(engine, repo, land=False)
+    e2 = Engine(repo, runner=FakeRunner())
+    e2.recover()
+    task = e2.store.task(t.id)
+    assert task.status == Status.READY and "during the merge" in task.pending_message
+    assert e2.git.worktree_exists(t.id) and not (repo / "a.txt").exists()
 
 
 def test_takeover_then_done(engine, repo):
@@ -912,3 +954,473 @@ def test_cancel_after_the_swap_is_too_late(engine, repo, monkeypatch):
     (op,) = engine.store.merge_ops(t.id)
     assert op["state"] == "COMPLETED"
     assert any(e["data"].get("code") == "cancel_too_late" for e in engine.store.merge_op_events(op["id"]))
+
+
+# ---- acceptance-check evidence (T15) ---------------------------------------------------------------
+def _py(code):
+    import sys
+    return f'"{sys.executable}" -c "{code}"'
+
+
+def test_gate_runs_command_checks_and_stores_evidence_bound_to_the_candidate(engine, repo):
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f",
+                           acceptance=[
+                               {"id": "tests", "command": _py("print('all 3 tests passed')")},
+                               {"id": "lint", "command": _py("import sys; print('E501'); sys.exit(3)"),
+                                "required": False},
+                               {"id": "sign-off", "kind": "human", "description": "Tom likes it",
+                                "required": False},
+                           ])
+    run(engine.wait_idle())
+
+    assert engine.store.task(t.id).status == Status.DONE   # optional checks are recorded, never enforced (T16)
+    (op,) = engine.store.merge_ops(t.id)
+    rows = engine.store.evidence(t.id)
+    assert [r["check_id"] for r in rows] == ["tests", "lint"]          # command checks only
+    tests, lint = rows
+    from workgang.specs import check_version
+    task = engine.store.task(t.id)
+    for row, check in zip(rows, task.acceptance):
+        assert row["sha"] == op["validated_sha"] == op["landed_sha"]   # the candidate the gate tested
+        assert row["op_id"] == op["id"] and row["kind"] == "command" and row["command"] == check["command"]
+        assert row["check_version"] == check_version(check)
+        assert row["started_at"] <= row["finished_at"] and row["created_at"]
+        log = repo / row["log_path"]
+        assert row["log_path"].startswith(f".workgang/evidence/{t.id}/") and log.exists()
+        assert log.read_bytes().decode().strip() == row["output"].strip()
+    assert (tests["status"], tests["exit_code"], tests["required"]) == ("passed", 0, True)
+    assert "all 3 tests passed" in tests["output"]
+    assert (lint["status"], lint["exit_code"], lint["required"]) == ("failed", 3, False) and "E501" in lint["output"]
+    # the logs are gitignored, the checkout stays clean
+    assert git(repo, "status", "--porcelain") == ""
+    assert git(repo, "check-ignore", tests["log_path"]) == tests["log_path"]
+    assert ".workgang/evidence/" in (repo / ".gitignore").read_text()
+    # each row has its event, correlated with the op and the tested commit
+    evs = [e for e in engine.store.events(t.id) if e["type"] == "evidence"]
+    assert [(e["data"]["evidence_id"], e["commit_sha"], e["op_id"]) for e in evs] == [
+        (r["id"], r["sha"], op["id"]) for r in rows]
+    gate = next(e for e in engine.store.merge_op_events(op["id"]) if e["type"] == "merge_step"
+                and e["data"]["step"] == "VALIDATING" and e["data"]["phase"] == "observed")
+    assert gate["data"]["checks"] == {"tests": "passed", "lint": "failed"} and "lint" in gate["reason"]
+    states = {s["id"]: s["state"] for s in engine.acceptance_status(t.id)}
+    assert states == {"tests": "passed", "lint": "failed", "sign-off": "none"}
+
+
+def test_amending_the_branch_makes_evidence_stale(engine, repo, tmp_path):
+    from workgang import evidence
+    from workgang.github import PrStatus
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+    git(repo, "remote", "add", "origin", str(origin))
+    git(repo, "push", "-u", "origin", "main")
+    engine.config.data["git"]["land"] = "pr"
+    engine.github = gh = FakeGitHub()
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write feat.txt v1\nfake: commit feat",
+                           acceptance=[{"id": "tests", "command": _py("print('ok')")}])
+
+    async def go():
+        await engine.wait_idle()
+        assert engine.store.task(t.id).status == Status.PR_OPEN
+        (first,) = engine.store.evidence(t.id)
+        head = engine.git.worktree_head(t.id)
+        assert first["sha"] == head and first["status"] == "passed"
+        assert engine.acceptance_status(t.id)[0]["state"] == "passed"
+
+        # amend the branch: same check, new commit -> the evidence no longer speaks for it
+        wt = engine.git.worktree_path(t.id)
+        git(wt, "commit", "--amend", "-m", "feat (amended)")
+        amended = engine.git.worktree_head(t.id)
+        assert amended != head and evidence.is_stale(first, amended)
+        st = engine.acceptance_status(t.id)[0]
+        assert st["state"] == "stale" and st["evidence_id"] is None and st["stale_ids"] == [first["id"]]
+
+        # CI fails, the session commits a fix and the gate runs again: new evidence for the new SHA
+        gh.statuses.append(PrStatus(state="OPEN", head_sha="abc",
+                                    failed_checks=[{"name": "tests", "url": "https://x/actions/runs/1/job/2"}]))
+        await engine.poll_prs(force=True)
+        await engine.wait_idle()
+        assert engine.store.task(t.id).status == Status.PR_OPEN
+        old, new = engine.store.evidence(t.id)
+        assert old == first                                   # never updated in place
+        assert new["sha"] == engine.git.worktree_head(t.id) != first["sha"]
+        st = engine.acceptance_status(t.id)[0]
+        assert st["state"] == "passed" and st["evidence_id"] == new["id"] and st["stale_ids"] == [first["id"]]
+
+    run(go())
+
+
+def test_editing_a_check_makes_its_evidence_stale(engine, repo):
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f",
+                           acceptance=[{"id": "tests", "command": _py("print(1)"), "description": "v1"}])
+    run(engine.wait_idle())
+    assert engine.acceptance_status(t.id)[0]["state"] == "passed"
+    engine.store.update_task(t.id, acceptance=[{"id": "tests", "description": "reworded", "kind": "command",
+                                                "command": _py("print(1)"), "required": True}])
+    assert engine.acceptance_status(t.id)[0]["state"] == "passed"     # the description is not part of the version
+    engine.store.update_task(t.id, acceptance=[{"id": "tests", "description": "", "kind": "command",
+                                                "command": _py("print(2)"), "required": True}])
+    assert engine.acceptance_status(t.id)[0]["state"] == "stale"
+
+
+def test_evidence_rows_are_never_updated_in_place(engine, repo, tmp_path):
+    import sqlite3
+
+    import pytest
+
+    from workgang import evidence
+    counter = tmp_path / "runs"
+    script = tmp_path / "check.py"
+    script.write_text("import pathlib, sys\n"
+                      f"p = pathlib.Path({str(counter)!r})\n"
+                      "n = int(p.read_text()) if p.exists() else 0\n"
+                      "p.write_text(str(n + 1))\n"
+                      "sys.stdout.write('x' * 30000 + '\\nEND\\n')\n"
+                      "sys.exit(0 if n else 1)\n", newline="\n")
+    import sys
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f",
+                           acceptance=[{"id": "flaky", "command": f'"{sys.executable}" "{script}"',
+                                        "required": False}])   # optional: the failure is kept, not sent back
+    run(engine.wait_idle())
+    (row,) = engine.store.evidence(t.id)
+    assert row["status"] == "failed" and row["log_bytes"] > evidence.INLINE_MAX
+    assert row["output_truncated"] and row["output"].rstrip().endswith("END")
+    assert len(row["output"].encode()) < evidence.INLINE_MAX + 100            # the tail, plus a marker line
+    assert len((repo / row["log_path"]).read_bytes()) == row["log_bytes"]     # the full log, under 1 MB
+
+    with pytest.raises(sqlite3.DatabaseError, match="immutable"):
+        engine.store.db.execute("UPDATE evidence SET status='passed' WHERE id=?", (row["id"],))
+    with pytest.raises(sqlite3.DatabaseError, match="immutable"):
+        engine.store.db.execute("DELETE FROM evidence WHERE id=?", (row["id"],))
+
+    # running the checks again on the same SHA: a failure from another op is re-run and gets its own row;
+    # within one op (a resumed gate) a recorded result is reused, and so is a pass for any later op
+    task, wt, sha = engine.store.task(t.id), repo, row["sha"]
+    again = evidence.run_checks(engine.store, engine.fdir, task, wt, sha, op_id="M900", timeout_s=60)
+    assert again[0]["status"] == "passed" and again[0]["id"] != row["id"]
+    assert evidence.run_checks(engine.store, engine.fdir, task, wt, sha, op_id="M900", timeout_s=60) == again
+    assert evidence.run_checks(engine.store, engine.fdir, task, wt, sha, op_id="M901", timeout_s=60) == again
+    assert counter.read_text() == "2"
+    assert engine.store.evidence(t.id) == [row, again[0]]
+    with pytest.raises(sqlite3.IntegrityError):   # one pass per (task, check, version, SHA)
+        engine.store.insert_evidence({k: v for k, v in again[0].items() if k not in ("id", "created_at")}
+                                     | {"op_id": "M902"})
+
+
+def test_check_that_times_out_is_recorded(engine, repo):
+    from workgang import evidence
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Slow", "build", acceptance=[
+        {"id": "slow", "command": _py("import time; print('starting', flush=True); time.sleep(30)")}])
+    row = evidence.run_checks(engine.store, engine.fdir, engine.store.task(t.id), repo, "a" * 40, op_id="M1",
+                              timeout_s=1)[0]
+    assert row["status"] == "timed_out" and row["exit_code"] is None and "timed out after 1s" in row["output"]
+
+
+def test_resumed_gate_reuses_evidence_for_the_same_candidate(engine, repo, tmp_path):
+    """T7 re-runs the gate of an op left in VALIDATING on the same candidate: the evidence is not duplicated."""
+    import sys
+
+    from test_merge_ops import FEATURE, crash_at, recover_and_run
+    counter = tmp_path / "check_runs"
+    script = tmp_path / "check.py"
+    script.write_text("import pathlib\n"
+                      f"p = pathlib.Path({str(counter)!r})\n"
+                      "p.write_text(str(int(p.read_text()) + 1 if p.exists() else 1))\n", newline="\n")
+    t = engine.create_task(plan_of(engine).id, "Feature", "build", FEATURE,
+                           acceptance=[{"id": "tests", "command": f'"{sys.executable}" "{script}"'}])
+    with crash_at(point="gate.after"):              # checks ran and were stored; the verdict was not recorded
+        run(engine.wait_idle())
+    op = engine.store.open_merge_op(t.id)
+    (row,) = engine.store.evidence(t.id)
+    assert op["state"] == "VALIDATING" and row["sha"] == op["rebased_sha"] and counter.read_text() == "1"
+
+    e2 = recover_and_run(engine)
+    assert e2.store.task(t.id).status == Status.DONE
+    assert e2.store.evidence(t.id) == [row] and counter.read_text() == "1"
+    assert e2.store.merge_ops(t.id)[-1]["landed_sha"] == row["sha"]
+    assert e2.acceptance_status(t.id)[0]["state"] == "passed"
+
+
+# ---- enforcement: evidence before merge, human checks, audited waivers (T16) ------------------------
+def _op_states(engine, op_id):
+    return [e["new_state"] for e in engine.store.merge_op_events(op_id) if e["type"] == "merge_step" and e["new_state"]]
+
+
+def test_completion_alone_does_not_merge_and_a_failed_required_check_blocks_it(engine, repo):
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f",
+                           acceptance=[{"id": "tests", "command": _py("import sys; print('2 failed'); sys.exit(1)")}])
+    run(engine.wait_idle())
+
+    task = engine.store.task(t.id)
+    assert task.status == Status.ERROR and task.fix_attempts == 2        # each failure went back for a fix
+    assert not (repo / "src" / "f.txt").exists()                        # never reached main
+    ops = engine.store.merge_ops(t.id)
+    assert len(ops) == 3 and all(o["state"] == "FAILED_CHECKS" and not o["landed_sha"] for o in ops)
+    assert all("ROLLBACK_POINT_CREATED" not in _op_states(engine, o["id"]) for o in ops)
+    fixes = [e for e in engine.store.events(t.id) if e["type"] == "status" and e["data"].get("code") == "gate_failed"]
+    assert fixes and "acceptance" in fixes[0]["reason"]
+    (item,) = engine.store.inbox(task_id=t.id)
+    assert item.type == InboxType.ERROR and item.payload["stage"] == "acceptance" and item.payload["checks"] == ["tests"]
+    assert "2 failed" in item.payload["reason"]
+    assert engine.acceptance_status(t.id)[0]["state"] == "failed"
+
+
+def test_session_is_told_which_check_failed(engine, repo, tmp_path):
+    flag = tmp_path / "fixed"
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f",
+                           acceptance=[{"id": "tests", "command": _py(
+                               f"import pathlib, sys; p = pathlib.Path(r'{flag}'); ok = p.exists(); p.touch(); "
+                               "print('ok' if ok else 'test_x FAILED'); sys.exit(0 if ok else 1)")}])
+    run(engine.wait_idle())
+    task = engine.store.task(t.id)
+    assert task.status == Status.DONE and task.fix_attempts == 1
+    first, second = engine.store.merge_ops(t.id)
+    assert first["state"] == "FAILED_CHECKS" and second["state"] == "COMPLETED"
+    sent = [e for e in engine.store.events(t.id) if e["type"] == "status" and e["data"].get("code") == "gate_failed"]
+    assert sent and sent[0]["actor"] == "ci"
+    assert [r["status"] for r in engine.store.evidence(t.id)] == ["failed", "passed"]
+
+
+def test_waiver_from_the_inbox_lets_it_merge_and_is_logged_with_its_reason(engine, repo):
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f",
+                           acceptance=[{"id": "tests", "command": _py("import sys; sys.exit(1)")},
+                                       {"id": "docs", "command": _py("print('fine')")}])
+
+    async def go():
+        await engine.wait_idle()
+        (item,) = engine.store.inbox(task_id=t.id)
+        import pytest
+        with pytest.raises(ValueError, match="only a person"):       # an agent relaying through MCP
+            await engine.respond(item.id, {"action": "waive", "reason": "flaky"}, actor="agent")
+        with pytest.raises(ValueError, match="needs a reason"):
+            await engine.respond(item.id, {"action": "waive"})
+        assert engine.store.inbox_item(item.id).open
+        assert not [r for r in engine.store.evidence(t.id) if r["status"] == "waived"]
+        await engine.respond(item.id, {"action": "waive", "reason": "the suite needs a GPU; checked by hand",
+                                       "by": "Tom"})
+        await engine.wait_idle()
+
+    run(go())
+    task = engine.store.task(t.id)
+    assert task.status == Status.DONE and (repo / "src" / "f.txt").read_text().strip() == "feature"
+    st = {s["id"]: s for s in engine.acceptance_status(t.id)}
+    assert st["tests"]["state"] == "waived" and st["docs"]["state"] == "passed"
+    waiver = next(r for r in engine.store.evidence(t.id) if r["status"] == "waived")
+    assert waiver["check_id"] == "tests" and "Tom" in waiver["output"] and "GPU" in waiver["output"]
+    ev = next(e for e in engine.store.events(t.id) if e["type"] == "waiver")
+    assert ev["actor"] == "user" and ev["data"]["by"] == "Tom" and "GPU" in ev["data"]["reason"]
+    assert ev["data"]["check_version"] == st["tests"]["version"]
+    decisions = (repo / ".workgang/context/decisions.md").read_text()
+    assert "Waived acceptance check `tests`" in decisions and "by Tom" in decisions and "needs a GPU" in decisions
+    evs = [e for e in engine.store.events(t.id) if e["type"] == "evidence" and e["data"]["status"] == "waived"]
+    assert evs and evs[0]["actor"] == "user"
+
+
+def test_pending_human_check_blocks_the_merge_until_a_person_passes_it(engine, repo):
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f",
+                           acceptance=[{"id": "tests", "command": _py("print('ok')")},
+                                       {"id": "looks", "kind": "human", "description": "The page looks right"},
+                                       {"id": "later", "kind": "human", "description": "nice to have",
+                                        "required": False},
+                                       {"id": "rev", "kind": "review", "description": "advisory"}])
+
+    async def go():
+        await engine.wait_idle()
+        assert engine.store.task(t.id).status == Status.MERGING
+        op = engine.store.open_merge_op(t.id)
+        assert op["state"] == "AWAITING_CHECKS" and op["validated_sha"]
+        assert not (repo / "src" / "f.txt").exists()
+        (item,) = engine.store.inbox(task_id=t.id)               # only the required human check is asked
+        assert item.type == InboxType.CHECK and item.payload["check_id"] == "looks"
+        assert item.payload["candidate"] == op["validated_sha"] and item.payload["op_id"] == op["id"]
+        r = engine.schedule().reasons[t.id]
+        assert r["rule"] == "needs_human" and r["inbox"] == [item.id]
+        import pytest
+        with pytest.raises(ValueError, match="only a person"):
+            await engine.respond(item.id, {"verdict": "pass"}, actor="agent")
+        with pytest.raises(ValueError, match="verdict"):
+            await engine.respond(item.id, {"verdict": "maybe"})
+        assert engine.store.inbox_item(item.id).open
+        await engine.respond(item.id, {"verdict": "pass", "text": "checked on staging"})
+        await engine.wait_idle()
+
+    run(go())
+    assert engine.store.task(t.id).status == Status.DONE
+    (op,) = engine.store.merge_ops(t.id)
+    order = _op_states(engine, op["id"])
+    assert order[order.index("AWAITING_CHECKS") + 1] == "ROLLBACK_POINT_CREATED"   # nothing moved: no re-run
+    human = next(r for r in engine.store.evidence(t.id) if r["kind"] == "human")
+    assert human["status"] == "passed" and human["sha"] == op["validated_sha"] and "Test" in human["output"]
+    ev = next(e for e in engine.store.events(t.id) if e["type"] == "evidence" and e["data"]["kind"] == "human")
+    assert ev["actor"] == "user"
+    st = {s["id"]: s["state"] for s in engine.acceptance_status(t.id)}
+    assert st == {"tests": "passed", "looks": "passed", "later": "none", "rev": "none"}
+
+
+def test_failed_human_check_goes_back_for_a_fix_and_is_asked_again(engine, repo):
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f",
+                           acceptance=[{"id": "looks", "kind": "human", "description": "The page looks right"}])
+
+    async def go():
+        await engine.wait_idle()
+        (item,) = engine.store.inbox(task_id=t.id)
+        await engine.respond(item.id, {"verdict": "fail", "text": "the header overlaps the logo"})
+        task = engine.store.task(t.id)
+        assert task.fix_attempts == 1 and "header overlaps" in task.pending_message
+        assert engine.store.merge_ops(t.id)[0]["state"] == "FAILED_CHECKS"
+        await engine.wait_idle()                     # the session fixes it and completes again
+        assert engine.store.task(t.id).status == Status.MERGING
+        (again,) = engine.store.inbox(task_id=t.id)
+        assert again.id != item.id and again.payload["check_id"] == "looks"
+        import pytest
+        with pytest.raises(ValueError, match="needs a reason"):
+            await engine.waive_check(t.id, "looks", "  ")
+        with pytest.raises(ValueError, match="only a person"):
+            await engine.waive_check(t.id, "looks", "trust me", actor="agent")
+        await engine.waive_check(t.id, "looks", "Tom checked it on the call", by="Tom")
+        await engine.wait_idle()
+
+    run(go())
+    assert engine.store.task(t.id).status == Status.DONE
+    ops = engine.store.merge_ops(t.id)
+    assert [o["state"] for o in ops] == ["FAILED_CHECKS", "COMPLETED"]
+    order = _op_states(engine, ops[1]["id"])   # the waiver's decision-log commit moved main: validated again
+    assert order[order.index("AWAITING_CHECKS") + 1] == "REBASING"
+    assert [r["status"] for r in engine.store.evidence(t.id)] == ["failed", "waived"]
+    assert "Tom checked it on the call" in (repo / ".workgang/context/decisions.md").read_text()
+
+
+def test_waiver_survives_a_rebase_but_not_an_edit_of_the_check(engine, repo):
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f",
+                           acceptance=[{"id": "looks", "kind": "human", "description": "v1"}])
+
+    async def go():
+        await engine.wait_idle()
+        await engine.waive_check(t.id, "looks", "not needed for this change")
+        await engine.wait_idle()
+        import pytest
+        with pytest.raises(ValueError, match="already waived"):
+            await engine.waive_check(t.id, "looks", "again")
+
+    run(go())
+    assert engine.store.task(t.id).status == Status.DONE
+    assert engine.acceptance_status(t.id)[0]["state"] == "waived"      # head moved by the rebase; still waived
+    engine.store.update_task(t.id, acceptance=[{"id": "looks", "kind": "human", "description": "v1",
+                                                "required": False}])
+    assert engine.acceptance_status(t.id)[0]["state"] == "stale"       # a new version needs a new waiver
+
+
+def test_cancel_while_waiting_for_a_human_check_aborts_at_once(engine, repo):
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f",
+                           acceptance=[{"id": "looks", "kind": "human", "description": "The page looks right"}])
+
+    async def go():
+        await engine.wait_idle()
+        await engine.task_action(t.id, "cancel")
+
+    run(go())
+    assert engine.store.task(t.id).status == Status.CANCELLED
+    assert engine.store.merge_ops(t.id)[0]["state"] == "ABORTED"
+    assert engine.store.inbox(task_id=t.id) == []
+    assert not (repo / "src" / "f.txt").exists()
+
+
+def test_waiting_for_a_human_check_survives_a_restart(engine, repo):
+    from test_merge_ops import reconcile_codes, recover_and_run, restart
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f",
+                           acceptance=[{"id": "looks", "kind": "human", "description": "The page looks right"}])
+    run(engine.wait_idle())
+    (item,) = engine.store.inbox(task_id=t.id)
+
+    e2 = recover_and_run(engine)                       # restart: the op still waits, the task stays merging
+    assert e2.store.task(t.id).status == Status.MERGING
+    assert e2.store.open_merge_op(t.id)["state"] == "AWAITING_CHECKS"
+    assert [i.id for i in e2.store.inbox(task_id=t.id)] == [item.id]
+    assert "awaiting_checks" in reconcile_codes(e2, t.id)
+    assert e2.git.worktree_exists(t.id)                # not pruned as an orphan
+
+    async def answer():
+        await e2.respond(item.id, {"verdict": "pass"})
+        await e2.wait_idle()
+
+    run(answer())
+    assert e2.store.task(t.id).status == Status.DONE and (repo / "src" / "f.txt").exists()
+
+    # a verdict recorded just before a crash (item answered, merge not yet carried on) is picked up on restart
+    t2 = e2.create_task(p.id, "Second", "build", "fake: write src/g.txt g\nfake: commit add g",
+                        acceptance=[{"id": "looks", "kind": "human", "description": "The page looks right"}])
+    run(e2.wait_idle())
+    (item2,) = e2.store.inbox(task_id=t2.id)
+    from workgang import evidence
+    op = e2.store.open_merge_op(t2.id)
+    task2 = e2.store.task(t2.id)
+    e2.store.resolve_inbox(item2.id, {"verdict": "pass"})
+    evidence.record_human(e2.store, task2, task2.acceptance[0], "passed", sha=op["validated_sha"], op_id=op["id"],
+                          by="Tom")
+    e3 = recover_and_run(e2)
+    assert "checks_resolved" in reconcile_codes(e3, t2.id)
+    assert e3.store.task(t2.id).status == Status.DONE and (repo / "src" / "g.txt").exists()
+
+    # an answered item whose verdict was lost is asked again
+    t3 = e3.create_task(p.id, "Third", "build", "fake: write src/h.txt h\nfake: commit add h",
+                        acceptance=[{"id": "looks", "kind": "human", "description": "The page looks right"}])
+    run(e3.wait_idle())
+    (item3,) = e3.store.inbox(task_id=t3.id)
+    e3.store.resolve_inbox(item3.id, {"verdict": "pass"})
+    e4 = restart(e3)
+    e4.recover()
+    (item4,) = e4.store.inbox(task_id=t3.id)
+    assert item4.id != item3.id and item4.payload["check_id"] == "looks"
+
+
+def test_editing_away_a_pending_human_check_lets_the_merge_go_on(engine, repo):
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f",
+                           acceptance=[{"id": "looks", "kind": "human", "description": "The page looks right"}])
+
+    async def go():
+        await engine.wait_idle()
+        assert engine.store.open_merge_op(t.id)["state"] == "AWAITING_CHECKS"
+        engine.edit_task(t.id, acceptance=[{"id": "looks", "kind": "human", "description": "The page looks right",
+                                            "required": False}])
+        await engine.wait_idle()
+
+    run(go())
+    assert engine.store.task(t.id).status == Status.DONE
+
+
+def test_human_check_in_pull_request_mode_waits_before_the_push(engine, repo, tmp_path):
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+    git(repo, "remote", "add", "origin", str(origin))
+    git(repo, "push", "-u", "origin", "main")
+    engine.config.data["git"]["land"] = "pr"
+    engine.github = gh = FakeGitHub()
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write feat.txt v1\nfake: commit feat",
+                           acceptance=[{"id": "looks", "kind": "human", "description": "The page looks right"}])
+
+    async def go():
+        await engine.wait_idle()
+        op = engine.store.open_merge_op(t.id)
+        assert op["state"] == "AWAITING_CHECKS" and not gh.created
+        (item,) = engine.store.inbox(task_id=t.id)
+        await engine.respond(item.id, {"verdict": "pass"})
+        await engine.wait_idle()
+        assert engine.store.task(t.id).status == Status.PR_OPEN
+        order = _op_states(engine, op["id"])
+        assert order[order.index("AWAITING_CHECKS") + 1] == "PUSHING"
+
+    run(go())

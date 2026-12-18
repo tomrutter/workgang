@@ -258,3 +258,45 @@ def test_proposal_tool_rejects_bad_checks_and_warns_about_missing_ones(engine):
                                {"key": "b", "title": "y", "kind": "build",
                                 "acceptance": [{"id": "t", "kind": "command", "command": "pytest"}]}])
     assert "draft tasks recorded" in ok and "build task(s) a have no command acceptance check" in ok
+
+
+# ---- waivers and human checks over the API and MCP (T16) ---------------------------------------------
+def test_http_waive_needs_a_reason_and_records_who(engine):
+    pytest.importorskip("httpx")
+    from starlette.testclient import TestClient
+
+    from workgang.server import create_app
+    p = a_plan(engine)
+    t = engine.create_task(p.id, "Build", "build", acceptance=CANONICAL)
+    with TestClient(create_app(engine, start_engine=False), base_url="http://127.0.0.1:8765") as c:
+        url = f"/api/tasks/{t.id}/checks/columns/waive"
+        r = c.post(url, json={"reason": " "})
+        assert r.status_code == 400 and "needs a reason" in r.text
+        assert c.post(f"/api/tasks/{t.id}/checks/nope/waive", json={"reason": "x"}).status_code == 400
+        assert c.post("/api/tasks/T999/checks/columns/waive", json={"reason": "x"}).status_code == 404
+        r = c.post(f"/api/tasks/{t.id}/checks/{CANONICAL[2]['id']}/waive", json={"reason": "x"})
+        assert r.status_code == 400 and "advisory" in r.text          # review checks are never waived
+        r = c.post(url, json={"reason": "finance signed off by email", "by": "Tom"})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["waiver"]["status"] == "waived" and "Tom" in body["waiver"]["output"]
+        assert {s["id"]: s["state"] for s in body["acceptance"]}["columns"] == "waived"
+        assert c.post(url, json={"reason": "again"}).status_code == 400   # once per check version
+    assert "finance signed off by email" in (engine.repo / ".workgang/context/decisions.md").read_text()
+
+
+def test_an_agent_cannot_answer_a_human_check_or_waive_through_mcp(engine):
+    p = a_plan(engine)
+    t = engine.create_task(p.id, "Build", "build", "fake: write src/x.txt x\nfake: commit x",
+                           acceptance=[{"id": "looks", "kind": "human", "description": "Looks right"}])
+    run(engine.wait_idle())
+    (item,) = engine.store.inbox(task_id=t.id)
+    assert item.type == "check"
+    from test_mcp_server import InProcessHttp
+    for server in (Server(Project(engine.repo)), Server(Project(engine.repo, http=InProcessHttp(engine)))):
+        for response in ({"verdict": "pass"}, {"verdict": "waive", "reason": "fine"},
+                         {"action": "waive", "reason": "x"}):
+            res = server.call_tool("respond", {"item_id": item.id, "response": response})
+            assert res["isError"] and "person" in res["content"][0]["text"]
+    assert engine.store.inbox_item(item.id).open and engine.store.task(t.id).status == Status.MERGING
+    assert not [r for r in engine.store.evidence(t.id) if r["kind"] == "human" or r["status"] == "waived"]

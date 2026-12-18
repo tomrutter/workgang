@@ -235,12 +235,21 @@ def t_inbox(p: Project, a: dict[str, Any]) -> Any:
     return out
 
 
+PERSON_ONLY = ("Acceptance checks are confirmed, failed or waived by a person only (T16): ask the user to answer "
+               "it in the Workgang inbox, or with `workgang respond` / `workgang waive` themselves.")
+
+
 def t_respond(p: Project, a: dict[str, Any]) -> Any:
     item, response = int(a["item_id"]), a["response"]
+    if isinstance(response, dict) and str(response.get("action", "")) == "waive":
+        raise ToolError(PERSON_ONLY)
     if h := p.http():
+        items = h.call("GET", "/api/inbox")
+        if any(isinstance(i, dict) and i.get("id") == item and i.get("type") == "check" for i in items or []):
+            raise ToolError(PERSON_ONLY)
         return h.call("POST", f"/api/inbox/{item}/respond", response)
     try:
-        asyncio.run(p.engine().respond(item, response))
+        asyncio.run(p.engine().respond(item, response, actor="agent"))
     except (KeyError, ValueError) as e:
         raise ToolError(str(e)) from None
     return {"ok": True}

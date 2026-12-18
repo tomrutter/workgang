@@ -112,6 +112,7 @@ export function Item({ it, onDone, picked, onPick, onLink, linked = [] }: {
     permission: "Permission requested",
     external: "Waiting for external data",
     error: it.payload?.kind === "blocked" ? "Blocked" : it.payload?.kind === "budget" ? "Spending cap reached" : "Failed",
+    check: "Confirm a human check",
   };
   const unlink = async () => {
     setErr("");
@@ -154,6 +155,7 @@ export function Item({ it, onDone, picked, onPick, onLink, linked = [] }: {
       {it.type === "permission" && <PermissionBox payload={it.payload} busy={busy} onSubmit={respond} />}
       {it.type === "external" && <ExternalBox payload={it.payload} busy={busy} onSubmit={respond} />}
       {it.type === "error" && <ErrorBox it={it} busy={busy} onSubmit={respond} />}
+      {it.type === "check" && <CheckBox payload={it.payload} busy={busy} onSubmit={respond} />}
       {err && <p className="error-text">{err}</p>}
     </article>
   );
@@ -250,9 +252,42 @@ function ExternalBox({ payload, busy, onSubmit }: { payload: any; busy: boolean;
   );
 }
 
+/** A required human acceptance check: the merge gate passed and waits for a person (T16). */
+function CheckBox({ payload, busy, onSubmit }: { payload: any; busy: boolean; onSubmit: (b: unknown) => void }) {
+  const [text, setText] = useState("");
+  return (
+    <div className="form">
+      <p><b>{payload.check_id}</b>: {payload.description}</p>
+      <p className="muted">Candidate <code>{String(payload.candidate || "").slice(0, 12)}</code> on <code>{payload.branch}</code> passed the merge gate. It lands once you pass this check.</p>
+      <label>Note (required to waive)<textarea rows={2} value={text} onChange={(e) => setText(e.target.value)}
+        placeholder="What you checked, what is wrong, or why the check can be skipped" /></label>
+      <div className="row wrap">
+        <button disabled={busy} onClick={() => onSubmit({ verdict: "pass", text })}>Pass</button>
+        <button className="quiet" disabled={busy} onClick={() => onSubmit({ verdict: "fail", text })}>Fail (send back for a fix)</button>
+        <button className="danger" disabled={busy || !text.trim()} onClick={() => onSubmit({ verdict: "waive", reason: text })}>Waive</button>
+      </div>
+    </div>
+  );
+}
+
 function ErrorBox({ it, busy, onSubmit }: { it: InboxItem; busy: boolean; onSubmit: (b: unknown) => void }) {
   const [text, setText] = useState("");
   const blocked = it.payload.kind === "blocked";
+  if (it.payload.stage === "acceptance") {
+    const checks: string[] = it.payload.checks || [];
+    return (
+      <div className="form">
+        <pre className="code error-log">{it.payload.reason}</pre>
+        <label>Note for the retry, or the reason to waive {checks.join(", ")}<textarea rows={2} value={text} onChange={(e) => setText(e.target.value)} /></label>
+        <div className="row wrap">
+          <button disabled={busy} onClick={() => onSubmit({ action: "retry", text })}>Retry</button>
+          <button className="danger" disabled={busy || !text.trim() || checks.length === 0}
+            onClick={() => onSubmit({ action: "waive", reason: text, checks })}>Waive and merge</button>
+          <button className="danger" disabled={busy} onClick={() => onSubmit({ action: "reject" })}>Reject task</button>
+        </div>
+      </div>
+    );
+  }
   if (it.payload.kind === "budget") {
     return (
       <div className="form">

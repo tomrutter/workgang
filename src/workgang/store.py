@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -17,7 +18,7 @@ from .specs import SchemaError
 # SCHEMA_VERSION (decision T2/1A): ``Store`` migrates an older database in place when it opens it, after copying
 # it to ``<git dir>/workgang-backups/``. ``user_version`` 0 or 1 is the 0.1/0.2 layout (1 was written by
 # ``workgang upgrade`` for file schema 1), with any subset of the ad-hoc columns below.
-DB_VERSION = 4
+DB_VERSION = 5
 EVENT_V = 1   # the structured event record; ``v = 0`` marks rows written before it
 
 SCHEMA = """
@@ -165,6 +166,39 @@ def _db_migration_4(con: sqlite3.Connection) -> None:
             con.execute(stmt)
 
 
+# Acceptance-check evidence (T15; decision T13). One immutable row per run of a check by the merge gate on a candidate
+# SHA: rows are only ever inserted (triggers refuse UPDATE and DELETE). A passed run is recorded at most once per
+# (task, check, version, SHA); a failed or timed-out run at most once per op (a resumed gate reuses it).
+EVIDENCE_COLS = ["id", "task_id", "check_id", "check_version", "kind", "command", "required", "sha", "op_id",
+                 "session_id", "status", "exit_code", "started_at", "finished_at", "output", "output_truncated",
+                 "log_path", "log_bytes", "created_at"]
+EVIDENCE_DDL = """
+CREATE TABLE IF NOT EXISTS evidence (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT NOT NULL, check_id TEXT NOT NULL, check_version TEXT NOT NULL, kind TEXT NOT NULL,
+  command TEXT DEFAULT '', required INTEGER DEFAULT 1, sha TEXT NOT NULL, op_id TEXT DEFAULT '',
+  session_id TEXT DEFAULT '', status TEXT NOT NULL, exit_code INTEGER,
+  started_at REAL, finished_at REAL, output TEXT DEFAULT '', output_truncated INTEGER DEFAULT 0,
+  log_path TEXT DEFAULT '', log_bytes INTEGER DEFAULT 0, created_at REAL
+);
+CREATE INDEX IF NOT EXISTS evidence_task ON evidence(task_id, id);
+CREATE UNIQUE INDEX IF NOT EXISTS evidence_one_pass ON evidence(task_id, check_id, check_version, sha)
+  WHERE status = 'passed';
+CREATE UNIQUE INDEX IF NOT EXISTS evidence_one_per_op ON evidence(task_id, check_id, check_version, sha, op_id);
+CREATE TRIGGER IF NOT EXISTS evidence_no_update BEFORE UPDATE ON evidence
+  BEGIN SELECT RAISE(ABORT, 'evidence is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS evidence_no_delete BEFORE DELETE ON evidence
+  BEGIN SELECT RAISE(ABORT, 'evidence is immutable'); END
+"""
+
+
+def _db_migration_5(con: sqlite3.Connection) -> None:
+    """4 -> 5: immutable, commit-bound acceptance-check evidence (T15)."""
+    for stmt in re.split(r";\n", EVIDENCE_DDL):
+        if stmt.strip():
+            con.execute(stmt)
+
+
 # Entry n takes the database from version n to n + 1. Every step must be safe to re-run on a database that
 # already has its changes: a ``user_version`` of 1 may or may not have had migration 1 applied (see above).
 DB_MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None]]] = [
@@ -172,6 +206,7 @@ DB_MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None]]] = [
     ("structured, append-only events (actor, reason, previous and new state, correlation ids)", _db_migration_2),
     ("tasks keep structured acceptance checks", _db_migration_3),
     ("merge operations with their intent and observed SHAs", _db_migration_4),
+    ("immutable acceptance-check evidence bound to the tested commit", _db_migration_5),
 ]
 assert len(DB_MIGRATIONS) == DB_VERSION
 
@@ -595,6 +630,47 @@ class Store:
             cur = self.db.execute(f"UPDATE merge_ops SET cancel_requested=?, updated_at=? WHERE id=? AND "
                                   f"finished_at IS NULL AND state IN ({marks})", [value, time.time(), op_id, *states])
         return cur.rowcount == 1
+
+    # ---- acceptance-check evidence (T15) ------------------------------------------------------
+    # Insert-only: there is no update or delete method, and triggers in the database refuse both.
+    @staticmethod
+    def _evidence_dict(r: sqlite3.Row) -> dict[str, Any]:
+        d = {c: r[c] for c in EVIDENCE_COLS}
+        d["required"] = bool(d["required"])
+        d["output_truncated"] = bool(d["output_truncated"])
+        return d
+
+    def insert_evidence(self, row: dict[str, Any], *, reason: str = "", actor: str = "git") -> dict[str, Any]:
+        """Record one evidence row and its ``evidence`` event (correlated by op and commit) in one transaction.
+        ``actor`` is ``git`` for the merge gate's runs and ``user`` for human verdicts and waivers (T16)."""
+        unknown = set(row) - set(EVIDENCE_COLS)
+        if unknown or "id" in row:
+            raise ValueError(f"bad evidence columns: {sorted(unknown | ({'id'} & set(row)))}")
+        row = {**row, "created_at": time.time()}
+        with self.transaction():
+            cur = self.db.execute(f"INSERT INTO evidence({','.join(row)}) VALUES({','.join('?' * len(row))})",
+                                  list(row.values()))
+            eid = int(cur.lastrowid)
+            self.emit("evidence", {"evidence_id": eid, "check_id": row["check_id"], "kind": row["kind"],
+                                   "status": row["status"], "exit_code": row.get("exit_code"),
+                                   "required": bool(row.get("required", True)),
+                                   "check_version": row["check_version"]},
+                      task_id=row["task_id"], actor=actor, reason=reason, commit_sha=row["sha"],
+                      op_id=row.get("op_id", ""), session_id=row.get("session_id") or "")
+            out = self.db.execute("SELECT * FROM evidence WHERE id=?", (eid,)).fetchone()
+        return self._evidence_dict(out)
+
+    def evidence(self, task_id: str, *, check_id: str = "", check_version: str = "",
+                 sha: str = "") -> list[dict[str, Any]]:
+        """A task's evidence rows, oldest first, optionally narrowed to one check, version and tested SHA."""
+        q, args = "SELECT * FROM evidence WHERE task_id=?", [task_id]
+        for col, val in (("check_id", check_id), ("check_version", check_version), ("sha", sha)):
+            if val:
+                q += f" AND {col}=?"
+                args.append(val)
+        with self._lock:
+            rows = self.db.execute(q + " ORDER BY id", args).fetchall()
+        return [self._evidence_dict(r) for r in rows]
 
     # ---- inbox --------------------------------------------------------------------------------
     def add_inbox(self, task_id: str, type_: InboxType, payload: dict[str, Any]) -> InboxItem:

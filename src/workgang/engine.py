@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import context as ctxmod
-from . import auth, dag, ledger, merge, redact, scopes, specs
+from . import auth, dag, evidence, ledger, merge, redact, scopes, specs
 from .config import DEFAULT_TOML, Config
 from .gitops import Git, GitError
 from .models import (ACTIVE, HUMAN_KINDS, TERMINAL, Goal, InboxType, Kind, Mode, Plan, Status, Task)
@@ -23,7 +23,8 @@ from .store import CANCEL_TAKEOVER, CANCEL_USER, Store
 
 log = logging.getLogger("workgang")
 
-GITIGNORE_LINES = [".workgang/state.db", ".workgang/state.db-*", ".workgang/STATUS.md", ".workgang/uploads/"]
+GITIGNORE_LINES = [".workgang/state.db", ".workgang/state.db-*", ".workgang/STATUS.md", ".workgang/uploads/",
+                   ".workgang/evidence/"]
 UNATTENDED_KINDS = {Kind.BUILD, Kind.PLAN}
 URGENT_DOWNSTREAM_DEFAULT = 3     # notify.urgent_downstream: tasks waiting behind an inbox item to call it urgent
 DUPLICATE_SIMILARITY = 0.5        # word overlap (Jaccard) above which two open items are suggested as duplicates
@@ -133,6 +134,7 @@ class Engine:
         self.inflight: set[asyncio.Task[Any]] = set()
         self.merge_lock = asyncio.Lock()
         self.merger = merge.MergeOps(self)
+        self._resume: list[tuple[str, str]] = []    # what recover() found to carry on with (merge.reconcile)
         self.wake = asyncio.Event()
         self.warnings: list[str] = []
         self._status_dirty = True
@@ -212,8 +214,20 @@ class Engine:
             self.warnings.append(f"task graph problem: {e}")
 
     def recover(self) -> None:
-        """Reconcile tasks left mid-flight by a previous process."""
+        """Reconcile tasks left mid-flight by a previous process. Open merge operations come first: each is checked
+        against the repository and rolled back, recorded or resumed (``MergeOps.reconcile``); the resumptions start
+        on the next tick, before any session. A task merging with no operation whose work is already on main is
+        finished; other active tasks go back to ready."""
+        try:
+            self._resume = self.merger.reconcile()
+        except GitError as e:
+            self._resume = []
+            self.warnings.append(f"could not reconcile merge operations: {e}")
+        open_ops = {op["task_id"] for op in self.store.merge_ops(open_only=True)}
+        finishing = {ref for kind, ref in self._resume if kind == "finish"}
         for t in self.store.tasks():
+            if t.id in open_ops or t.id in finishing:
+                continue
             if t.status in ACTIVE:
                 msg = ("Workgang restarted while you were working. Check the worktree state and continue the task."
                        if t.status == Status.RUNNING else
@@ -223,7 +237,7 @@ class Engine:
                                       reason=f"Workgang restarted while the task was {t.status}")
             elif t.taken_over:
                 self.store.update_task(t.id, taken_over=False)
-        live = {t.id for t in self.store.tasks() if t.status not in TERMINAL}
+        live = {t.id for t in self.store.tasks() if t.status not in TERMINAL} | open_ops | finishing
         try:
             removed = self.git.prune_orphans(live)
             if removed:
@@ -384,6 +398,24 @@ class Engine:
                         task_id=t.id)
         return t.tier + 1
 
+    # ==== acceptance evidence (T15) ============================================================
+    def evidence_head(self, task_id: str) -> str:
+        """The commit a task's evidence must match: its branch tip while the worktree exists, else the candidate
+        the candidate its last landed merge operation validated."""
+        if self.git.worktree_exists(task_id):
+            return self.git.worktree_head(task_id)
+        for op in reversed(self.store.merge_ops(task_id)):
+            if op["landed_sha"] or op["pr_merge_sha"]:
+                return op["validated_sha"] or op["landed_sha"]
+        return ""
+
+    def acceptance_status(self, task_id: str) -> list[dict[str, Any]]:
+        """Each acceptance check with its current or stale evidence (``evidence.status``)."""
+        t = self.store.task(task_id)
+        if t is None:
+            raise ValueError(f"unknown task {task_id}")
+        return evidence.status(self.store, t, self.evidence_head(task_id))
+
     # ==== write scopes =========================================================================
     def scope_always(self) -> list[str]:
         return scopes.normalise_patterns(self.config.get("scope.always", scopes.DEFAULT_ALWAYS) or [])
@@ -511,6 +543,13 @@ class Engine:
             dag.validate(trial)
         t = self.store.update_task(task_id, **allowed)
         self._commit_main([specs.write_task(self.repo, t)], f"workgang: edit task {t.id}")
+        if "acceptance" in allowed and t.status == Status.MERGING:   # a waiting merge may be unblocked (T16)
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                self._track(loop.create_task(self.merger.checks_resolved(task_id)))
         self.poke()
         return t
 
@@ -641,6 +680,11 @@ class Engine:
         if t.status == Status.WAITING_EXTERNAL or (t.status == Status.READY and t.kind == Kind.EXTERNAL):
             return sched_reason("waiting_external", "waiting for external data; resolve it by hand", inbox=ids)
         if t.status == Status.MERGING:
+            checks = [i for i in items if i.type == InboxType.CHECK]
+            if checks:   # T16: the gate passed; required human checks wait on a person
+                names = ", ".join(str(i.payload.get("check_id", "")) for i in checks)
+                return sched_reason("needs_human", f"waiting for you to confirm human check(s): {names}",
+                                    inbox=[i.id for i in checks], types=["check"])
             return sched_reason("merging", "in the merge gate")
         if t.status == Status.PR_OPEN:
             return sched_reason("pr_open", f"waiting for pull request #{t.pr_number} to merge", pr=t.pr_number)
@@ -882,6 +926,9 @@ class Engine:
 
     async def tick(self) -> list[str]:
         self.refresh()
+        resume, self._resume = self._resume, []
+        for item in resume:   # merges that recover() reconciled: carry them on before anything new starts
+            self._track(asyncio.create_task(self.merger.resume(item), name=f"merge-resume-{item[1]}"))
         try:
             await self.poll_prs()
         except Exception:
@@ -1414,7 +1461,8 @@ class Engine:
             return
         self._last_pr_poll = now
         for t in self.store.tasks():
-            if not t.pr_number or t.status not in (Status.PR_OPEN, Status.ERROR) or t.id in self.running:
+            if not t.pr_number or t.status not in (Status.PR_OPEN, Status.ERROR) or t.id in self.running \
+                    or t.id in self.merger.resuming:
                 continue
             try:
                 st = await asyncio.to_thread(self._gh().status, t.pr_number)
@@ -1477,7 +1525,8 @@ class Engine:
     async def _gate_failed(self, task_id: str, stage: str, output: str, enforce_limit: bool = True) -> None:
         self._gate_failed_now(task_id, stage, output, enforce_limit)
 
-    def _gate_failed_now(self, task_id: str, stage: str, output: str, enforce_limit: bool = True) -> None:
+    def _gate_failed_now(self, task_id: str, stage: str, output: str, enforce_limit: bool = True,
+                         extra: dict[str, Any] | None = None) -> None:
         """Send a failed gate stage back to the session (a fix attempt) or, past the limit, to error. Synchronous,
         so a merge operation can close in the same transaction."""
         t = self.store.task(task_id)
@@ -1488,9 +1537,11 @@ class Engine:
             self._fail(task_id, f"cannot merge: {output}", actor="git")
             return
         if (enforce_limit and t.fix_attempts >= max_fix) or not t.session_id:
+            more = {"stage": stage, "files": _scope_files(output)} if stage == "scope" else None
+            if extra:
+                more = {"stage": stage, **(more or {}), **extra}
             self._fail(task_id, f"merge gate failed at {stage} after {t.fix_attempts} fix attempts:\n{output[-6000:]}",
-                       extra={"stage": stage, "files": _scope_files(output)} if stage == "scope" else None,
-                       actor=actor)
+                       extra=more, actor=actor)
             return
         how = {
             "rebase": ("Rebasing your branch onto main hit conflicts (the rebase was aborted). Run `git rebase main`, "
@@ -1505,9 +1556,12 @@ class Engine:
             "pr_review": ("Your pull request got review feedback. Address it"),
             "push": ("Pushing your branch failed. Check the output below; if it needs the user, call "
                      "report_blocked"),
+            "acceptance": ("The task's required acceptance checks did not pass on the rebased candidate (a person's "
+                           "verdict on a human check, or a command check's run by the gate). Fix what they report; "
+                           "only the user can waive a check, so don't try to work around it"),
         }.get(stage, "The project checks failed after rebasing onto main. Fix the failures")
         label = {"review": "Reviewer's comments", "ci": "Failing checks",
-                 "pr_review": "Feedback"}.get(stage, "Output (tail)")
+                 "pr_review": "Feedback", "acceptance": "Acceptance checks"}.get(stage, "Output (tail)")
         msg = (f"Workgang's merge gate failed at stage '{stage}'. {how}, commit, then call complete_task again.\n\n"
                f"{label}:\n```\n{output[-6000:]}\n```")
         tier = self._maybe_escalate(t)
@@ -1525,7 +1579,8 @@ class Engine:
             shared = "\n".join(f"- [{n['kind']}] {n['text']}" for n in notes)
             if "Notes shared with other tasks:" not in t.outcome:
                 self.store.update_task(task_id, outcome=f"{t.outcome.strip()}\n\nNotes shared with other tasks:\n{shared}")
-        self.store.set_status(task_id, Status.DONE, actor=actor, reason=reason)
+        if t.status != Status.DONE:   # already done: a restart is repeating the finish steps
+            self.store.set_status(task_id, Status.DONE, actor=actor, reason=reason)
         t = self.store.task(task_id)
         assert t is not None
         files.append(specs.write_task(self.repo, t))
@@ -1605,10 +1660,11 @@ class Engine:
         return {"answers": answers, "text": note, "propagated_from": source.id}
 
     async def respond(self, item_id: int, response: dict[str, Any], apply_to: list[int] | None = None,
-                      standing: str = "") -> dict[str, Any]:
+                      standing: str = "", actor: str = "user") -> dict[str, Any]:
         """Act on the user's answer to an inbox item. ``apply_to``: open question items linked with it
         that the user explicitly selected to receive the same answer (each gets its own decision-log
-        entry). ``standing``: text to append to ``context/standing.md`` as standing guidance."""
+        entry). ``standing``: text to append to ``context/standing.md`` as standing guidance. ``actor`` is who
+        answers: anything but ``user`` (an agent relaying through MCP) may not decide human checks or waive."""
         targets = self.propagation_targets(item_id, apply_to or [])
         source = self.store.inbox_item(item_id)
         assert source is not None
@@ -1617,7 +1673,7 @@ class Engine:
             raise ValueError("nothing to apply: the answer is empty")
         if standing.strip() and source.type != InboxType.QUESTION:
             raise ValueError("only answers to questions can be saved as standing guidance")
-        await self._respond_one(item_id, response)
+        await self._respond_one(item_id, response, actor)
         applied, skipped = [], []
         for other in targets:
             try:
@@ -1637,12 +1693,20 @@ class Engine:
             saved = True
         return {"ok": True, "applied": applied, "skipped": skipped, "standing": saved}
 
-    async def _respond_one(self, item_id: int, response: dict[str, Any]) -> None:
+    async def _respond_one(self, item_id: int, response: dict[str, Any], actor: str = "user") -> None:
         item = self.store.inbox_item(item_id)
         if item is None or not item.open:
             raise ValueError("no such open inbox item")
         t = self.store.task(item.task_id)
         assert t is not None
+        if item.type == InboxType.CHECK:
+            await self._check_verdict(t, item, response, actor)
+            self.poke()
+            return
+        if item.type == InboxType.ERROR and str(response.get("action", "")) == "waive":
+            await self._waive_from_error(t, item, response, actor)
+            self.poke()
+            return
         fut = self.live_waits.get(item_id)
         if item.type == InboxType.QUESTION and fut is not None and not fut.done():
             # the session is still waiting: hand the answer straight back, no restart
@@ -1668,6 +1732,112 @@ class Engine:
         elif typ == InboxType.ERROR:
             await self.task_action(t.id, str(response.get("action", "retry")), str(response.get("text", "")))
         self.poke()
+
+    # ==== human acceptance checks and waivers (T16) ===========================================
+    def _person(self, by: Any) -> str:
+        """Who answered: the name given, else git's user.name in the repository, else "the user"."""
+        name = str(by or "").strip()
+        if not name:
+            name = self.git.run("config", "user.name", check=False).stdout.strip()
+        return (name or "the user")[:100]
+
+    @staticmethod
+    def _require_person(actor: str, what: str) -> None:
+        if actor != "user":
+            raise ValueError(f"only a person can {what}: answer it in the Workgang inbox, the API or the CLI, "
+                             "not through an agent")
+
+    async def _check_verdict(self, t: Task, item: Any, response: dict[str, Any], actor: str) -> None:
+        """A person's answer to a ``check`` inbox item: ``verdict`` pass, fail or waive (``reason`` mandatory)."""
+        verdict = str(response.get("verdict", "")).strip().lower()
+        note = str(response.get("text") or response.get("note") or "").strip()
+        reason = str(response.get("reason") or "").strip() or (note if verdict == "waive" else "")
+        if verdict not in ("pass", "fail", "waive"):
+            raise ValueError("answer a human check with verdict 'pass', 'fail' or 'waive'")
+        self._require_person(actor, "confirm, fail or waive an acceptance check")
+        payload = item.payload
+        check = next((c for c in t.acceptance if c["id"] == payload.get("check_id")), None)
+        if check is None:
+            self.store.resolve_inbox(item.id, {"closed": "the check no longer exists"})
+            await self.merger.checks_resolved(t.id)
+            raise ValueError(f"{t.id} no longer has a check '{payload.get('check_id')}'")
+        if verdict == "waive":
+            if not reason:
+                raise ValueError("a waiver needs a reason")
+            await self.waive_check(t.id, check["id"], reason, by=response.get("by"), actor=actor)   # closes the item
+            return
+        by = self._person(response.get("by"))
+        op = self.store.open_merge_op(t.id)
+        sha = (op or {}).get("validated_sha") or str(payload.get("candidate", ""))
+        self.store.resolve_inbox(item.id, {**response, "verdict": verdict, "by": by})
+        evidence.record_human(self.store, t, check, evidence.PASSED if verdict == "pass" else evidence.FAILED,
+                              sha=sha, op_id=str(payload.get("op_id", "")), by=by, note=note,
+                              version=str(payload.get("check_version", "")))
+        if verdict == "pass":
+            await self.merger.checks_resolved(t.id)
+            return
+        text = (f"{by} failed the human check '{check['id']}' ({check['description']})"
+                + (f":\n\n{note}" if note else "."))
+        await self.merger.human_failed(t.id, check["id"], text)
+
+    async def waive_check(self, task_id: str, check_id: str, reason: str, by: Any = "",
+                          actor: str = "user") -> dict[str, Any]:
+        """Waive one acceptance check of a task (decision T13): only a person, with a reason. The waiver is an
+        evidence row bound to (task, check id, check version), so it survives rebases but not an edit of the check;
+        it is logged to decisions.md and as a ``waiver`` event. A merge waiting on the check carries on."""
+        self._require_person(actor, "waive an acceptance check")
+        reason = str(reason or "").strip()
+        if not reason:
+            raise ValueError("a waiver needs a reason")
+        t = self.store.task(task_id)
+        if t is None:
+            raise KeyError(task_id)
+        check = next((c for c in t.acceptance if c["id"] == check_id), None)
+        if check is None:
+            raise ValueError(f"{task_id} has no acceptance check '{check_id}'")
+        if check["kind"] == "review":
+            raise ValueError(f"'{check_id}' is a review check: advisory only, so there is nothing to waive")
+        state = next(s for s in evidence.status(self.store, t, self.evidence_head(task_id)) if s["id"] == check_id)
+        if state["waiver_id"]:
+            raise ValueError(f"'{check_id}' is already waived at its current version")
+        who = self._person(by)
+        op = self.store.open_merge_op(task_id)
+        sha = (op or {}).get("validated_sha") or self.evidence_head(task_id)
+        row = evidence.record_waiver(self.store, t, check, sha=sha, by=who, reason=reason)
+        self.store.emit("waiver", {"check_id": check_id, "check_version": row["check_version"], "kind": check["kind"],
+                                   "by": who, "reason": reason[:2000], "evidence_id": row["id"]},
+                        task_id=task_id, actor="user", op_id=(op or {}).get("id", ""), commit_sha=sha,
+                        reason=f"{who} waived acceptance check {check_id}: {reason}"[:300])
+        text = (f"Waived acceptance check `{check_id}` ({check['kind']}, version {row['check_version'][:12]}) "
+                f"by {who}. Reason: {reason}")
+        await self._main_commit_async([ctxmod.append_decision(self.repo, t, text)],
+                                      f"workgang: {t.id} waived check {check_id}", t.id)
+        for it in self.store.inbox(task_id=task_id):
+            if it.type == InboxType.CHECK and it.payload.get("check_id") == check_id:
+                self.store.resolve_inbox(it.id, {"verdict": "waive", "reason": reason, "by": who})
+        await self.merger.checks_resolved(task_id)
+        self.poke()
+        return row
+
+    async def _waive_from_error(self, t: Task, item: Any, response: dict[str, Any], actor: str) -> None:
+        """An error item for failed acceptance checks answered with ``{"action": "waive", "reason", "checks"?}``:
+        waive the listed (default: all failed) checks, then run the merge gate again."""
+        self._require_person(actor, "waive an acceptance check")
+        reason = str(response.get("reason") or response.get("text") or "").strip()
+        if not reason:
+            raise ValueError("a waiver needs a reason")
+        ids = [str(c) for c in (response.get("checks") or item.payload.get("checks") or [])]
+        if not ids:
+            raise ValueError("name the checks to waive")
+        for cid in ids:
+            await self.waive_check(t.id, cid, reason, by=response.get("by"), actor=actor)
+        self.store.resolve_inbox(item.id, {**response, "action": "waive"})
+        t2 = self.store.task(t.id)
+        if t2 is not None and t2.status == Status.ERROR and self.git.worktree_exists(t.id):
+            self.store.close_inbox_for(t.id, "checks waived")
+            self.store.set_status(t.id, Status.MERGING, error="", actor="user",
+                                  reason="the user waived the failing acceptance check(s); retrying the merge")
+            self._track(asyncio.create_task(self._merge(t.id, "user"), name=f"merge-waived-{t.id}"))
 
     async def _answer_questions(self, t: Task, payload: dict[str, Any], response: dict[str, Any]) -> None:
         text = format_answers(payload.get("questions", []), response)
@@ -2044,7 +2214,7 @@ MAX_MAIN_MOVES = merge.MAX_MAIN_MOVES   # re-exported; lives in merge.py
 
 # Who a merge-gate failure is attributed to, by GateResult.stage
 _GATE_ACTORS = {"rebase": "git", "scope": "git", "merge": "git", "push": "git", "gate": "ci", "ci": "ci",
-                "review": "agent", "pr_review": "user"}
+                "review": "agent", "pr_review": "user", "acceptance": "ci"}
 
 
 def _scope_files(output: str) -> list[str]:

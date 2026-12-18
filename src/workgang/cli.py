@@ -173,8 +173,27 @@ def cmd_events(args: argparse.Namespace) -> None:
 
 def cmd_respond(args: argparse.Namespace) -> None:
     e = _engine(args)
-    asyncio.run(e.respond(args.item, json.loads(args.response)))
+
+    async def go() -> None:
+        await e.respond(args.item, json.loads(args.response))
+        await asyncio.gather(*list(e.inflight), return_exceptions=True)   # e.g. a merge a verdict carried on
+
+    asyncio.run(go())
     print("ok")
+
+
+def cmd_waive(args: argparse.Namespace) -> None:
+    e = _engine(args)
+
+    async def go() -> None:
+        await e.waive_check(args.task, args.check, args.reason, by=args.by)
+        await asyncio.gather(*list(e.inflight), return_exceptions=True)   # a merge the waiver let carry on
+
+    try:
+        asyncio.run(go())
+    except (KeyError, ValueError) as ex:
+        raise SystemExit(f"error: {ex}") from None
+    print(f"waived {args.task}:{args.check}")
 
 
 def cmd_mode(args: argparse.Namespace) -> None:
@@ -373,6 +392,11 @@ def main(argv: list[str] | None = None) -> None:
     p = add("respond", cmd_respond, "respond to an inbox item with JSON")
     p.add_argument("item", type=int)
     p.add_argument("response", help='e.g. \'{"answers": {"q1": "yes"}}\' or \'{"verdict": "approve"}\'')
+    p = add("waive", cmd_waive, "waive a task's acceptance check (a person only; the reason is logged)")
+    p.add_argument("task")
+    p.add_argument("check")
+    p.add_argument("--reason", required=True, help="why the check is waived (goes to decisions.md)")
+    p.add_argument("--by", default="", help="who waives it (default: git user.name)")
     p = add("mode", cmd_mode, "set attended / unattended / paused")
     p.add_argument("mode", choices=[m.value for m in Mode])
     p = add("run", cmd_run, "headless: run until idle")

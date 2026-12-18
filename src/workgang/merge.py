@@ -6,12 +6,14 @@ write what was observed**. Each write is a ``merge_step`` event correlated by ``
 the row change; an op's terminal state and the task's status change commit together.
 
 ``Engine.merge_lock`` still serialises everything that moves main. The reviewer step runs before an op exists.
-Reconciliation of open ops on restart is T7 (``reconcile()`` is the hook); fault points are T8 (``_fault()``).
+On restart ``reconcile()`` checks each open op against the repository and ``resume()`` carries it on (T7, design
+section 5); fault points are T8 (``_fault()``).
 """
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import os
 import re
 import sqlite3
@@ -22,7 +24,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import scopes
+from . import evidence, scopes
 from .github import GitHubError
 from .gitops import TAG_PREFIX, GateResult, LandResult
 from .models import InboxType, Status
@@ -31,12 +33,15 @@ from .store import CANCEL_NONE, CANCEL_TAKEOVER, CANCEL_USER
 if TYPE_CHECKING:
     from .engine import Engine
 
+log = logging.getLogger("workgang")
+
 
 class OpState(str, Enum):
     QUEUED = "QUEUED"
     PREPARING = "PREPARING"
     REBASING = "REBASING"
     VALIDATING = "VALIDATING"
+    AWAITING_CHECKS = "AWAITING_CHECKS"   # the gate passed; required human checks are waiting on a person (T16)
     MAIN_MOVED = "MAIN_MOVED"
     ROLLBACK_POINT_CREATED = "ROLLBACK_POINT_CREATED"
     LANDING = "LANDING"
@@ -63,13 +68,18 @@ TERMINAL_OPS = {S.COMPLETED, S.FAILED_RETRYABLE, S.FAILED_CONFLICT, S.FAILED_CHE
 _FAIL_ANY = {S.FAILED_RETRYABLE, S.FAILED_FATAL}
 # The design's state diagram, plus: PREPARING -> COMPLETED (nothing to land), VALIDATING/ROLLBACK_POINT_CREATED/
 # MAIN_MOVED -> FAILED_POLICY (main kept moving, checkout off main), QUEUED -> SYNCING_MAIN (a pull request merged
-# with no op open), AWAITING_PR -> ABORTED (cancel or reject while the PR is open).
+# with no op open), AWAITING_PR -> ABORTED (cancel or reject while the PR is open). T16 adds AWAITING_CHECKS: the
+# gate passed but required human checks have no verdict yet. It holds no lock and no git work; once they are
+# resolved it lands the recorded candidate if nothing moved (ROLLBACK_POINT_CREATED / PUSHING), else rebases again
+# (REBASING / MAIN_MOVED). A person failing a check ends it in FAILED_CHECKS.
 OP_TRANSITIONS: dict[OpState, set[OpState]] = {
     S.QUEUED: {S.PREPARING, S.SYNCING_MAIN, S.ABORTED} | _FAIL_ANY,
     S.PREPARING: {S.REBASING, S.COMPLETED, S.FAILED_POLICY, S.ABORTED} | _FAIL_ANY,
     S.REBASING: {S.VALIDATING, S.FAILED_CONFLICT, S.ABORTED} | _FAIL_ANY,
     S.VALIDATING: {S.ROLLBACK_POINT_CREATED, S.PUSHING, S.FAILED_CHECKS, S.MAIN_MOVED, S.FAILED_POLICY,
-                   S.ABORTED} | _FAIL_ANY,
+                   S.AWAITING_CHECKS, S.ABORTED} | _FAIL_ANY,
+    S.AWAITING_CHECKS: {S.ROLLBACK_POINT_CREATED, S.PUSHING, S.REBASING, S.MAIN_MOVED, S.FAILED_CHECKS,
+                        S.FAILED_POLICY, S.ABORTED} | _FAIL_ANY,
     S.MAIN_MOVED: {S.REBASING, S.FAILED_POLICY, S.ABORTED} | _FAIL_ANY,
     S.ROLLBACK_POINT_CREATED: {S.LANDING, S.MAIN_MOVED, S.FAILED_POLICY, S.ABORTED} | _FAIL_ANY,
     S.LANDING: {S.LANDED, S.MAIN_MOVED, S.FAILED_POLICY} | _FAIL_ANY,
@@ -83,8 +93,9 @@ OP_TRANSITIONS: dict[OpState, set[OpState]] = {
 # A cancel or take-over is honoured at the next step boundary while the op is in one of these (decision T2/5).
 # After the compare-and-swap (LANDING, LANDED) it is too late: the landing stands. In PR mode nothing lands on
 # main, so a cancel during the push is honoured once the pull request is recorded.
-CANCELLABLE = (S.QUEUED, S.PREPARING, S.REBASING, S.VALIDATING, S.MAIN_MOVED, S.ROLLBACK_POINT_CREATED,
-               S.PUSHING, S.PR_OPENING, S.AWAITING_PR)
+CANCELLABLE = (S.QUEUED, S.PREPARING, S.REBASING, S.VALIDATING, S.AWAITING_CHECKS, S.MAIN_MOVED,
+               S.ROLLBACK_POINT_CREATED, S.PUSHING, S.PR_OPENING, S.AWAITING_PR)
+IDLE_OPS = (S.QUEUED, S.AWAITING_CHECKS, S.AWAITING_PR)   # no git work in flight: a cancel aborts at once
 
 MAX_MAIN_MOVES = 5                       # re-validations in a row before asking the user (decision T2/6)
 RETRY_DELAYS = (30.0, 120.0, 600.0)      # retryable failures: retried after these, then error + inbox (T2/6)
@@ -124,6 +135,7 @@ class Outcome:
     output: str = ""
     files: list[str] = field(default_factory=list)
     land: LandResult | None = None
+    pending: list[dict[str, Any]] = field(default_factory=list)   # AWAITING_CHECKS: the human checks to ask
 
 
 class MergeOps:
@@ -132,6 +144,7 @@ class MergeOps:
     def __init__(self, engine: Engine):
         self.e = engine
         self.owner = f"pid{os.getpid()}"
+        self.resuming: set[str] = set()   # tasks whose op resume() is carrying on after a restart
 
     @property
     def store(self):
@@ -144,8 +157,8 @@ class MergeOps:
     # ==== the record ============================================================================
     def create(self, task_id: str, kind: str, *, actor: str, reason: str, attempt: int = 0,
                retry_at: float = 0.0) -> dict[str, Any]:
-        """Open a QUEUED op for the task. A stale open op (left by a restart before T7's reconciliation, or a
-        pull request op superseded by a new completion) is closed as ABORTED first."""
+        """Open a QUEUED op for the task. A stale open op (a pull request op superseded by a new completion, or
+        one that reconciliation left open) is closed as ABORTED first."""
         with self.store.transaction():
             stale = self.store.open_merge_op(task_id)
             if stale is not None:
@@ -195,10 +208,10 @@ class MergeOps:
         if op is None:
             return "none"
         what = "take-over" if kind == CANCEL_TAKEOVER else "cancel"
-        if S(op["state"]) in (S.QUEUED, S.AWAITING_PR):   # no git work in flight: abort now
+        if S(op["state"]) in IDLE_OPS:   # no git work in flight: abort now
             with self.store.transaction():
                 cur = self.store.merge_op(op["id"])
-                if cur is not None and cur["finished_at"] is None and S(cur["state"]) in (S.QUEUED, S.AWAITING_PR):
+                if cur is not None and cur["finished_at"] is None and S(cur["state"]) in IDLE_OPS:
                     self.store.update_merge_op(op["id"], actor="user", phase="intent", cancel_requested=kind,
                                                reason=f"the user asked for a {what} before the merge started",
                                                data={"code": f"{what}_requested"})
@@ -222,6 +235,7 @@ class MergeOps:
         with self.store.transaction():
             self.step(op, S.ABORTED, actor="user", phase="observed", error_class=str(S.ABORTED), error=what,
                       reason=f"the user's {what} was honoured at a step boundary; nothing landed")
+            self.close_check_items(op["task_id"], what)
             t = self.store.task(op["task_id"])
             if t is None:
                 return
@@ -242,8 +256,11 @@ class MergeOps:
         self.e.poke()
 
     # ==== landing locally (git.land = "merge") or pushing for a pull request =======================
-    async def merge(self, task_id: str, actor: str = "agent", op: dict[str, Any] | None = None) -> None:
-        """Run the merge gate for a task whose work is complete (``Engine._merge``)."""
+    async def merge(self, task_id: str, actor: str = "agent", op: dict[str, Any] | None = None,
+                    entry: str = "prepare") -> None:
+        """Run the merge gate for a task whose work is complete (``Engine._merge``). ``entry`` resumes an op that
+        :meth:`reconcile` checked after a restart: ``rebase``, ``validate``, ``land`` or ``push``; ``checks``
+        carries on an op in AWAITING_CHECKS once its human checks are resolved (T16)."""
         e = self.e
         t = self.store.task(task_id)
         assert t is not None
@@ -269,14 +286,21 @@ class MergeOps:
             cur = self.store.merge_op(op["id"])
             if cur is None or cur["finished_at"] is not None:   # aborted while it waited for the lock
                 return
+            if entry == "checks" and cur["state"] != str(S.AWAITING_CHECKS):   # another resolution carried it on
+                return
             self.store.emit("merge_start", {}, task_id=task_id, op_id=op["id"])
             try:
-                out = await asyncio.to_thread(self._work, cur, ctx)
+                out = await asyncio.to_thread(self._work, cur, ctx, entry)
             except _Abort:
                 out = Outcome(S.ABORTED)
             except Exception as ex:   # noqa: BLE001 - classified below
                 out = Outcome(S.FAILED_RETRYABLE if is_transient(ex) else S.FAILED_FATAL, "exception", str(ex))
             op = self.store.merge_op(op["id"]) or op
+            if out.state == S.AWAITING_CHECKS and op["cancel_requested"]:
+                out = Outcome(S.ABORTED)
+            if out.state == S.AWAITING_CHECKS:
+                self._await_checks(op, out)
+                return
             if out.state == S.ABORTED:
                 kind = int(op["cancel_requested"] or CANCEL_USER)
                 tag = f"{TAG_PREFIX}{task_id}" if op["state"] == str(S.ROLLBACK_POINT_CREATED) else None
@@ -319,10 +343,29 @@ class MergeOps:
         self.step(cur, S.COMPLETED, actor="system", phase="observed", finish_sha=head, commit_sha=head,
                   reason="finished: outcome recorded, spec committed on main, worktree removed")
 
-    def _work(self, op: dict[str, Any], c: dict[str, Any]) -> Outcome:
+    def _work(self, op: dict[str, Any], c: dict[str, Any], entry: str = "prepare") -> Outcome:
         """The git side of an op, in a worker thread under ``merge_lock``. Persists intent before and the observed
-        result after each mutation; checks for a cancel at each boundary up to the compare-and-swap."""
+        result after each mutation; checks for a cancel at each boundary up to the compare-and-swap.
+
+        ``entry`` other than ``prepare`` resumes an op that :meth:`reconcile` has checked against the repository:
+        ``rebase`` (REBASING or MAIN_MOVED), ``validate`` (VALIDATING: re-run the gate on the recorded candidate),
+        ``land`` (ROLLBACK_POINT_CREATED or LANDING: main is still ``expected_old`` and the branch is still
+        ``validated_sha``, so land without re-validating, decision T2/2) or ``push`` (PUSHING)."""
         g, task_id = self.git, op["task_id"]
+        if entry == "checks":   # T16: land what was validated if nothing moved while a person decided
+            same = (g.head() == op["expected_old"] and g.worktree_exists(task_id)
+                    and g.worktree_head(task_id) == op["validated_sha"])
+            entry = "land" if same else "rebase"
+            self.store.emit("merge_step", {"step": op["state"], "phase": "observed", "code": "checks_resolved",
+                                           "entry": entry}, task_id=task_id, actor="system", op_id=op["id"],
+                            reason="human checks resolved; " + (
+                                "nothing moved, landing the validated candidate" if same else
+                                "main or the branch moved meanwhile, rebasing and validating again"))
+        if entry == "push":
+            validated = op["validated_sha"]
+            return self._push(op, validated, c["remote"], g.files_between(op["expected_old"], validated))
+        if entry != "prepare":
+            return self._loop(op, c, entry, [], int(op["main_moves"] or 0))
         wt = g.worktree_path(task_id)
         before = g.worktree_head(task_id)
         op = self.step(op, S.PREPARING, guard=True, branch_sha_before=before,
@@ -349,39 +392,77 @@ class MergeOps:
         if out_of_scope:
             return Outcome(S.FAILED_POLICY, "scope", "Files changed outside the task's write scope "
                            f"({', '.join(c['write_scope'])}):\n" + "\n".join(f"- {f}" for f in out_of_scope), files)
-        moves = 0
+        return self._loop(op, c, "rebase", files, 0)
+
+    def _loop(self, op: dict[str, Any], c: dict[str, Any], entry: str, files: list[str], moves: int) -> Outcome:
+        """Rebase, validate and land, re-validating when main moves. ``entry`` says where the first round starts."""
+        g, task_id = self.git, op["task_id"]
         while True:
+            resume, entry = entry, "rebase"
             # Validate against a pinned main, and land exactly what was validated, only onto that main.
-            expected_old = g.head()
-            op = self.step(op, S.REBASING, guard=True, onto_sha=expected_old, branch_sha=g.worktree_head(task_id),
-                           reason=f"rebasing onto {g.main} at {expected_old[:12]}")
-            _fault("rebase.before")
-            r = g.rebase_onto_main(task_id, expected_old)
-            if not r.ok:
-                return Outcome(S.FAILED_CONFLICT, r.stage, r.output, files)
-            rebased = g.worktree_head(task_id)
-            _fault("rebase.after")
-            op = self.observe(op, rebased_sha=rebased, reason=f"rebased to {rebased[:12]}")
-            files = g.files_between(expected_old, rebased)
-            cmds: list[str] = []
-            if not (c["skip_docs"] and g.is_docs_only(files)):
-                groups = self.e.scoped_gate_groups(files)
-                cmds = c["gate_cmds"] + [cmd for grp in groups for cmd in grp["commands"]]
-                if groups:
-                    self.store.emit("gate_groups", {"groups": [grp["name"] for grp in groups]}, task_id=task_id)
-            op = self.step(op, S.VALIDATING, guard=True, expected_old=expected_old, gate_digest=gate_digest(cmds),
-                           data={"candidate": rebased, "commands": len(cmds)},
-                           reason=f"validating {rebased[:12]} against {g.main} at {expected_old[:12]}")
-            if cmds:
-                _fault("gate.before")
-                r = g.run_gate(task_id, cmds, c["timeout"])
+            if resume in ("validate", "land"):   # reconcile checked the recorded SHAs against the repository
+                expected_old, rebased = op["expected_old"], op["rebased_sha"]
+                files = g.files_between(expected_old, rebased)
+            else:
+                expected_old = g.head()
+                op = self.step(op, S.REBASING, guard=True, onto_sha=expected_old,
+                               branch_sha=g.worktree_head(task_id),
+                               reason=f"rebasing onto {g.main} at {expected_old[:12]}")
+                _fault("rebase.before")
+                r = g.rebase_onto_main(task_id, expected_old)
                 if not r.ok:
-                    return Outcome(S.FAILED_CHECKS, r.stage, r.output, files)
-            validated = g.worktree_head(task_id)
-            _fault("gate.after")
-            op = self.observe(op, validated_sha=validated, data={"verdict": "passed", "tail": r.output[-2000:]}
-                              if cmds else {"verdict": "skipped"},
-                              reason=f"gate passed on {validated[:12]}" if cmds else "no gate commands to run")
+                    return Outcome(S.FAILED_CONFLICT, r.stage, r.output, files)
+                rebased = g.worktree_head(task_id)
+                _fault("rebase.after")
+                op = self.observe(op, rebased_sha=rebased, reason=f"rebased to {rebased[:12]}")
+                files = g.files_between(expected_old, rebased)
+            if resume == "land":   # decision T2/2: validated against this very main; not re-run
+                validated = op["validated_sha"]
+            else:
+                cmds: list[str] = []
+                if not (c["skip_docs"] and g.is_docs_only(files)):
+                    groups = self.e.scoped_gate_groups(files)
+                    cmds = c["gate_cmds"] + [cmd for grp in groups for cmd in grp["commands"]]
+                    if groups:
+                        self.store.emit("gate_groups", {"groups": [grp["name"] for grp in groups]}, task_id=task_id)
+                t = self.store.task(task_id)
+                checks = [ck for ck in (t.acceptance if t else []) if ck.get("kind") == "command"]
+                op = self.step(op, S.VALIDATING, guard=True, expected_old=expected_old,
+                               gate_digest=gate_digest(cmds),
+                               data={"candidate": rebased, "commands": len(cmds), "checks": len(checks)},
+                               reason=f"validating {rebased[:12]} against {g.main} at {expected_old[:12]}")
+                tail = ""
+                if cmds or checks:
+                    _fault("gate.before")
+                if cmds:
+                    r = g.run_gate(task_id, cmds, c["timeout"])
+                    if not r.ok:
+                        return Outcome(S.FAILED_CHECKS, r.stage, r.output, files)
+                    tail = r.output[-2000:]
+                results: dict[str, str] = {}
+                if checks and t is not None:   # acceptance evidence on the candidate (T15); enforcement is T16
+                    _fault("checks.before")
+                    rows = evidence.run_checks(self.store, self.e.fdir, t, g.worktree_path(task_id), rebased,
+                                               op_id=op["id"], timeout_s=c["timeout"])
+                    results = {row["check_id"]: row["status"] for row in rows}
+                validated = g.worktree_head(task_id)
+                _fault("gate.after")
+                ran = bool(cmds or checks)
+                data: dict[str, Any] = {"verdict": "passed", "tail": tail} if ran else {"verdict": "skipped"}
+                if results:
+                    data["checks"] = results
+                bad = [k for k, v in results.items() if v != evidence.PASSED]
+                op = self.observe(op, validated_sha=validated, data=data,
+                                  reason=(f"gate passed on {validated[:12]}" if ran else "no gate commands to run")
+                                  + (f"; acceptance check(s) not passing: {', '.join(bad)}" if bad else ""))
+                if t is not None and t.acceptance and validated == rebased:   # enforcement (T16)
+                    failed, pending = evidence.blocking(evidence.status(self.store, t, validated))
+                    if failed:
+                        return Outcome(S.FAILED_CHECKS, "acceptance",
+                                       evidence.failure_text(self.store, t, failed, validated), files,
+                                       pending=failed)
+                    if pending:
+                        return Outcome(S.AWAITING_CHECKS, "acceptance", "", files, pending=pending)
             if validated != rebased:
                 res: GateResult = GateResult(False, "branch_moved",
                                              f"the branch moved from {rebased} to {validated} during the gate")
@@ -393,13 +474,16 @@ class MergeOps:
                 res = LandResult(False, "main_moved", f"{g.main} is at {g.head()}, expected {expected_old}")
             else:
                 tag = f"{TAG_PREFIX}{task_id}"
-                op = self.step(op, S.ROLLBACK_POINT_CREATED, guard=True, rollback_tag=tag,
-                               reason=f"tagging the rollback point {tag} at {expected_old[:12]}")
-                _fault("tag.before")
-                g.run("tag", "-f", tag, expected_old)
-                _fault("tag.after")
-                op = self.observe(op, data={"tag_sha": g.head(f"refs/tags/{tag}")}, commit_sha=expected_old,
-                                  reason=f"rollback point {tag} created")
+                if resume == "land" and op["state"] == str(S.LANDING):   # the tag was recorded; make sure it is there
+                    g.run("tag", "-f", tag, expected_old)
+                else:
+                    op = self.step(op, S.ROLLBACK_POINT_CREATED, guard=True, rollback_tag=tag,
+                                   reason=f"tagging the rollback point {tag} at {expected_old[:12]}")
+                    _fault("tag.before")
+                    g.run("tag", "-f", tag, expected_old)
+                    _fault("tag.after")
+                    op = self.observe(op, data={"tag_sha": g.head(f"refs/tags/{tag}")}, commit_sha=expected_old,
+                                      reason=f"rollback point {tag} created")
                 op = self.step(op, S.LANDING, guard=True, data={"candidate": validated},
                                reason=f"compare-and-swap of {g.main} from {expected_old[:12]} to {validated[:12]}")
                 _fault("land.before_cas")
@@ -486,7 +570,76 @@ class MergeOps:
                     extra["files"] = _scope_files(out.output)
                 e._fail(task_id, f"cannot land: {out.output}", extra=extra, actor="git")
             else:
-                e._gate_failed_now(task_id, out.stage, out.output)
+                e._gate_failed_now(task_id, out.stage, out.output,
+                                   extra={"checks": [p["id"] for p in out.pending]} if out.stage == "acceptance"
+                                   else None)
+            self.close_check_items(task_id, "the merge operation ended")
+
+    # ---- human acceptance checks (T16) ------------------------------------------------------------
+    def _await_checks(self, op: dict[str, Any], out: Outcome) -> None:
+        """The gate passed but required human checks have no verdict: park the op in AWAITING_CHECKS and ask a
+        person, one inbox item per check. The task stays ``merging``; nothing holds the merge lock meanwhile."""
+        ids = [p["id"] for p in out.pending]
+        with self.store.transaction():
+            op = self.step(op, S.AWAITING_CHECKS, phase="observed", actor="system",
+                           data={"pending": ids, "candidate": op["validated_sha"]},
+                           reason=f"gate passed on {op['validated_sha'][:12]}; waiting for a person to confirm "
+                                  f"human check(s): {', '.join(ids)}"[:300])
+            self.ensure_check_items(op, out.pending)
+        self.e.poke()
+
+    def ensure_check_items(self, op: dict[str, Any], pending: list[dict[str, Any]]) -> list[int]:
+        """An open ``check`` inbox item for each pending human check that has none. Returns the new item ids."""
+        task_id = op["task_id"]
+        have = {it.payload.get("check_id") for it in self.store.inbox(task_id=task_id) if it.type == InboxType.CHECK}
+        t = self.store.task(task_id)
+        title = t.title if t else task_id
+        made = []
+        for p in pending:
+            if p["id"] in have:
+                continue
+            item = self.store.add_inbox(task_id, InboxType.CHECK, {
+                "kind": "acceptance_check", "check_id": p["id"], "description": p.get("description", ""),
+                "check_version": p["version"], "required": bool(p["required"]), "op_id": op["id"],
+                "candidate": op["validated_sha"], "branch": self.git.branch(task_id),
+                "reason": f"{task_id} ({title}) passed the merge gate; confirm the human check '{p['id']}' "
+                          "before it lands: pass, fail (sends it back for a fix) or waive (with a reason)."})
+            made.append(item.id)
+        return made
+
+    def close_check_items(self, task_id: str, reason: str) -> None:
+        for it in self.store.inbox(task_id=task_id):
+            if it.type == InboxType.CHECK:
+                self.store.resolve_inbox(it.id, {"closed": reason})
+
+    def pending_checks(self, op: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """(failed, pending) for an op's recorded candidate (``evidence.blocking``)."""
+        t = self.store.task(op["task_id"])
+        if t is None:
+            return [], []
+        return evidence.blocking(evidence.status(self.store, t, op["validated_sha"]))
+
+    async def checks_resolved(self, task_id: str, actor: str = "user") -> bool:
+        """After a verdict, a waiver or an edit of the checks: carry on an op in AWAITING_CHECKS whose required
+        human checks are all passed or waived. True if the merge was resumed."""
+        op = self.store.open_merge_op(task_id)
+        if op is None or op["state"] != str(S.AWAITING_CHECKS):
+            return False
+        _failed, pending = self.pending_checks(op)
+        if pending:
+            self.ensure_check_items(op, pending)
+            return False
+        self.e._track(asyncio.create_task(self.merge(task_id, actor, op, "checks"), name=f"merge-checks-{task_id}"))
+        return True
+
+    async def human_failed(self, task_id: str, check_id: str, text: str) -> None:
+        """A person failed a human check: end the waiting op in FAILED_CHECKS and send the task back for a fix."""
+        async with self.e.merge_lock:
+            op = self.store.open_merge_op(task_id)
+            if op is None or op["state"] != str(S.AWAITING_CHECKS):
+                return
+            await self._failed(op, Outcome(S.FAILED_CHECKS, "acceptance", text, pending=[{"id": check_id}]), "user")
+        self.e.poke()
 
     def close_open(self, task_id: str, state: OpState, reason: str, actor: str = "git") -> None:
         """Close the task's open op (a pull request op that CI, review or a close ended)."""
@@ -543,7 +696,7 @@ class MergeOps:
         e = self.e
         remote = str(e.config.get("git.remote", "origin"))
         op = self.store.open_merge_op(t.id)
-        if op is None or op["state"] != str(S.AWAITING_PR):
+        if op is None or op["state"] not in (str(S.AWAITING_PR), str(S.SYNCING_MAIN)):   # SYNCING_MAIN: a restart
             op = self.create(t.id, "pr", actor="git", reason=f"pull request #{t.pr_number} merged")
         async with e.merge_lock:
             before = await asyncio.to_thread(self.git.head)
@@ -563,18 +716,305 @@ class MergeOps:
                                                     f"{remote}: {why}"}, task_id=t.id, op_id=op["id"])
                 op = self.step(op, S.LANDED, phase="observed", checkout_synced=0,
                                reason=f"pull request merged, but {self.git.main} could not be updated: {why}"[:300])
+        await self._pr_finish(t, op)
+
+    async def _pr_finish(self, t: Any, op: dict[str, Any]) -> None:
+        """A pull request op that reached LANDED: delete the branch, record the merge, finish the task."""
+        e = self.e
+        remote = str(e.config.get("git.remote", "origin"))
         if e.config.get("pr.delete_branch", True):
             await asyncio.to_thread(self.git.delete_remote_branch, t.id, remote)
         self.store.close_inbox_for(t.id, "pr merged")
-        self.store.emit("pr", {"state": "merged", "url": t.pr_url}, task_id=t.id, op_id=op["id"])
-        self.store.emit("merged", {"pr": t.pr_url}, task_id=t.id, op_id=op["id"])
+        if not self._has_event(op, "merged"):   # once per op, also when a restart repeats this
+            self.store.emit("pr", {"state": "merged", "url": t.pr_url}, task_id=t.id, op_id=op["id"])
+            self.store.emit("merged", {"pr": t.pr_url}, task_id=t.id, op_id=op["id"])
         await e._finish(t.id, "git", f"pull request #{t.pr_number} was merged")
         self._complete(op)
 
     # ==== restart ==============================================================================
-    def reconcile(self) -> None:
-        """T7: compare each open op with the repository and resume, roll back or verify it (design section 5).
-        Until then open ops stay open and the next merge of their task supersedes them."""
+    def reconcile(self) -> list[tuple[str, str]]:
+        """Compare each open op with the repository, oldest first (design section 5). Each op is rolled back, has
+        what git already did recorded, or is left at the step to resume from; nothing is re-run blindly. Every
+        decision is a ``reconcile`` event (actor ``system``) and leaves the op in a state whose check gives the
+        same answer, so a second run ends the same way. A task left ``merging`` with no op whose work is already
+        on main is finished too. Returns the work :meth:`resume` carries on with once an event loop runs
+        (``Engine.tick``): ``("op", op_id)`` or ``("finish", task_id)``."""
+        todo: list[tuple[str, str]] = []
+        for op in self.store.merge_ops(open_only=True):
+            try:
+                if self._reconcile_op(op):
+                    todo.append(("op", op["id"]))
+            except Exception as ex:   # one bad op must not stop the start-up
+                log.exception("reconciling merge operation %s failed", op["id"])
+                self.store.emit("warning", {"text": f"could not reconcile merge operation {op['id']}: {ex}"},
+                                task_id=op["task_id"], op_id=op["id"])
+            _fault("reconcile.after_step")
+        open_tasks = {op["task_id"] for op in self.store.merge_ops(open_only=True)}
+        for t in self.store.tasks():
+            if t.status == Status.MERGING and t.id not in open_tasks and self._landed_without_op(t.id):
+                self.store.emit("reconcile", {"code": "landed_without_op"}, task_id=t.id, actor="system",
+                                reason=f"{t.id} was merging with no merge operation, and its branch is already on "
+                                       f"{self.git.main}: finishing it")
+                todo.append(("finish", t.id))
+        ops = {op["id"]: op["task_id"] for op in self.store.merge_ops(open_only=True)}
+        self.resuming = {ops.get(ref, ref) for _, ref in todo}   # poll_prs leaves these to resume()
+        return todo
+
+    def _note(self, op: dict[str, Any], code: str, reason: str, **data: Any) -> None:
+        self.store.emit("reconcile", {"code": code, "state": op["state"], **data}, task_id=op["task_id"],
+                        actor="system", op_id=op["id"], reason=reason[:300])
+
+    def _reconcile_op(self, op: dict[str, Any]) -> bool:
+        """Check one open op against the repository (design section 5's table). True: :meth:`resume` it."""
+        g, task_id = self.git, op["task_id"]
+        st = S(op["state"])
+        t = self.store.task(task_id)
+        if op["kind"] not in ("merge", "pr"):
+            self._note(op, "unknown_kind", f"merge operation kind '{op['kind']}' is not reconciled; left open")
+            return False
+        # A pull request op keeps its task pr_open (or error) from AWAITING_PR until the task is done.
+        want = ({Status.PR_OPEN, Status.ERROR} if op["kind"] == "pr" and st in (S.AWAITING_PR, S.SYNCING_MAIN, S.LANDED)
+                else {Status.MERGING})
+        if t is None or t.status not in want:
+            have = t.status if t is not None else "missing"
+            want_text = " or ".join(sorted(str(w) for w in want))
+            if st in CANCELLABLE and S.ABORTED in OP_TRANSITIONS[st]:   # nothing has landed: close it
+                self._drop_tag(op)
+                self._note(op, "status_mismatch", f"the task is {have}, not {want_text}; nothing landed, so the "
+                                                  "operation is closed")
+                self.step(op, S.ABORTED, actor="system", phase="observed", error_class=str(S.ABORTED),
+                          error="status mismatch", reason=f"closed on restart: the task is {have}")
+                return False
+            self._note(op, "status_mismatch", f"the task is {have}, not {want_text}; carrying on with the operation")
+        if st in (S.QUEUED, S.PREPARING, S.MAIN_MOVED, S.PR_OPENING):
+            self._note(op, "resume", f"resuming at {st}: the step is safe to repeat")
+            return True
+        if st == S.AWAITING_PR:
+            self._note(op, "awaiting_pr", "the pull request is open; polling carries on")
+            return False
+        if st == S.AWAITING_CHECKS:   # T16: nothing in flight; a person's answer (or one given meanwhile) moves it
+            _failed, pending = self.pending_checks(op)
+            if not pending:
+                self._note(op, "checks_resolved", "the human checks are resolved; carrying on with the merge")
+                return True
+            made = self.ensure_check_items(op, pending)
+            self._note(op, "awaiting_checks", f"still waiting for a person on {', '.join(p['id'] for p in pending)}"
+                       + (f"; re-opened {len(made)} inbox item(s)" if made else ""), pending=[p["id"] for p in pending])
+            return False
+        if st == S.LANDED:
+            self._note(op, "finish", "landed before the restart; running the finish steps again (each runs once)")
+            return True
+        main = g.head()
+        if st == S.REBASING:
+            wt = g.worktree_path(task_id)
+            if _rebase_in_progress(g, wt):
+                g.run("rebase", "--abort", cwd=wt, check=False)
+                self._note(op, "rebase_aborted", "a rebase was in progress; aborted it")
+            tip = g.worktree_head(task_id)
+            onto = op["onto_sha"]
+            if onto and main == onto and g.is_ancestor(onto, tip):
+                self.step(op, S.VALIDATING, actor="system", phase="observed", rebased_sha=tip, expected_old=onto,
+                          reason=f"the rebase onto {onto[:12]} had finished at {tip[:12]}; validating it")
+                self._note(op, "rebase_finished", f"the branch is a finished rebase onto {onto[:12]}",
+                           rebased_sha=tip)
+            else:
+                self._note(op, "retry_rebase", "the rebase had not finished; rebasing again")
+            return True
+        tip = g.worktree_head(task_id) if g.worktree_exists(task_id) else ""
+        exp, val = op["expected_old"], op["validated_sha"]
+        if st == S.VALIDATING:
+            if main != exp:
+                self._moved(op, "main_moved", main)
+            elif tip != op["rebased_sha"]:
+                self._moved(op, "branch_moved", main, tip)
+            else:
+                self._note(op, "revalidate", "the gate's verdict was not recorded; running the gate again on the "
+                                             "same candidate")
+            return True
+        if st in (S.ROLLBACK_POINT_CREATED, S.LANDING):
+            if val and (main == val or (st == S.LANDING and g.is_ancestor(val, main))):
+                # The compare-and-swap happened (or someone landed exactly this commit): record it.
+                if st == S.ROLLBACK_POINT_CREATED:
+                    op = self.step(op, S.LANDING, actor="system", phase="observed",
+                                   reason=f"{g.main} is already at the validated commit {val[:12]}")
+                synced = self._sync_checkout(exp, val) if main == val else self._index_is(main)
+                self.step(op, S.LANDED, actor="system", phase="observed", landed_sha=val,
+                          checkout_synced=int(synced), commit_sha=val,
+                          reason=f"{g.main} already holds {val[:12]}; recorded the landing"
+                                 + ("" if synced else "; the primary checkout was not synced"))
+                self.e._record_commits(exp, val, task_id, "task")
+                self._note(op, "landed", f"the compare-and-swap had moved {g.main} to {val[:12]} before the "
+                                         "restart; recorded it", landed_sha=val)
+                return True
+            if main == exp and tip == val:
+                self._note(op, "land", f"{g.main} is still {exp[:12]} and the branch is still the validated "
+                                       f"{val[:12]}: landing without re-running the gate (decision T2/2)")
+                return True
+            self._moved(op, "main_moved" if main != exp else "branch_moved", main, tip)
+            return True
+        if st == S.PUSHING:
+            remote = str(self.e.config.get("git.remote", "origin"))
+            try:
+                remote_sha = g.remote_branch_sha(task_id, remote)
+            except Exception:   # noqa: BLE001 - unreachable: retry the push, which reports it
+                remote_sha = ""
+            if val and remote_sha == val:
+                g.run("config", f"branch.{g.branch(task_id)}.workgang-pushed", val, check=False)
+                self.observe(op, actor="system", commit_sha=val, data={"pushed_sha": val},
+                             reason=f"{g.branch(task_id)} on {remote} is already at {val[:12]}")
+                self.step(op, S.PR_OPENING, actor="system", phase="observed",
+                          reason="the push had finished before the restart; opening (or finding) the pull request")
+                self._note(op, "pushed", f"the push of {val[:12]} had finished; opening the pull request")
+            else:
+                self._note(op, "retry_push", "the push had not reached the remote; pushing again with the lease")
+            return True
+        if st == S.SYNCING_MAIN:
+            mc = op["pr_merge_sha"]
+            if mc and g.is_ancestor(mc, main):
+                if exp:
+                    self.e._record_commits(exp, main, task_id, "task")
+                self.step(op, S.LANDED, actor="system", phase="observed", landed_sha=main, checkout_synced=1,
+                          commit_sha=main, reason=f"{g.main} already contains the pull request's merge commit "
+                                                  f"{mc[:12]}")
+                self._note(op, "landed", f"{g.main} had been updated before the restart; recorded it",
+                           landed_sha=main)
+            else:
+                self._note(op, "retry_sync", f"{g.main} does not contain the pull request yet; updating it again")
+            return True
+        return False   # pragma: no cover - terminal ops are never open
+
+    def _drop_tag(self, op: dict[str, Any]) -> None:
+        """Delete the op's rollback tag if it still marks ``expected_old`` (decision T2/3: no landing, no tag)."""
+        tag, exp = op["rollback_tag"], op["expected_old"]
+        if tag and exp and self.git.run("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}",
+                                        check=False).stdout.strip() == exp:
+            self.git.run("tag", "-d", tag, check=False)
+
+    def _moved(self, op: dict[str, Any], code: str, main: str, tip: str = "") -> None:
+        """Nothing landed and the recorded candidate is stale: drop the tag, go to MAIN_MOVED (then rebase)."""
+        self._drop_tag(op)
+        what = (f"{self.git.main} moved from {op['expected_old'][:12]} to {main[:12]}" if code == "main_moved"
+                else f"the branch moved from {op['validated_sha'][:12] or op['rebased_sha'][:12]} to {tip[:12]}")
+        moves = int(op["main_moves"] or 0) + 1
+        self.step(op, S.MAIN_MOVED, actor="system", phase="observed", main_moves=moves, commit_sha=main,
+                  data={"code": code}, reason=f"{what} before the restart; nothing landed, rebasing again")
+        self._note(op, code, f"{what}; nothing landed, so the candidate is rebased and validated again")
+
+    def _index_is(self, ref: str) -> bool:
+        g = self.git
+        if g.current_branch() != g.main:
+            return False
+        idx = g.run("write-tree", check=False).stdout.strip()
+        return bool(idx) and idx == g.run("rev-parse", f"{ref}^{{tree}}", check=False).stdout.strip()
+
+    def _sync_checkout(self, old: str, new: str) -> bool:
+        """After a compare-and-swap whose checkout sync may not have run: bring the index and files from ``old``'s
+        tree to ``new``'s, but only if the index still holds ``old``'s tree. True if the checkout is at ``new``."""
+        if self._index_is(new):
+            return True
+        if not self._index_is(old):
+            return False
+        return self.git.run("read-tree", "-m", "-u", old, new, check=False).returncode == 0
+
+    def _landed_without_op(self, task_id: str) -> bool:
+        """A task ``merging`` with no op: is its branch, with work of its own past the rollback point, on main?"""
+        g = self.git
+        tip = g.run("rev-parse", "--verify", "--quiet", f"refs/heads/{g.branch(task_id)}", check=False).stdout.strip()
+        base = g.run("rev-parse", "--verify", "--quiet", f"refs/tags/{TAG_PREFIX}{task_id}^{{commit}}",
+                     check=False).stdout.strip()
+        if not tip or not base or tip == base:
+            return False
+        if g.worktree_exists(task_id) and g.dirty_paths(g.worktree_path(task_id)):
+            return False
+        return g.is_ancestor(base, tip) and g.is_ancestor(tip, g.main)
+
+    def _has_event(self, op: dict[str, Any], type_: str) -> bool:
+        return any(ev["type"] == type_ for ev in self.store.merge_op_events(op["id"]))
+
+    async def resume(self, item: tuple[str, str]) -> None:
+        """Carry on with what :meth:`reconcile` found, from the step it left the op at."""
+        kind, ref = item
+        op = self.store.merge_op(ref) if kind == "op" else None
+        task_id = op["task_id"] if op is not None else ref
+        try:
+            if kind == "finish":
+                await self._finish_without_op(ref)
+                return
+            op = self.store.merge_op(ref)
+            if op is None or op["finished_at"] is not None:
+                return
+            st = S(op["state"])
+            t = self.store.task(task_id)
+            assert t is not None
+            if st in (S.QUEUED, S.PREPARING):
+                await self.merge(task_id, "system", op)
+            elif st in (S.REBASING, S.MAIN_MOVED):
+                await self.merge(task_id, "system", op, "rebase")
+            elif st == S.VALIDATING:
+                await self.merge(task_id, "system", op, "validate")
+            elif st == S.AWAITING_CHECKS:
+                await self.merge(task_id, "system", op, "checks")
+            elif st in (S.ROLLBACK_POINT_CREATED, S.LANDING):
+                await self.merge(task_id, "system", op, "land")
+            elif st == S.PUSHING:
+                await self.merge(task_id, "system", op, "push")
+            elif st == S.PR_OPENING:
+                files = await asyncio.to_thread(self.git.files_between, op["expected_old"], op["validated_sha"])
+                await self.open_pr(op, files)
+            elif st == S.SYNCING_MAIN:
+                await self.pr_merged(t, op["pr_merge_sha"] or "")
+            elif st == S.LANDED:
+                if op["kind"] == "pr":
+                    await self._pr_finish(t, op)
+                else:
+                    await self._finish_landed(op)
+        except Exception as ex:   # leave it for the user rather than kill the scheduler
+            log.exception("resuming %s failed", ref)
+            self.store.emit("warning", {"text": f"could not resume the merge after a restart: {ex}"},
+                            task_id=task_id)
+        finally:
+            self.resuming.discard(task_id)
+
+    async def _finish_landed(self, op: dict[str, Any]) -> None:
+        """The finish steps of a landed op, each done once: ledger, ``merged`` event, push, status done, spec
+        commit, worktree removal, then COMPLETED."""
+        e, task_id = self.e, op["task_id"]
+        exp, landed = op["expected_old"], op["landed_sha"]
+        async with e.merge_lock:
+            await asyncio.to_thread(e._record_commits, exp, landed, task_id, "task")
+            if not self._has_event(op, "merged"):
+                files = await asyncio.to_thread(self.git.files_between, exp, landed)
+                self.store.emit("merged", {"files": files[:200], "sha": landed}, task_id=task_id, actor="git",
+                                commit_sha=landed, op_id=op["id"],
+                                reason=f"compare-and-swap moved {self.git.main} to {landed[:12]} (recorded after a "
+                                       "restart)")
+                if not op["checkout_synced"]:
+                    text = (f"{self.git.main} moved to {landed[:12]}, but the primary checkout was not brought "
+                            f"forward. Stash or commit your changes, then run `git read-tree -m -u {exp} {landed}` "
+                            "in the primary checkout (and `git stash pop`).")
+                    self.store.emit("warning", {"text": text}, task_id=task_id, op_id=op["id"])
+                    self.store.add_inbox(task_id, InboxType.ERROR, {"kind": "checkout_not_synced", "reason": text})
+            if e.config.get("git.push_after_merge"):
+                await asyncio.to_thread(self.git.push, e.config.get("git.remote", "origin"))
+                self.observe(op, reason=f"pushed {self.git.main} to the remote", data={"pushed": True})
+        await e._finish(task_id, "system", "the validated commit had landed on main before the restart; finished "
+                                           "on restart")
+        self._complete(op)
+
+    async def _finish_without_op(self, task_id: str) -> None:
+        """A task left ``merging`` with no op whose branch is on main (0.2 and earlier): finish it once."""
+        e, g = self.e, self.git
+        t = self.store.task(task_id)
+        if t is None or t.status != Status.MERGING:
+            return
+        async with e.merge_lock:
+            base = g.head(f"{TAG_PREFIX}{task_id}^{{commit}}")
+            tip = g.head(g.branch(task_id))
+            await asyncio.to_thread(e._record_commits, base, tip, task_id, "task")
+            files = await asyncio.to_thread(g.files_between, base, tip)
+            self.store.emit("merged", {"files": files[:200], "sha": tip}, task_id=task_id, actor="git",
+                            commit_sha=tip, reason=f"{g.branch(task_id)} was already on {g.main} after a restart")
+        await e._finish(task_id, "system", "the task's work was already on main after a restart; finished on restart")
 
 
 _CLASS_TEXT = {
