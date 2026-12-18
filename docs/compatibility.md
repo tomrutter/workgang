@@ -43,6 +43,7 @@ for this. A database from a newer Workgang is refused.
 | 3 | Unreleased | Tasks have an `acceptance` column (their checks, as JSON). |
 | 4 | Unreleased | A `merge_ops` table: one row per merge operation, with its state and the SHAs recorded before and after each git step. |
 | 5 | Unreleased | An `evidence` table: one immutable row per run of a `command` acceptance check by the merge gate, bound to the commit it tested. |
+| 6 | Unreleased | A `grants` table of permission grants (scope, pattern or exact action, expiry, who granted them, uses, revocation). Earlier "always allow" answers and a task's extra permissions move into it as grants. |
 
 ## What Workgang does with older and newer files
 

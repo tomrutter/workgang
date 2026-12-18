@@ -372,15 +372,6 @@ class Git:
             out.append({"tag": name, "sha": sha, "date": date, "task_id": name[len(TAG_PREFIX):]})
         return out
 
-    def rollback(self, task_id: str) -> str:
-        """Reset main to just before task_id was merged. Returns the commit reset to."""
-        if self.current_branch() != self.main:
-            raise GitError(f"primary checkout not on {self.main}")
-        tag = f"{TAG_PREFIX}{task_id}"
-        sha = self.out("rev-parse", tag)
-        self.run("reset", "--hard", sha)
-        return sha
-
     def tasks_merged_since(self, sha: str) -> list[str]:
         """Task ids (from commit trailers) in main after sha."""
         p = self.run("log", f"{sha}..{self.main}", f"--format=%(trailers:key={TRAILER},valueonly)", check=False)

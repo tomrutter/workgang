@@ -14,7 +14,7 @@ A **goal** is what you want. A **plan** is one way of getting there, made of **t
 | Runtime state (statuses, events, inbox, spend) | `.workgang/state.db` (SQLite, gitignored) |
 | Live snapshot | `.workgang/STATUS.md` (generated, gitignored) |
 | Worktrees | `~/.workgang/worktrees/<repo>/<task>` on branch `workgang/<task>` |
-| Rollback points | tags `workgang/pre-<task>` on main |
+| Rollback points | tags `workgang/pre-<task>` on main (local landings only; see [Rollback](#rollback)) |
 
 You can edit task files by hand; Workgang picks up the changes on its next start.
 
@@ -93,11 +93,32 @@ Every task that is not running says why, and when tasks compete for slots the re
 
 ## The merge gate
 
-When a build task finishes: commit leftovers → rebase onto main → run `gate.commands` (skipped for docs-only changes) → tag `workgang/pre-<task>` → fast-forward main.
+When a build task finishes: commit leftovers → rebase onto main → run `gate.commands` (skipped for docs-only changes) → tag `workgang/pre-<task>` → move main to the validated commit with a compare-and-swap (`git update-ref` with the expected old value), then bring the primary checkout along with `git read-tree -m -u`. If main moved meanwhile, nothing lands and the candidate is validated again. Each merge is a recorded operation that a restart picks up where it stopped.
 
 If the rebase conflicts or the checks fail, the same session resumes with the output and fixes it, up to `gate.max_fix_attempts` times. After that the task goes to `error`, and its worktree is kept so you can diagnose it. Every merge can be rolled back from the GUI to its `workgang/pre-<task>` tag.
 
 Optionally, a read-only reviewer session reads the change first, and with `git.land = "pr"` the last step opens a pull request instead of fast-forwarding main. See [Reviewer and pull requests](review-and-pull-requests.md).
+
+### Rollback
+
+**Roll back** a task (**Settings → Roll back main** in the GUI, `POST /api/rollback` with `{"task_id": ...}`, or the orchestrate skill) to move main back to the commit it had just before that task landed: the task's `workgang/pre-<task>` tag. That task and every task that landed after it are reopened as `ready` (their dependants wait on them again), their rollback tags are deleted, and their commits are marked `rolled_back` in the ledger.
+
+What rollback guarantees:
+
+- **Main ends at exactly the rollback point**, moved by a compare-and-swap on `refs/heads/main` from the main it read at the start. If main changes in between, nothing moves.
+- **Your uncommitted edits are kept.** The primary checkout is brought back with `git read-tree -m -u`, not `git reset --hard`. If you have uncommitted changes (staged, unstaged or untracked) to a file the rollback would change, nothing moves: the rollback is refused with the list of files, so you can commit or stash them and try again. Edits to other files stay as they are.
+- **It is recorded.** Each rollback is a merge operation of kind `rollback` (`M<n>`): the target, the main it started from and the tasks to reopen are written before main moves. When it finishes, a `rollback` event on the task carries both SHAs (`from_sha`, the old main, and `to_sha`, the rollback point), the reopened tasks and the commits that left main. git's reflog for main has a `workgang: roll back <task> (M<n>)` entry.
+- **It survives a crash.** On restart, an unfinished rollback is checked against the repository: if main is already at the rollback point, the rest of the bookkeeping runs once; if main is still where the rollback started, it is tried again (with the same check of your edits); if main is somewhere else, it stops, changes nothing and tells you in the inbox.
+
+What rollback does not reverse:
+
+- **Everything on main after the rollback point leaves main**, not only the task's own work: later tasks (they are reopened), Workgang's record commits (task outcomes, decisions) and **your own commits** made on main since. The `rollback` event lists them; they stay in git's reflog (for its expiry time, 90 days by default) so you can cherry-pick them back.
+- **Anything pushed.** A remote main or task branch that you pushed (or that `git.push_after_merge` pushed) is not touched; pushing main afterwards needs a force push, which is up to you.
+- **Pull requests.** With `git.land = "pr"` there is no rollback point, so a task landed by pull request can't be rolled back here: revert it on GitHub. Pull requests already opened or merged stay as they are.
+- **External side effects.** Whatever a session or a gate command did outside the repository (package publishes, API calls, database changes, messages, files outside the worktree) stays done.
+- **Spend.** Money and usage spent on the rolled-back tasks stay in the ledger and count towards your caps; running the reopened tasks again costs more.
+- **Work in flight.** A task that is still running or merging and branched after the rollback point already holds the rolled-back work in its branch; landing it brings that work back. The rollback lists such tasks in its event and as a warning; restart them, or drop those commits from their branch.
+- **Sessions.** Reopened tasks start fresh sessions on the new main; their old session, worktree and branch are gone.
 
 ## Timeline and event export
 
@@ -127,7 +148,12 @@ In attended mode the session waits for you, still running, for up to `questions.
 
 Sessions talk to Workgang through an in-process MCP server: `ask_user`, `request_review`, `propose_tasks`, `complete_task`, `report_blocked` and `share_note` (see [Messages, notes and notifications](messages-and-notes.md)).
 
-Every tool call goes through a per-kind **allowlist** (see `config.toml`). Compound shell commands must match the allowlist part by part, and file edits outside the worktree are refused. Anything else becomes a permission request in your inbox, where you can allow it once, always allow it for that kind, or deny it.
+Every tool call goes through a per-kind **allowlist** (see `config.toml`). Compound shell commands must match the allowlist part by part, and file edits outside the worktree are refused. Anything else becomes a permission request in your inbox. It shows the exact command (or file) and the working directory. You can deny it, or grant it:
+
+- **Once.** A one-time grant covers that exact command in that working directory (or that exact file), and the first call that uses it spends it. The same command later asks again.
+- **A pattern, for a scope.** A persistent grant covers a pattern such as `Bash(make test*)` or `Write(docs/*.md)` for this task, its plan, or the whole project (by default only for tasks of the same kind, as "always allow" did). It can expire: answer with `expires_in` (`15m`, `1h`, `7d`) or `expires_at`. Patterns that would cover everything (`Bash`, `Bash(*)`, a bare write tool, a wildcard tool name) are refused. A grant's wildcard never stretches over a sub-command separator (`;`, `&&`, `||`, `|`, a lone `&`, a line break) or over a redirection the pattern doesn't spell out, so `Bash(make test*)` doesn't allow `make test > ~/.bashrc`.
+
+Only a person grants: an agent answering through Workgang's MCP `respond` tool can relay a denial, nothing else. Each grant records the requesting task, session and inbox item, the exact action or pattern, the scope, who approved it, when, and its expiry. Grants, their uses (`grant_used`), revocations (`grant_revoked`) and every answer to a permission request (`permission_decision`) appear in the event history. A task's own grants end when it finishes. `GET /api/grants` (`?all=1` includes used, expired and revoked ones, `?task=T3` only those that apply to T3) lists them, and `POST /api/grants/<id>/revoke` revokes one at once. Answers given before this change ("always allow" for a kind, "allow for this task") were moved into grants when the database was upgraded and keep working.
 
 Edits through the Edit, Write, MultiEdit and NotebookEdit tools must stay inside the worktree and the task's [write scope](write-scopes.md). Shell commands containing `$(` or backticks always need your approval.
 
@@ -139,6 +165,6 @@ The allowlist decides which tools and commands run; it doesn't limit what they d
 - **Watchdogs:** a task timeout and a stall watchdog.
 - **Money:** per-session, per-task, per-mode and daily USD caps. See [Ledger and caps](ledger-and-caps.md).
 - **Usage limits:** when a subscription usage limit is hit, scheduling pauses until the reset time.
-- **Crash safety:** on restart, any task left running resumes its Claude session (by session ID) with a note. Orphaned worktrees are pruned.
+- **Crash safety:** on restart, merges and rollbacks that were in flight are checked against the repository and carried on from the step they reached; any task left running resumes its Claude session (by session ID) with a note. Orphaned worktrees are pruned.
 
 The design rationale is in [PLAN.md](PLAN.md).

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from typing import Any
 
@@ -147,7 +148,13 @@ class ClaudeRunner:
         if problem:     # never fall back silently to a claude.ai login
             result.is_error, result.error = True, problem
             return result
-        allow = [*ctx.allow, *ctx.extra_grants]
+        # calls the PreToolUse gate just approved: can_use_tool, which may follow for the same call, doesn't ask
+        # again, so a one-time grant (spent by the gate's check) isn't refused the second time round
+        approved: dict[str, int] = {}
+
+        def call_key(name: str, args: dict[str, Any]) -> str:
+            return name + "\0" + json.dumps(args, sort_keys=True, default=str)
+
         reviewer = ctx.role == "reviewer"
         nudge = REVIEWER_NUDGE if reviewer else NUDGE
 
@@ -172,7 +179,11 @@ class ClaudeRunner:
                 return PermissionResultDeny(message=(
                     "The user isn't available right now; your questions are queued in Workgang's inbox. "
                     "End your turn now. The answers will arrive as your next message."), interrupt=True)
-            ok, reason = permissions.check(name, args, allow, ctx.cwd, ctx.write_scope, ctx.scope_always)
+            key = call_key(name, args)
+            if approved.get(key):
+                approved[key] -= 1
+                return PermissionResultAllow(updated_input=args)
+            ok, reason = ctx.check(name, args)
             if ok:
                 return PermissionResultAllow(updated_input=args)
             message, interrupt = refuse(name, args, reason)
@@ -201,8 +212,10 @@ class ClaudeRunner:
             if (not name or name.startswith("mcp__workgang__") or name == "AskUserQuestion"
                     or name in permissions.NO_PROMPT_TOOLS):
                 return {"continue_": True}    # Workgang's tools, questions, prompt-free built-ins: as before
-            ok, reason = permissions.check(name, args, allow, ctx.cwd, ctx.write_scope, ctx.scope_always)
+            ok, reason = ctx.check(name, args)
             if ok:
+                key = call_key(name, args)
+                approved[key] = approved.get(key, 0) + 1
                 return {"continue_": True}
             message, interrupt = refuse(name, args, reason)
             out: dict[str, Any] = {"hookSpecificOutput": {"hookEventName": "PreToolUse",

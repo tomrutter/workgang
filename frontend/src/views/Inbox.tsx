@@ -228,12 +228,14 @@ function PermissionBox({ payload, busy, onSubmit }: { payload: any; busy: boolea
   return (
     <div className="form">
       <p>The session wants to run:</p>
-      <pre className="code">{payload.describe}</pre>
+      <pre className="code">{payload.command ?? payload.describe}</pre>
+      {payload.cwd && <p className="muted">in <code>{payload.cwd}</code></p>}
       <p className="muted">{payload.reason}</p>
       <label>Pattern to allow<input value={pattern} onChange={(e) => setPattern(e.target.value)} /></label>
-      <div className="row">
-        <button disabled={busy} onClick={() => onSubmit({ decision: "once", pattern })}>Allow for this task</button>
-        <button className="quiet" disabled={busy} onClick={() => onSubmit({ decision: "always", pattern })}>Always allow for this kind</button>
+      <div className="row wrap">
+        <button disabled={busy} onClick={() => onSubmit({ decision: "once" })}>Allow this once</button>
+        <button className="quiet" disabled={busy || !pattern} onClick={() => onSubmit({ decision: "always", scope: "task", pattern })}>Allow pattern for this task</button>
+        <button className="quiet" disabled={busy || !pattern} onClick={() => onSubmit({ decision: "always", pattern })}>Always allow pattern for this kind</button>
         <button className="danger" disabled={busy} onClick={() => onSubmit({ decision: "deny" })}>Deny</button>
       </div>
     </div>

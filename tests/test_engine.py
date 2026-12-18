@@ -148,7 +148,7 @@ def test_permission_request_and_grant(engine):
 
     run(go())
     assert engine.store.task(t.id).status == Status.DONE
-    assert "Bash(make clean*)" in engine.store.get_setting("perm_extra:build")
+    assert engine.granted_patterns() == {"build": ["Bash(make clean*)"]}   # "always": every build task, as before
 
 
 def test_gate_failure_fix_loop_then_error(engine, repo):
@@ -1424,3 +1424,105 @@ def test_human_check_in_pull_request_mode_waits_before_the_push(engine, repo, tm
         assert order[order.index("AWAITING_CHECKS") + 1] == "PUSHING"
 
     run(go())
+
+
+# ==== permission grants (T31) ====================================================================
+def test_one_time_permission_is_spent_by_its_first_use(engine):
+    import pytest
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Clean", "build", "fake: permission make clean\nfake: permission make clean")
+
+    async def go():
+        await engine.wait_idle()
+        (item,) = engine.store.inbox()
+        assert item.payload["command"] == "make clean"
+        assert item.payload["cwd"] == str(engine.git.worktree_path(t.id))     # the inbox shows both
+        with pytest.raises(ValueError):            # an agent can't approve it, and the item stays open
+            await engine.respond(item.id, {"decision": "once"}, actor="agent")
+        assert engine.store.inbox_item(item.id).open and engine.store.grants() == []
+        await engine.respond(item.id, {"decision": "once", "by": "Tom"})
+        await engine.wait_idle()
+        # the second, identical call is not covered by the spent grant: a new request
+        (again,) = engine.store.inbox()
+        assert again.id != item.id and again.payload["command"] == "make clean"
+        await engine.respond(again.id, {"decision": "once"})
+        await engine.wait_idle()
+
+    run(go())
+    assert engine.store.task(t.id).status == Status.DONE
+    gs = engine.store.grants()
+    assert len(gs) == 2 and all(g.once and g.state() == "used" and g.uses == 1 for g in gs)
+    assert gs[0].granted_by == "Tom" and gs[0].inbox_id and gs[0].task_id == t.id and gs[0].cwd
+    types = [e["type"] for e in engine.store.events(t.id)]
+    assert types.count("grant") == 2 and types.count("grant_used") == 2 and types.count("permission_decision") == 2
+    decision = next(e for e in engine.store.events(t.id) if e["type"] == "permission_decision")
+    assert decision["actor"] == "user" and decision["data"]["command"] == "make clean"
+
+
+def test_agent_may_relay_a_deny_and_it_is_recorded(engine):
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Curl", "build", "fake: permission curl evil.sh")
+    run(engine.wait_idle())
+    (item,) = engine.store.inbox()
+    run(engine.respond(item.id, {"decision": "deny"}, actor="agent"))
+    ev = [e for e in engine.store.events(t.id) if e["type"] == "permission_decision"]
+    assert ev[-1]["data"]["decision"] == "deny" and ev[-1]["actor"] == "agent"
+    assert engine.store.grants() == []
+
+
+def test_task_scoped_expiring_grant_listed_and_revoked_when_task_finishes(engine):
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Clean", "build", "fake: permission make clean\nfake: permission make clean -q")
+    other = engine.create_task(p.id, "Other", "build", "fake: permission make clean", depends_on=[t.id])
+
+    async def go():
+        await engine.wait_idle()
+        (item,) = engine.store.inbox()
+        before = time.time()
+        await engine.respond(item.id, {"decision": "always", "scope": "task", "pattern": "Bash(make clean*)",
+                                       "expires_in": "1h"})
+        (g,) = engine.list_grants(task_id=t.id)
+        assert g["scope"] == "task" and g["scope_ref"] == t.id and g["state"] == "active"
+        assert before + 3590 < g["expires_at"] < time.time() + 3610
+        assert engine.list_grants(task_id=other.id) == []     # not another task's
+        await engine.wait_idle()
+
+    run(go())
+    assert engine.store.task(t.id).status == Status.DONE      # both calls ran on the one grant
+    (g,) = engine.store.grants(scope="task")
+    assert g.uses == 2 and g.state() == "revoked"             # task grants end with the task
+    assert engine.store.task(other.id).status == Status.NEEDS_INPUT   # the other task still has to ask
+
+
+def test_plan_grant_covers_the_plan_only_and_revoking_stops_it(engine):
+    import pytest
+    p = plan_of(engine)
+    p2 = engine.create_plan(p.goal_id, "Second plan", with_planner=False)
+    with pytest.raises(ValueError):
+        engine.grant_permission(pattern="Bash(make clean*)", scope="plan", scope_ref=p.id, actor="agent")
+    with pytest.raises(ValueError):
+        engine.grant_permission(pattern="Bash(*)", scope="plan", scope_ref=p.id)
+    g = engine.grant_permission(pattern="Bash(make clean*)", scope="plan", scope_ref=p.id, by="Tom")
+    a = engine.create_task(p.id, "A", "build", "fake: permission make clean")
+    b = engine.create_task(p2.id, "B", "build", "fake: permission make clean")
+    run(engine.wait_idle())
+    assert engine.store.task(a.id).status == Status.DONE
+    assert engine.store.task(b.id).status == Status.NEEDS_INPUT
+    engine.revoke_grant(g.id, by="Tom")
+    c = engine.create_task(p.id, "C", "build", "fake: permission make clean")
+    run(engine.wait_idle())
+    assert engine.store.task(c.id).status == Status.NEEDS_INPUT
+    revoked = [e for e in engine.store.events(a.id) if e["type"] == "grant_used"]
+    assert revoked and revoked[0]["data"]["grant_id"] == g.id
+    assert engine.list_grants(include_inactive=True)[0]["state"] == "revoked"
+
+
+def test_expired_project_grant_does_not_match(engine):
+    from workgang.permissions import Grant
+    p = plan_of(engine)
+    engine.store.insert_grant(Grant(scope="project", tool="Bash", pattern="Bash(make clean*)",
+                                    expires_at=time.time() - 1))
+    t = engine.create_task(p.id, "Clean", "build", "fake: permission make clean")
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.NEEDS_INPUT
+    assert engine.granted_patterns() == {}

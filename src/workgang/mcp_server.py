@@ -239,14 +239,22 @@ PERSON_ONLY = ("Acceptance checks are confirmed, failed or waived by a person on
                "it in the Workgang inbox, or with `workgang respond` / `workgang waive` themselves.")
 
 
+GRANT_PERSON_ONLY = ("Permission requests are approved by a person only (T31): ask the user to answer it in the "
+                     "Workgang inbox or with `workgang respond`. You may relay a 'deny'.")
+
+
 def t_respond(p: Project, a: dict[str, Any]) -> Any:
     item, response = int(a["item_id"]), a["response"]
     if isinstance(response, dict) and str(response.get("action", "")) == "waive":
         raise ToolError(PERSON_ONLY)
+    approves = not (isinstance(response, dict) and str(response.get("decision", "")) == "deny")
     if h := p.http():
         items = h.call("GET", "/api/inbox")
         if any(isinstance(i, dict) and i.get("id") == item and i.get("type") == "check" for i in items or []):
             raise ToolError(PERSON_ONLY)
+        if approves and any(isinstance(i, dict) and i.get("id") == item and i.get("type") == "permission"
+                            for i in items or []):
+            raise ToolError(GRANT_PERSON_ONLY)
         return h.call("POST", f"/api/inbox/{item}/respond", response)
     try:
         asyncio.run(p.engine().respond(item, response, actor="agent"))
@@ -387,8 +395,8 @@ TOOLS = [
          _obj({"plan_id": STR, "task_id": STR}), t_notes, read_only=True),
     Tool("respond", "Respond to an inbox item with the user's decision. Shapes by type - question: "
          '{"answers": {"q1": "SQLite", "q2": ["A", "B"]}, "text": "optional note"}; review: {"verdict": '
-         '"approve" | "changes" | "reject", "text": "..."}; permission: {"decision": "once" | "always" | "deny" | '
-         '"widen", "pattern": "optional glob"}; external: {"note": "..."}; error: {"action": "retry" | "restart" | '
+         '"approve" | "changes" | "reject", "text": "..."}; permission: {"decision": "deny"} only (approving one '
+         'is for the user, in the inbox or the CLI); external: {"note": "..."}; error: {"action": "retry" | "restart" | '
          '"reject" | "cancel", "text": "..."}. Only send what the user decided.',
          _obj({"item_id": {"type": "integer"}, "response": {"type": "object"}}, ["item_id", "response"]), t_respond),
     Tool("create_goal", "Create a goal. With auto_plan (default) Workgang also creates a plan and a planning task "

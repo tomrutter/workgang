@@ -394,13 +394,31 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
             if b.get("clear_pause"):
                 engine.store.set_setting("paused_until", 0.0)
                 engine.poke()
-        perms = {k: engine.store.get_setting(f"perm_extra:{k}", []) for k in ("build", "plan", "grill", "review")}
+        perms = engine.granted_patterns()
         # Secrets (server.token, webhook URLs, keys) never leave the server: config is redacted, and
         # PUT never writes config, so the redacted values can't come back and replace the real ones.
         return _json({"mode": str(engine.mode), "max_parallel": engine.max_parallel,
                       "paused_until": engine.paused_until, "config": redact(engine.config.data),
                       "token_set": bool(token or engine.config.get("server.token")),
                       "config_path": str(engine.config.path), "granted_permissions": perms})
+
+    # ---- permission grants (T31; the Permissions page is T32) ------------------------------------
+    async def grants(r: Request) -> Response:
+        """``?all=1`` includes used, expired and revoked grants; ``?task=T3`` only those that apply to T3."""
+        try:
+            out = engine.list_grants(include_inactive=r.query_params.get("all") in ("1", "true"),
+                                     task_id=r.query_params.get("task") or None)
+        except KeyError as e:
+            return _err(e, 404)
+        return _json(out)
+
+    async def revoke_grant(r: Request) -> Response:
+        b = await r.json() if await r.body() else {}
+        try:
+            g = engine.revoke_grant(int(r.path_params["id"]), by=str(b.get("by", "")), reason=str(b.get("reason", "")))
+        except KeyError as e:
+            return _err(e, 404)
+        return _json({"ok": True, "grant": g})
 
     async def rollback_points(_r: Request) -> Response:
         return _json(await asyncio.to_thread(engine.git.rollback_tags))
@@ -580,6 +598,8 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         Route("/api/inbox/link", link_inbox, methods=["POST"]),
         Route("/api/inbox/{id:int}/unlink", unlink_inbox, methods=["POST"]),
         Route("/api/settings", settings, methods=["GET", "PUT"]),
+        Route("/api/grants", grants),
+        Route("/api/grants/{id:int}/revoke", revoke_grant, methods=["POST"]),
         Route("/api/rollback", rollback_points),
         Route("/api/rollback", rollback, methods=["POST"]),
         Route("/api/ledger/costs", ledger_costs),

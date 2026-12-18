@@ -323,3 +323,32 @@ def test_handoff_summary_denies_tools_in_a_hook(tmp_path, monkeypatch):
 
     FakeClient.script = [[check, result_msg()]]
     asyncio.run(ClaudeRunner().summarise(ctx))
+
+
+def test_gate_approval_carries_to_can_use_tool_without_spending_twice(tmp_path, monkeypatch):
+    """T31: a one-time grant is spent by the PreToolUse gate's check; can_use_tool, which may follow for the
+    same call, must not check (and so refuse) again. A later identical call is checked afresh."""
+    monkeypatch.setattr(sdk, "ClaudeSDKClient", FakeClient)
+    ctx = make_ctx(tmp_path, [])
+    uses = []
+
+    def authorize(tool, args):          # a single-use grant for exactly this command
+        if args.get("command") == "make clean" and not uses:
+            uses.append(1)
+            return True, "one-time grant #1"
+        return False, f"not in allowlist: Bash({args.get('command')})"
+
+    ctx.authorize = authorize
+
+    async def check(opts):
+        gate = opts.hooks["PreToolUse"][0].hooks[0]
+        call = {"command": "make clean"}
+        r = await gate({"tool_name": "Bash", "tool_input": call}, "t1", None)
+        assert "hookSpecificOutput" not in r
+        assert isinstance(await opts.can_use_tool("Bash", call, None), sdk.PermissionResultAllow)
+        r = await gate({"tool_name": "Bash", "tool_input": call}, "t2", None)
+        assert r["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    FakeClient.script = [[check, result_msg()]]
+    asyncio.run(ClaudeRunner().run(ctx))
+    assert uses == [1] and ctx.bridge.permission["command"] == "make clean"
