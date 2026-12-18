@@ -65,3 +65,14 @@ jobs:
         with:
           name: workgang-wheel
           path: dist/*.whl
+
+  # One check for the "Protect main" ruleset to require, so the matrix can change without editing the ruleset.
+  ci-ok:
+    if: always()
+    needs: [test, frontend]
+    runs-on: ubuntu-latest
+    steps:
+      - name: All CI jobs passed
+        run: |
+          echo "test: ${{ needs.test.result }}, frontend: ${{ needs.frontend.result }}"
+          test "${{ needs.test.result }}" = success && test "${{ needs.frontend.result }}" = success
