@@ -61,3 +61,7 @@ Approved .workgang/reviews/T51.md (PR 10, merged by Tom) with every recommendati
 ## 2026-12-18 · T33 · Decide the security profiles and sandbox technology
 
 Tom's answers supersede the earlier T33 entry where they differ. Q2: in `restricted`, sessions may read anywhere, but write only inside their worktree. Reads are not confined. Today's per-kind allowlists apply, and project `.claude/settings` permission rules don't count, because Workgang's check runs first (PR 11). Q4 c: the network stays on by default, with no tool-level network block. Q8 c: no sandbox on native Windows in the first version. Q9 b: `sandboxed` ships for Linux and macOS first. On Windows it reports "sandboxed profile unavailable", and `restricted` and `trusted-local` work there as usual. Q1, Q3, Q5, Q6, Q7 and Q10 stay as recommended: restricted is the default for new projects; minimal env plus `security.env`; CLI agents need a `restricted_command`; an OCI container (Docker or rootless Podman) on Linux and macOS; T37 agent review for 0.3, then an outside human review before the docs call `sandboxed` production-ready.
+
+## 2026-12-18 · T49 · Agree the benchmark repos, comparisons and budget
+
+Reopened: Tom asked for more context before deciding. The earlier T49 entry is withdrawn until he answers. T50 must not start.
