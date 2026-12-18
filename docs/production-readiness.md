@@ -1,6 +1,6 @@
 # Production readiness
 
-Workgang is at 0.x. This page says, item by item, how far it is from something you could leave running on work that matters: what it does today, which tests and docs back that, and which planned task will change it. Task ids refer to the current roadmap (goal G1, in `.workgang/reviews/G1-plan.md`). If an item says "none", there is no test or document behind it yet.
+Workgang is at 0.x. This page says, item by item, how far it is from something you could leave running on work that matters: what it does today, which tests and docs back that, and which planned task will change it. Task ids refer to the current roadmap (goals G1 and G3, in `.workgang/reviews/G1-plan.md` and `.workgang/reviews/G3-plan.md`). If an item says "none", there is no test or document behind it yet.
 
 The page is updated when a task on this list lands, and in full before each release.
 
@@ -8,18 +8,18 @@ The page is updated when a task on this list lands, and in full before each rele
 
 | Item | Status | Changed by |
 |---|---|---|
-| [Crash recovery](#crash-recovery) | Partial | T6, T7, T8, T9, T10 |
-| [Git idempotency](#git-idempotency) | Partial | T8, T58 |
-| [Database migration and backup](#database-migration-and-backup) | Partial | T10; nothing planned for routine backups |
+| [Crash recovery](#crash-recovery) | Partial | T6, T7, T8, T9, T10, T88, T91 |
+| [Git idempotency](#git-idempotency) | Partial | T8, T58, T88, T91 |
+| [Database migration and backup](#database-migration-and-backup) | Partial | T10, T98, T99 |
 | [Worktree cleanup](#worktree-cleanup) | Partial | T9 |
 | [Secret handling](#secret-handling) | Partial | T12, T34, T59 |
-| [Sandbox support](#sandbox-support) | Not started | T33, T34, T36, T37 |
+| [Sandbox support](#sandbox-support) | Not started | T33, T34, T36, T37, T79, T93, T96 |
 | [Network restrictions](#network-restrictions) | Not started | T34, T36 |
 | [Rate-limit handling](#rate-limit-handling) | Partial | T10 |
 | [CI and pull-request recovery](#ci-and-pull-request-recovery) | Partial | T10, T58 |
-| [Windows, macOS and Linux](#windows-macos-and-linux) | Partial | nothing planned in G1 |
+| [Windows, macOS and Linux](#windows-macos-and-linux) | Partial | T75–T81 |
 | [Upgrade compatibility](#upgrade-compatibility) | Done for `.workgang/` files | T51, T53 for the API |
-| [Data export and deletion](#data-export-and-deletion) | Not started | T12, T54; nothing planned for deletion |
+| [Data export and deletion](#data-export-and-deletion) | Not started | T12, T54, T98, T100, T101 |
 
 "Done" means the behaviour exists, is documented and has tests that exercise it. "Partial" means some of it exists, or it exists without tests for the parts that matter most. "Not started" means there is nothing yet beyond documentation of the gap.
 
@@ -57,7 +57,7 @@ What is missing: there is no routine backup or restore command outside `workgang
 
 - Tests: `test_store_migrates_old_schema` in `tests/test_context_questions.py`; `test_newer_database_is_refused` and `test_migration_that_raises_midway_restores_files_and_database` in `tests/test_upgrade.py`.
 - Docs: [Compatibility and upgrades](compatibility.md).
-- Changed by: T10 (recovery tests for SQLite failures). No task plans a backup command.
+- Changed by: T10 (recovery tests for SQLite failures), T98 (backup and retention design), T99 (`workgang backup` and `restore`).
 
 ## Worktree cleanup
 
@@ -123,7 +123,7 @@ What is missing: macOS is not tested in CI or anywhere else; that it works is a 
 
 - Tests: the whole suite, run by `.github/workflows/ci.yml` on `windows-latest` and `ubuntu-latest`.
 - Docs: [Installation](installation.md#prerequisites).
-- Changed by: no task in G1. Adding macOS and Python 3.11 to the CI matrix would move this forward.
+- Changed by: T75 (macOS and Python 3.11 to the newest release in CI), T76 (macOS paths), T77 (processes, terminal and locking), T78 (notifications and doctor), T79 (sandbox on macOS), T80 (support matrix), T81 (hand smoke test on a Mac).
 
 ## Upgrade compatibility
 
@@ -141,4 +141,4 @@ What is not covered: fixtures exist only for files written by 0.1.0, and the HTT
 
 - Tests: none.
 - Docs: none beyond [Compatibility and upgrades](compatibility.md), which says where backups are kept.
-- Changed by: T12 (task timeline, JSON export and redaction), T54 (export and automation hooks). No task plans a deletion command.
+- Changed by: T12 (task timeline, JSON export and redaction), T54 (export and automation hooks), T100 (`workgang data` inspect, export, purge and reset), T101 (retention settings).
