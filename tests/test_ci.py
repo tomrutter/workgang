@@ -203,7 +203,7 @@ def test_run_ci_refuses_without_state_then_runs_fresh(repo, tmp_path, monkeypatc
         main(["run", "--repo", str(repo), "--ci", "--fake", "--max-tasks", "2", "--max-usd", "1"])
     assert ex.value.code == ci.EXIT_ERROR
     assert "--fresh" in capsys.readouterr().err
-    (repo / ".workgang" / "state.db").unlink(missing_ok=True)
+    assert not (repo / ".workgang" / "state.db").exists()   # a refused run must not leave an empty state behind
     with pytest.raises(SystemExit) as ex:
         main(["run", "--repo", str(repo), "--ci", "--fresh", "--fake", "--max-tasks", "2", "--max-usd", "1"])
     assert ex.value.code == ci.EXIT_DONE

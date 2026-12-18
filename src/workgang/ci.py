@@ -42,12 +42,16 @@ class CIRefusal(Exception):
     """A reason not to start a CI run, phrased for the person reading the job log."""
 
 
+def missing_state() -> CIRefusal:
+    return CIRefusal("no saved state was restored (.workgang/state.db is missing). Starting fresh would run every "
+                     "finished task again. Restore the snapshot, or pass --fresh (the action's `fresh: true`) "
+                     "for the very first run.")
+
+
 def preflight(engine: Engine, mode: Mode, had_state: bool, fresh: bool) -> None:
     """Checks before any session starts. Raises CIRefusal."""
     if not had_state and not fresh:
-        raise CIRefusal("no saved state was restored (.workgang/state.db is missing). Starting fresh would run every "
-                        "finished task again. Restore the snapshot, or pass --fresh (the action's `fresh: true`) "
-                        "for the very first run.")
+        raise missing_state()
     auth = str(engine.config.get("claude.auth", "api_key") or "api_key")
     if auth == "subscription":
         raise CIRefusal('claude.auth = "subscription" is a personal claude.ai login and is not allowed in CI. '

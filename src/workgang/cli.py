@@ -418,6 +418,12 @@ def _run_ci(args: argparse.Namespace) -> int:
     """`workgang run` in a CI job (G2, T66): refusals first, a deadline, work kept across runners, exit codes."""
     from . import ci
     had_state = (Path(args.repo).resolve() / ".workgang" / "state.db").exists()
+    if not had_state and not args.fresh:   # before the engine exists, so a refused run leaves no empty state.db
+        err = ci.missing_state()
+        if os.environ.get("GITHUB_ACTIONS"):
+            print(f"::error title=Workgang::{ci.annotation(str(err))}")
+        print(f"error: {err}", file=sys.stderr)
+        return ci.EXIT_ERROR
     e = _engine(args)
     mode = Mode(args.mode) if args.mode else Mode.UNATTENDED
     if args.max_tasks is not None or args.max_usd is not None:
