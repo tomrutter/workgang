@@ -1,0 +1,423 @@
+"""The agent backend protocol (review T38, sections 2 and 3).
+
+The engine talks to every coding agent through these types and nothing else:
+
+* ``AgentBackend`` starts, resumes and summarises sessions (one backend per agent profile).
+* ``Session`` is one run of a backend: a stream of normalised ``SessionEvent``s that ends with exactly one
+  terminal event (``completed``, ``failed`` or ``interrupted``), plus live messages and interrupts.
+* ``Host`` is the engine side, passed in by the engine (T38 decision 1A). Anything that needs an answer
+  (a tool permission, a question for the user, a Workgang verb such as ``complete_task``) goes through it
+  and the backend awaits the answer inline. Events are output only: a pure record.
+* ``SessionSpec`` is everything the engine decides about a run. It carries no ``config``: a backend gets
+  its own settings when it is constructed.
+
+``StreamSession`` is the shared implementation of ``Session``: a backend writes a producer coroutine that
+emits events, and ``drive`` is the supervision loop (stall and task timeouts, T38 "supervision moves to
+the engine") that both the engine and the ``Runner.run`` adapter use.
+
+Later tasks hang off the hooks left here: T40 widens ``Capabilities``, T41 adds the conformance suite and
+the "no backend branching" lint, T43 turns ``Usage`` into ledger columns.
+"""
+from __future__ import annotations
+
+import asyncio
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Protocol, runtime_checkable
+
+from ..models import Task
+from .base import Mailbox
+
+SessionRef = str        # opaque backend session id; "" until the session has started
+
+# ---- normalised events (section 3) -------------------------------------------------------------------
+STARTED, PROGRESS, TOOL_REQUESTED = "started", "progress", "tool_requested"
+PERMISSION_REQUIRED, USER_QUESTION, USAGE = "permission_required", "user_question", "usage"
+COMPLETED, FAILED, INTERRUPTED = "completed", "failed", "interrupted"
+EVENTS = (STARTED, PROGRESS, TOOL_REQUESTED, PERMISSION_REQUIRED, USER_QUESTION, USAGE, COMPLETED, FAILED,
+          INTERRUPTED)
+TERMINAL = frozenset({COMPLETED, FAILED, INTERRUPTED})
+PROGRESS_KINDS = ("text", "thinking", "output", "tool_result", "message_delivered", "nudge", "rate_limit_warning")
+FAILURE_CODES = ("rate_limited", "budget_exceeded", "auth", "stalled", "timeout", "crashed", "no_signal",
+                 "backend_error")
+SIGNALS = ("complete", "review", "blocked", "question", "permission", "verdict", "none")
+TOOL_CATEGORIES = ("read", "write", "exec", "web", "mcp", "workgang", "other")
+INTERRUPTED_BY = ("user", "takeover", "watchdog", "shutdown")
+ROLES = ("task", "reviewer", "handoff")
+
+# Workgang verbs a session can signal through Host.signal; the first five end the session's turn
+SIGNAL_KINDS = ("complete", "review", "blocked", "question", "verdict", "propose", "note")
+
+# T38 decision 2: transcript events keep their type names; lifecycle events are stored as type "session"
+PROGRESS_TYPES = {"text": "assistant", "output": "assistant", "thinking": "thinking", "tool_result": "tool_result",
+                  "message_delivered": "mail_delivered", "nudge": "nudge"}
+SESSION_TYPE = "session"
+
+
+@dataclass(frozen=True)
+class SessionEvent:
+    event: str
+    payload: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def terminal(self) -> bool:
+        return self.event in TERMINAL
+
+
+def record(ev: SessionEvent) -> tuple[str, dict[str, Any]]:
+    """How an event is stored (T38 decision 2): ``(type, data)`` for ``Store.emit`` with ``actor = backend``.
+
+    ``progress`` and ``tool_requested`` keep today's transcript type names (``assistant``, ``thinking``,
+    ``tool_use``, ``tool_result``, ``mail_delivered``, ``nudge``) and data shapes, so the UI, the timeline and
+    redaction keep working. Everything else is ``type = "session"`` with ``data.event``."""
+    p = dict(ev.payload)
+    if ev.event == PROGRESS and p.get("kind") in PROGRESS_TYPES:
+        kind = p.pop("kind")
+        return PROGRESS_TYPES[kind], p
+    if ev.event == TOOL_REQUESTED:
+        return "tool_use", {"id": p.get("id", ""), "name": p.get("native") or p.get("tool", ""),
+                            "summary": p.get("summary", ""), "input": p.get("input", {}),
+                            "tool": p.get("tool", ""), "category": p.get("category", "other"),
+                            "decision": p.get("decision", "n/a")}
+    if ev.event == USAGE and isinstance(p.get("turn"), dict):
+        p["turn"] = {k: v for k, v in p["turn"].items() if k != "text"}   # the model's words go in `completed`
+    return SESSION_TYPE, {"event": ev.event, **p}
+
+
+# ---- usage (section 7; T43 turns it into ledger columns) ----------------------------------------------
+@dataclass
+class Usage:
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    context_tokens: int = 0          # prompt size of the last model call
+    turns: int = 0
+    cost_usd: float | None = None    # None = unknown (the backend reports no cost)
+    cost_source: Literal["backend", "estimated", "none"] = "none"
+    model: str = ""
+    wall_s: float = 0.0
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class Summary:
+    text: str
+    cost_usd: float | None = None
+
+
+# ---- capabilities (T40 adds the rest of section 4) ----------------------------------------------------
+@dataclass(frozen=True)
+class Capabilities:
+    resume: bool = True              # start() vs resume(); a backend without it gets a full briefing each run
+    summarise: bool = True           # handoff summaries
+    live_messages: Literal["tool_boundary", "turn_end", "none"] = "tool_boundary"
+
+
+# ---- what the engine decides about a run --------------------------------------------------------------
+@dataclass(frozen=True)
+class Timeouts:
+    stall_s: float = 15 * 60         # no event for this long: interrupt, failed{stalled}
+    task_s: float = 90 * 60          # whole run: interrupt, failed{timeout}
+
+    @classmethod
+    def from_config(cls, config: Any) -> "Timeouts":
+        get = getattr(config, "get", lambda _k, _d=None: None)
+        return cls(stall_s=float(get("limits.stall_timeout_min") or 15) * 60,
+                   task_s=float(get("limits.task_timeout_min") or 90) * 60)
+
+
+@dataclass
+class SessionSpec:
+    task_id: str
+    cwd: Path
+    message: str                         # first prompt (start) or the follow-up (resume)
+    role: str = "task"                   # task | reviewer | handoff
+    run_id: int = 0
+    model: str = ""                      # "" = the backend's default
+    effort: str = ""
+    budget_usd: float | None = None      # spending cap for this run; None = no cap
+    write_scope: list[str] = field(default_factory=list)
+    scope_always: list[str] = field(default_factory=list)
+    allow: list[str] = field(default_factory=list)     # canonical tool patterns (permissions.py vocabulary)
+    timeouts: Timeouts = field(default_factory=Timeouts)
+    security: dict[str, Any] = field(default_factory=dict)   # T33 profile, resolved by the engine (later)
+    task: Task | None = None             # read-only snapshot, for scripted backends (fake: lines)
+
+
+# ---- the engine side ----------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class ToolDecision:
+    allowed: bool
+    reason: str = ""
+    end_turn: bool = False                   # a denial the session must stop for (a permission request)
+    request: dict[str, Any] | None = None    # the permission request raised to the user, if any
+
+
+@runtime_checkable
+class Host(Protocol):
+    def check_tool(self, tool: str, args: dict[str, Any]) -> ToolDecision:
+        """Workgang's decision for one tool call, in canonical tool names. A one-time grant is spent by the call
+        that allows it, so a backend asks once per call it is about to run."""
+        ...
+
+    async def ask(self, questions: list[dict[str, Any]], context: str, source: str) -> dict[str, Any] | None:
+        """Questions for the user: their answer within the live window, else None (the questions are then
+        parked in the inbox and the session should end its turn)."""
+        ...
+
+    def signal(self, kind: str, payload: dict[str, Any]) -> str:
+        """A Workgang verb (``SIGNAL_KINDS``). Returns the text the model sees."""
+        ...
+
+    def outcome(self) -> str | None:
+        """The turn-ending signal recorded so far this run (``SIGNALS`` minus none), or None."""
+        ...
+
+    def parked(self) -> bool:
+        """True when the session is waiting on the user (question, review, blocker or permission)."""
+        ...
+
+    def reopen(self) -> str:
+        """Withdraw a ``complete``/``verdict`` signal because new messages arrived; returns the note that tells
+        the model to signal again ("" if nothing was withdrawn)."""
+        ...
+
+
+# ---- the backend side ---------------------------------------------------------------------------------
+@runtime_checkable
+class Session(Protocol):
+    ref: SessionRef
+
+    def events(self) -> AsyncIterator[SessionEvent]: ...
+    def send_message(self, text: str) -> Literal["live", "queued"]: ...
+    async def interrupt(self, reason: str, grace_s: float = 10, by: str = "user") -> None: ...
+    def status(self) -> str: ...        # starting | running | awaiting_host | stopping | ended
+    def usage(self) -> Usage: ...
+    def pending_messages(self) -> list[str]: ...   # accepted "live" but not delivered: the engine keeps them
+
+
+@runtime_checkable
+class AgentBackend(Protocol):
+    name: str
+
+    def capabilities(self) -> Capabilities: ...
+    async def start(self, spec: SessionSpec, host: Host) -> Session: ...
+    async def resume(self, ref: SessionRef, message: str, spec: SessionSpec, host: Host) -> Session: ...
+    async def summarise(self, ref: SessionRef, spec: SessionSpec) -> Summary: ...
+    def takeover_argv(self, ref: SessionRef | None, spec: SessionSpec) -> list[str] | None: ...
+
+
+class BackendError(RuntimeError):
+    pass
+
+
+# ---- the shared Session implementation ----------------------------------------------------------------
+Producer = Callable[["StreamSession"], Awaitable[None]]
+
+
+class StreamSession:
+    """A ``Session`` driven by a producer coroutine that emits events through the helpers below.
+
+    The producer runs when ``events()`` is first iterated. If it returns without a terminal event the session
+    ends with ``completed`` carrying the host's outcome signal. ``interrupt`` cancels it and ends the stream
+    with ``interrupted``. An exception in the producer propagates out of ``events()``: the engine records it
+    as a crash."""
+
+    def __init__(self, producer: Producer, *, backend: str, host: Host | None = None, ref: SessionRef = "",
+                 resumed: bool = False, live_messages: bool = True, mailbox: Mailbox | None = None):
+        self._producer = producer
+        self.backend = backend
+        self.host = host
+        self.ref: SessionRef = ref
+        self.resumed = resumed
+        self.live_messages = live_messages
+        self.mailbox = mailbox if mailbox is not None else Mailbox()
+        self._usage = Usage()
+        self._usage_sent: dict[str, Any] | None = {k: v for k, v in Usage().as_dict().items() if k != "wall_s"}
+        self._queue: asyncio.Queue[SessionEvent] = asyncio.Queue()
+        self._task: asyncio.Task[None] | None = None
+        self._status = "starting"
+        self._terminal: SessionEvent | None = None
+        self._interrupt: tuple[str, str] | None = None
+        self._started_at = time.monotonic()
+
+    # ---- emitting (called by the producer) ----
+    def emit(self, event: str, **payload: Any) -> None:
+        if self._terminal is not None:
+            return                                 # exactly one terminal event, and it is last
+        if event in TERMINAL:
+            self.flush_usage()
+            self._terminal = SessionEvent(event, payload)
+            self._status = "ended"
+            self._queue.put_nowait(self._terminal)
+            return
+        if event == STARTED:
+            self.ref = str(payload.get("ref") or self.ref or "")
+            self._status = "running"
+        self._queue.put_nowait(SessionEvent(event, payload))
+
+    def started(self, ref: SessionRef = "", *, model: str = "", **extra: Any) -> None:
+        self.emit(STARTED, ref=ref or self.ref, resumed=self.resumed, model=model, backend=self.backend, **extra)
+
+    def progress(self, kind: str, text: str = "", **extra: Any) -> None:
+        self.emit(PROGRESS, kind=kind, text=text, **extra)
+
+    def set_ref(self, ref: SessionRef) -> None:
+        """A session id learnt after ``started`` (a CLI prints it at exit)."""
+        self.ref = ref or self.ref
+
+    def add_usage(self, **fields: Any) -> Usage:
+        """Update the cumulative usage: numbers add for ``turns``/token counts/``cost_usd``, others replace."""
+        u = self._usage
+        for k, v in fields.items():
+            if k in ("turns", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
+                setattr(u, k, getattr(u, k) + int(v or 0))
+            elif k == "cost_usd":
+                if v is not None:
+                    u.cost_usd = (u.cost_usd or 0.0) + float(v)
+            else:
+                setattr(u, k, v)
+        return u
+
+    def set_usage(self, **fields: Any) -> Usage:
+        for k, v in fields.items():
+            setattr(self._usage, k, v)
+        return self._usage
+
+    def flush_usage(self, **extra: Any) -> None:
+        """Emit ``usage`` if it changed since the last one (or ``extra`` is given)."""
+        self._usage.wall_s = round(time.monotonic() - self._started_at, 3)
+        now = self._usage.as_dict()
+        cmp = {k: v for k, v in now.items() if k != "wall_s"}
+        if not extra and cmp == self._usage_sent:
+            return
+        self._usage_sent = cmp
+        self._queue.put_nowait(SessionEvent(USAGE, {**now, **extra}))
+
+    def complete(self, summary: str = "", signal: str | None = None) -> None:
+        sig = signal or (self.host.outcome() if self.host is not None else None) or "none"
+        self.emit(COMPLETED, signal=sig, summary=summary)
+
+    def fail(self, code: str, message: str, retry_at: float | None = None) -> None:
+        self.emit(FAILED, code=code, message=message, retry_at=retry_at)
+
+    # ---- Session ----
+    async def _run(self) -> None:
+        try:
+            await self._producer(self)
+        except asyncio.CancelledError:
+            reason, by = self._interrupt or ("cancelled", "user")
+            self.emit(INTERRUPTED, reason=reason, by=by)
+            return
+        except BaseException as e:
+            self._queue.put_nowait(SessionEvent("__error__", {"exc": e}))
+            return
+        self.complete()
+
+    async def events(self) -> AsyncIterator[SessionEvent]:
+        if self._task is None:
+            self._task = asyncio.ensure_future(self._run())
+        try:
+            while True:
+                ev = await self._queue.get()
+                if ev.event == "__error__":
+                    self._status = "ended"
+                    raise ev.payload["exc"]
+                yield ev
+                if ev.terminal:
+                    return
+        finally:
+            if self._task is not None and not self._task.done():
+                self._task.cancel()
+                await asyncio.gather(self._task, return_exceptions=True)
+
+    def send_message(self, text: str) -> Literal["live", "queued"]:
+        if not self.live_messages or self._status == "ended":
+            return "queued"
+        self.mailbox.put(text)
+        return "live"
+
+    def pending_messages(self) -> list[str]:
+        return self.mailbox.drain()
+
+    async def interrupt(self, reason: str, grace_s: float = 10, by: str = "user") -> None:
+        if self._terminal is not None:
+            return
+        self._interrupt = (reason, by)
+        self._status = "stopping"
+        if self._task is None:              # never started: end the stream at once
+            self.emit(INTERRUPTED, reason=reason, by=by)
+            return
+        if not self._task.done():
+            self._task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.gather(self._task, return_exceptions=True), timeout=grace_s)
+            except asyncio.TimeoutError:
+                pass
+        if self._terminal is None:
+            self.emit(INTERRUPTED, reason=reason, by=by)
+
+    def status(self) -> str:
+        return self._status
+
+    def usage(self) -> Usage:
+        return self._usage
+
+
+# ---- supervision: the watchdog both the engine and the Runner.run adapter use --------------------------
+async def drive(session: Session, timeouts: Timeouts,
+                on_event: Callable[[SessionEvent], None] = lambda _e: None) -> SessionEvent:
+    """Consume a session's events, passing each to ``on_event``, and return its terminal event.
+
+    Any event counts as a heartbeat. With no event for ``timeouts.stall_s``, or past ``timeouts.task_s``, the
+    session is interrupted (``by = watchdog``) and the result is ``failed{stalled|timeout}``."""
+    deadline = time.monotonic() + timeouts.task_s
+    it = session.events().__aiter__()
+    pending: asyncio.Future[SessionEvent] | None = None
+    watchdog: SessionEvent | None = None
+    try:
+        while True:
+            if pending is None:
+                pending = asyncio.ensure_future(it.__anext__())
+            remaining = deadline - time.monotonic()
+            done: set[Any] = set()
+            if watchdog is None and remaining > 0:
+                done, _ = await asyncio.wait({pending}, timeout=min(timeouts.stall_s, remaining))
+            elif watchdog is not None:
+                done, _ = await asyncio.wait({pending}, timeout=30)
+                if not done:          # the backend ignored the interrupt: record it ourselves
+                    on_event(SessionEvent(INTERRUPTED, {"reason": watchdog.payload["message"], "by": "watchdog"}))
+                    return watchdog
+            if not done:
+                timed_out = deadline - time.monotonic() <= 0
+                code = "timeout" if timed_out else "stalled"
+                message = ("task timeout reached" if timed_out
+                           else f"no activity for {int(timeouts.stall_s // 60)} min (stalled)")
+                watchdog = SessionEvent(FAILED, {"code": code, "message": message, "retry_at": None})
+                await session.interrupt(message, by="watchdog")
+                continue
+            fut, pending = pending, None
+            try:
+                ev = fut.result()
+            except StopAsyncIteration:
+                if watchdog is not None:
+                    return watchdog
+                return SessionEvent(FAILED, {"code": "backend_error", "retry_at": None,
+                                             "message": "the session ended without a terminal event"})
+            on_event(ev)
+            if ev.terminal:
+                return watchdog or ev
+    finally:
+        if pending is not None and not pending.done():
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        aclose = getattr(it, "aclose", None)
+        if aclose is not None:
+            try:
+                await aclose()
+            except RuntimeError:
+                pass

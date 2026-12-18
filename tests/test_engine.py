@@ -1595,3 +1595,78 @@ def test_clean_plan_approves_without_override_and_changes_are_never_blocked(engi
     run(go())
     assert not [e for e in engine.store.events(planner.id) if e["type"] == "plan_lint_override"]
     assert all(t.status != Status.DRAFT for t in engine.store.tasks())
+
+
+# ---- the agent backend protocol (T39) ----------------------------------------------------------------
+def _session_events(engine, task_id):
+    return [e for e in engine.store.events(task_id) if e["actor"] == "backend"]
+
+
+def test_backend_events_are_recorded_with_session_and_run_ids(engine, repo):
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Build", "build", "fake: write a.txt hi\nfake: commit add a")
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE
+    evs = _session_events(engine, t.id)
+    lifecycle = [e["data"]["event"] for e in evs if e["type"] == "session"]
+    assert lifecycle[0] == "started" and lifecycle[-1] == "completed"
+    assert [x for x in lifecycle if x in ("completed", "failed", "interrupted")] == ["completed"]
+    done = next(e for e in evs if e["type"] == "session" and e["data"]["event"] == "completed")
+    assert done["data"]["signal"] == "complete" and done["session_id"] == f"fake-{t.id}-0"
+    (r,) = engine.store.runs(task_id=t.id)
+    assert done["run_id"] == r["id"] and r["result"] == "completed"
+    assert {"assistant", "tool_use"} <= {e["type"] for e in evs}       # transcript keeps its type names
+
+
+def test_watchdog_stops_a_stalled_session(engine, repo):
+    engine.config.data["limits"]["stall_timeout_min"] = 0.005      # 0.3 s
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Hang", "build", "fake: sleep 30")
+    run(engine.wait_idle())
+    task = engine.store.task(t.id)
+    assert task.status == Status.ERROR and "stalled" in task.error
+    ended = [e["data"] for e in _session_events(engine, t.id) if e["type"] == "session"
+             and e["data"]["event"] == "interrupted"]
+    assert ended and ended[-1]["by"] == "watchdog"
+
+
+def test_takeover_records_the_interruption(engine, repo):
+    import asyncio
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Slow", "build", "fake: sleep 5")
+
+    async def go():
+        await _until_running(engine, t.id)
+        await engine.takeover_start(t.id)
+    run(go())
+    ended = [e["data"] for e in _session_events(engine, t.id) if e["type"] == "session"
+             and e["data"]["event"] == "interrupted"]
+    assert ended == [{"event": "interrupted", "reason": "stopped", "by": "takeover"}]
+    assert t.id not in engine.sessions
+
+
+def test_agents_default_names_the_default_backend(repo, tmp_path):
+    from workgang.runner import default_backend_name
+    from workgang.runner.fake import FakeBackend
+    (repo / ".workgang").mkdir()
+    (repo / ".workgang" / "config.toml").write_text('[agents]\ndefault = "fake"\n')
+    e = Engine(repo)
+    assert isinstance(e.runner, FakeBackend) and default_backend_name(e.config) == "fake"
+    assert e.snapshot()["config"]["agents"] == [] and e.snapshot()["config"]["runner"] == "fake"
+    assert e.auth_problem() is None
+
+
+def test_cli_agent_messages_wait_for_the_next_run(engine, repo):
+    import sys
+    engine.config.data["agents"] = {"py": {"type": "cli", "command": [
+        sys.executable, "-c", "import time; time.sleep(1.5); print('WORKGANG-RESULT: done'); print('ok')"]}}
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Via CLI", "build", agent="py")
+
+    async def go():
+        await _until_running(engine, t.id)
+        got = engine.send_message(t.id, "use tabs")
+        await engine.wait_idle()
+        return got
+    assert run(go()) == "queued"
+    assert any("use tabs" in m for m in engine.store.get_setting(f"mail:{t.id}", []))

@@ -1,21 +1,28 @@
-"""Runs a task through the Claude Agent SDK (ClaudeSDKClient) with Workgang's MCP tools."""
+"""The reference agent backend: Claude Code through the Claude Agent SDK (ClaudeSDKClient), with Workgang's
+MCP tools. ``ClaudeBackend`` implements ``protocol.AgentBackend`` (translation table: review T38 section 3);
+``ClaudeRunner`` is the old ``Runner`` interface on top of it, kept for one release."""
 from __future__ import annotations
 
 import asyncio
 import json
-import time
+from pathlib import Path
 from typing import Any
 
 from .. import auth, permissions
 from ..models import ACCEPTANCE_SCHEMA
 from ..questions import ask_user_question_result, format_answers, normalise
-from .base import NOTE_KINDS, AskLive, Bridge, Mailbox, RunContext, RunResult, _never, format_mail
+from .base import NOTE_KINDS, AskLive, Bridge, Mailbox, RunContext, _never, format_mail
+from .host import BridgeHost, LegacyRunner
+from .protocol import (PERMISSION_REQUIRED, TOOL_REQUESTED, USER_QUESTION, Capabilities, Host, SessionRef,
+                       SessionSpec, StreamSession, Summary, ToolDecision)
 
 NUDGE = ("You ended your turn without calling a Workgang tool. If the task is finished, call "
          "complete_task with an outcome summary. If you need the user, call ask_user or request_review. "
          "If you are stuck, call report_blocked.")
 REVIEWER_NUDGE = ("You ended your turn without calling submit_review. Call it now with verdict 'approve' or "
                   "'changes' and your comments.")
+PARKED = ("The user isn't answering right now, so your questions are queued in Workgang's inbox. "
+          "End your turn now; the answers will arrive as your next message.")
 LIMIT_WORDS = ("usage limit", "rate limit", "rate_limit", "overloaded", "limit reached")
 
 
@@ -43,8 +50,18 @@ QUESTION_SCHEMA = {
 }
 
 
-def build_tools(bridge: Bridge, ask_live: AskLive = _never, role: str = "task"):
+def _as_host(target: "Host | Bridge", ask_live: AskLive) -> Host:
+    if isinstance(target, Bridge):     # the pre-protocol call shape: build_tools(bridge, ask_live)
+        return BridgeHost(target, check=lambda _n, _a: (True, ""), cwd=Path("."), ask=ask_live)
+    return target
+
+
+def build_tools(target: "Host | Bridge", ask_live: AskLive = _never, role: str = "task",
+                session: StreamSession | None = None):
+    """Workgang's MCP tools. Each one is a ``Host`` call; ``session`` records questions as events."""
     from claude_agent_sdk import create_sdk_mcp_server, tool
+
+    host = _as_host(target, ask_live)
 
     if role == "reviewer":
         @tool("submit_review", "Give your verdict on the change. 'approve' lets it go to the merge gate; "
@@ -55,7 +72,7 @@ def build_tools(bridge: Bridge, ask_live: AskLive = _never, role: str = "task"):
                                                                          "Optional when approving."}},
             "required": ["verdict"]})
         async def submit_review(args: dict[str, Any]) -> dict[str, Any]:
-            return _text(bridge.submit_review(args.get("verdict", ""), args.get("comments", "")))
+            return _text(host.signal("verdict", {"verdict": args.get("verdict", ""), "comments": args.get("comments", "")}))
 
         return create_sdk_mcp_server("workgang", tools=[submit_review])
 
@@ -67,10 +84,12 @@ def build_tools(bridge: Bridge, ask_live: AskLive = _never, role: str = "task"):
         qs = normalise(args.get("questions", []))
         if not qs:
             return _text("No questions given.")
-        response = await ask_live(qs, args.get("context", ""), "ask_user")
+        if session is not None:
+            session.emit(USER_QUESTION, questions=qs, context=args.get("context", ""), source="ask_user")
+        response = await host.ask(qs, args.get("context", ""), "ask_user")
         if response is not None:
             return _text("The user answered:\n\n" + format_answers(qs, response))
-        return _text(bridge.ask_user(qs, args.get("context", ""), bridge.question_item))
+        return _text(PARKED)
 
     @tool("request_review", "Ask the user to review a markdown document in the worktree. End your turn after.", {
         "type": "object",
@@ -79,7 +98,7 @@ def build_tools(bridge: Bridge, ask_live: AskLive = _never, role: str = "task"):
         "required": ["path"],
     })
     async def request_review(args: dict[str, Any]) -> dict[str, Any]:
-        return _text(bridge.request_review(args["path"], args.get("summary", "")))
+        return _text(host.signal("review", {"path": args["path"], "summary": args.get("summary", "")}))
 
     @tool("propose_tasks", "Planning tasks only: submit the task DAG. Replaces earlier drafts from this task.", {
         "type": "object",
@@ -108,17 +127,17 @@ def build_tools(bridge: Bridge, ask_live: AskLive = _never, role: str = "task"):
         "required": ["tasks"],
     })
     async def propose_tasks(args: dict[str, Any]) -> dict[str, Any]:
-        return _text(bridge.propose_tasks(args.get("tasks", [])))
+        return _text(host.signal("propose", {"tasks": args.get("tasks", [])}))
 
     @tool("complete_task", "Mark your task complete, with an outcome summary for dependent tasks.", {
         "type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]})
     async def complete_task(args: dict[str, Any]) -> dict[str, Any]:
-        return _text(bridge.complete_task(args.get("summary", "")))
+        return _text(host.signal("complete", {"summary": args.get("summary", "")}))
 
     @tool("report_blocked", "Report a blocker that the user must resolve.", {
         "type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"]})
     async def report_blocked(args: dict[str, Any]) -> dict[str, Any]:
-        return _text(bridge.report_blocked(args.get("reason", "")))
+        return _text(host.signal("blocked", {"reason": args.get("reason", "")}))
 
     @tool("share_note", "Share a short note with the other sessions working in parallel and with later tasks: "
                         "an interface you created or changed, a warning, a convention, a decision or a discovery. "
@@ -128,45 +147,66 @@ def build_tools(bridge: Bridge, ask_live: AskLive = _never, role: str = "task"):
                        "text": {"type": "string", "description": "One to five sentences, specific (paths, names)"}},
         "required": ["kind", "text"]})
     async def share_note(args: dict[str, Any]) -> dict[str, Any]:
-        return _text(bridge.share_note(args.get("kind", ""), args.get("text", "")))
+        return _text(host.signal("note", {"kind": args.get("kind", ""), "text": args.get("text", "")}))
 
     return create_sdk_mcp_server("workgang", tools=[ask_user, request_review, propose_tasks, complete_task,
                                                    report_blocked, share_note])
 
 
-class ClaudeRunner:
-    supports_resume = True
+class ClaudeBackend:
+    """Claude Code sessions through the Agent SDK. Reads ``claude.*`` and ``auth.*`` from the config it is built
+    with; the engine supervises timeouts (``protocol.drive``)."""
+    name = "claude"
 
-    async def run(self, ctx: RunContext) -> RunResult:
+    def __init__(self, config: Any):
+        self.config = config
+
+    def capabilities(self) -> Capabilities:
+        return Capabilities(resume=True, summarise=True, live_messages="tool_boundary")
+
+    async def start(self, spec: SessionSpec, host: Host) -> StreamSession:
+        return StreamSession(lambda s: self._produce(s, spec, host, None, spec.message), backend=self.name,
+                             host=host)
+
+    async def resume(self, ref: SessionRef, message: str, spec: SessionSpec, host: Host) -> StreamSession:
+        return StreamSession(lambda s: self._produce(s, spec, host, ref, message), backend=self.name, host=host,
+                             ref=ref, resumed=True)
+
+    def takeover_argv(self, ref: SessionRef | None, spec: SessionSpec) -> list[str] | None:
+        if not ref:
+            return None
+        return [str(self.config.get("claude.cli_path") or "claude"), "--resume", ref]
+
+    async def _produce(self, s: StreamSession, spec: SessionSpec, host: Host, ref: str | None, message: str) -> None:
         from claude_agent_sdk import (AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, HookMatcher,
                                       PermissionResultAllow, PermissionResultDeny, RateLimitEvent,
                                       ResultMessage, SystemMessage, TextBlock, ThinkingBlock,
                                       ToolResultBlock, ToolUseBlock, UserMessage)
         from ..context import RULES
 
-        cfg = ctx.config
-        bridge = ctx.bridge
-        result = RunResult(session_id=ctx.session_id)
+        cfg = self.config
         problem = auth_problem(cfg)
         if problem:     # never fall back silently to a claude.ai login
-            result.is_error, result.error = True, problem
-            return result
+            s.fail("auth", problem)
+            return
+        model = spec.model or str(cfg.get("claude.model") or "")
         # calls the PreToolUse gate just approved: can_use_tool, which may follow for the same call, doesn't ask
         # again, so a one-time grant (spent by the gate's check) isn't refused the second time round
         approved: dict[str, int] = {}
+        decided: dict[str, str] = {}     # tool_use_id -> allowed | denied, for tool_requested events
 
         def call_key(name: str, args: dict[str, Any]) -> str:
             return name + "\0" + json.dumps(args, sort_keys=True, default=str)
 
-        reviewer = ctx.role == "reviewer"
+        reviewer = spec.role == "reviewer"
         nudge = REVIEWER_NUDGE if reviewer else NUDGE
 
         async def deliver_mail(_input: Any, _tool_use_id: Any, _context: Any) -> dict[str, Any]:
             """PostToolUse: hand queued messages to the model right after its tool call."""
-            if not ctx.mailbox:
+            if not s.mailbox:
                 return {"continue_": True}
-            text = format_mail(ctx.mailbox.drain())
-            ctx.emit("mail_delivered", {"text": text[:4000], "via": "tool"})
+            text = format_mail(s.mailbox.drain())
+            s.progress("message_delivered", text[:4000], via="tool")
             return {"continue_": True, "hookSpecificOutput": {"hookEventName": "PostToolUse",
                                                              "additionalContext": text}}
 
@@ -175,10 +215,10 @@ class ClaudeRunner:
                 return PermissionResultAllow(updated_input=args)
             if name == "AskUserQuestion":
                 qs = normalise(args.get("questions", []))
-                response = await ctx.ask_live(qs, "", "AskUserQuestion")
+                s.emit(USER_QUESTION, questions=qs, context="", source="AskUserQuestion")
+                response = await host.ask(qs, "", "AskUserQuestion")
                 if response is not None:
                     return PermissionResultAllow(updated_input=ask_user_question_result(args, qs, response))
-                bridge.ask_user(qs, "", bridge.question_item)
                 return PermissionResultDeny(message=(
                     "The user isn't available right now; your questions are queued in Workgang's inbox. "
                     "End your turn now. The answers will arrive as your next message."), interrupt=True)
@@ -186,21 +226,23 @@ class ClaudeRunner:
             if approved.get(key):
                 approved[key] -= 1
                 return PermissionResultAllow(updated_input=args)
-            ok, reason = ctx.check(name, args)
-            if ok:
+            decision = host.check_tool(name, args)
+            if decision.allowed:
                 return PermissionResultAllow(updated_input=args)
-            message, interrupt = refuse(name, args, reason)
+            message, interrupt = refuse(decision)
             return PermissionResultDeny(message=message, interrupt=interrupt)
 
-        def refuse(name: str, args: dict[str, Any], reason: str) -> tuple[str, bool]:
-            """A refused call: (message for the model, whether to end its turn). Raises the permission request."""
-            if reviewer:   # read-only: refuse quietly, no permission request
-                return f"Refused ({reason}). Reviewers are read-only.", False
-            bridge.permission = permissions.request_payload(name, args, reason, ctx.cwd)
-            ctx.emit("permission", bridge.permission)
-            return f"Refused ({reason}). A permission request has gone to the user. End your turn now.", True
+        def refuse(decision: ToolDecision) -> tuple[str, bool]:
+            """A refused call: (message for the model, whether to end its turn). The host has raised the permission
+            request, if any; it is recorded once, as permission_required."""
+            if decision.request is not None:
+                s.emit(PERMISSION_REQUIRED, **decision.request)
+            if decision.end_turn:
+                return (f"Refused ({decision.reason}). A permission request has gone to the user. End your turn now.",
+                        True)
+            return f"Refused ({decision.reason})." + (" Reviewers are read-only." if reviewer else ""), False
 
-        async def gate(hook_input: Any, _tool_use_id: Any, _context: Any) -> dict[str, Any]:
+        async def gate(hook_input: Any, tool_use_id: Any, _context: Any) -> dict[str, Any]:
             """PreToolUse: Workgang's allowlist check, before Claude Code's own permission rules.
 
             can_use_tool only runs for calls Claude Code would otherwise prompt for. `permissions.allow`
@@ -215,12 +257,14 @@ class ClaudeRunner:
             if (not name or name.startswith("mcp__workgang__") or name == "AskUserQuestion"
                     or name in permissions.NO_PROMPT_TOOLS):
                 return {"continue_": True}    # Workgang's tools, questions, prompt-free built-ins: as before
-            ok, reason = ctx.check(name, args)
-            if ok:
+            decision = host.check_tool(name, args)
+            if isinstance(tool_use_id, str) and tool_use_id:
+                decided[tool_use_id] = "allowed" if decision.allowed else "denied"
+            if decision.allowed:
                 key = call_key(name, args)
                 approved[key] = approved.get(key, 0) + 1
                 return {"continue_": True}
-            message, interrupt = refuse(name, args, reason)
+            message, interrupt = refuse(decision)
             out: dict[str, Any] = {"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                                           "permissionDecision": "deny",
                                                           "permissionDecisionReason": message}}
@@ -231,9 +275,9 @@ class ClaudeRunner:
             return out
 
         opts_kwargs: dict[str, Any] = dict(
-            cwd=str(ctx.cwd),
-            resume=ctx.session_id,
-            mcp_servers={"workgang": build_tools(bridge, ctx.ask_live, ctx.role)},
+            cwd=str(spec.cwd),
+            resume=ref,
+            mcp_servers={"workgang": build_tools(host, role=spec.role, session=s)},
             # gate also keeps the control stream open, which can_use_tool needs to fire reliably
             hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[gate])],
                    "PostToolUse": [HookMatcher(matcher=None, hooks=[deliver_mail])]},
@@ -242,110 +286,119 @@ class ClaudeRunner:
             system_prompt={"type": "preset", "preset": "claude_code", "append": RULES},
             setting_sources=["project"],
         )
-        if model := (ctx.model or cfg.get("claude.model")):
+        if model:
             opts_kwargs["model"] = model
-        if ctx.effort:
-            opts_kwargs["effort"] = ctx.effort
+        if spec.effort:
+            opts_kwargs["effort"] = spec.effort
         if cfg.get("claude.cli_path"):
             opts_kwargs["cli_path"] = cfg.get("claude.cli_path")
         if env := auth.session_env(cfg):
             opts_kwargs["env"] = env
-        if ctx.budget_usd is not None and auth.tracks_cost(cfg):
-            opts_kwargs["max_budget_usd"] = max(0.01, ctx.budget_usd)
+        tracks_cost = auth.tracks_cost(cfg)
+        if spec.budget_usd is not None and tracks_cost:
+            opts_kwargs["max_budget_usd"] = max(0.01, spec.budget_usd)
         options = ClaudeAgentOptions(**opts_kwargs)
+        if tracks_cost:
+            s.set_usage(cost_usd=0.0, cost_source="backend")
 
-        stall = float(cfg.get("limits.stall_timeout_min") or 15) * 60
-        deadline = time.monotonic() + float(cfg.get("limits.task_timeout_min") or 90) * 60
+        st: dict[str, Any] = {"error": None, "limited": None, "budget": False, "summary": ""}
+
+        def ensure_started(sid: str = "") -> None:
+            if s.status() == "starting":
+                s.started(sid or s.ref, model=model)
+            elif sid:
+                s.set_ref(sid)
 
         async def consume(client: Any) -> None:
-            it = client.receive_response().__aiter__()
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("task timeout reached")
-                try:
-                    msg = await asyncio.wait_for(it.__anext__(), timeout=min(stall, remaining))
-                except StopAsyncIteration:
-                    return
-                except asyncio.TimeoutError:
-                    raise TimeoutError(f"no activity for {int(stall // 60)} min (stalled)")
+            async for msg in client.receive_response():
                 if isinstance(msg, SystemMessage):
                     sid = (msg.data or {}).get("session_id")
                     if msg.subtype == "init" and sid:
-                        result.session_id = sid
-                        ctx.on_session(sid)
-                elif isinstance(msg, AssistantMessage):
+                        ensure_started(str(sid))
+                    continue
+                ensure_started()
+                if isinstance(msg, AssistantMessage):
                     if msg.parent_tool_use_id is None:
                         size = context_size(msg.usage)
                         if size:
-                            result.context_tokens = size
+                            s.set_usage(context_tokens=size)
                     for b in msg.content:
                         if isinstance(b, TextBlock) and b.text.strip():
-                            ctx.emit("assistant", {"text": b.text})
+                            s.progress("text", b.text)
                         elif isinstance(b, ThinkingBlock):
-                            ctx.emit("thinking", {"text": getattr(b, "thinking", "")[:2000]})
+                            s.progress("thinking", getattr(b, "thinking", "")[:2000])
                         elif isinstance(b, ToolUseBlock):
-                            ctx.emit("tool_use", {"id": b.id, "name": b.name,
-                                                  "summary": permissions.describe(b.name, b.input)[:300],
-                                                  "input": _trim(b.input)})
+                            s.emit(TOOL_REQUESTED, id=b.id, tool=b.name, native=b.name, category=category(b.name),
+                                   summary=permissions.describe(b.name, b.input)[:300], input=_trim(b.input),
+                                   decision=decided.get(b.id, "n/a"))
                 elif isinstance(msg, UserMessage) and isinstance(msg.content, list):
                     for b in msg.content:
                         if isinstance(b, ToolResultBlock):
-                            ctx.emit("tool_result", {"id": b.tool_use_id, "is_error": bool(b.is_error),
-                                                     "text": _content_text(b.content)[:2000]})
+                            s.progress("tool_result", _content_text(b.content)[:2000], id=b.tool_use_id,
+                                       is_error=bool(b.is_error))
                 elif isinstance(msg, RateLimitEvent):
                     info = msg.rate_limit_info
                     if getattr(info, "status", None) == "rejected":
                         resets = getattr(info, "resets_at", None)
-                        result.rate_limited_until = float(resets) if resets else None
-                        ctx.emit("rate_limit", {"resets_at": resets})
+                        st["limited"] = float(resets) if resets else None
+                        s.progress("rate_limit_warning", "", resets_at=resets)
                 elif isinstance(msg, ResultMessage):
-                    result.session_id = msg.session_id or result.session_id
-                    if auth.tracks_cost(cfg):
-                        result.cost_usd += float(msg.total_cost_usd or 0)
-                    result.turns += int(msg.num_turns or 0)
+                    s.set_ref(msg.session_id or "")
+                    if tracks_cost:
+                        s.add_usage(cost_usd=float(msg.total_cost_usd or 0))
+                    s.add_usage(turns=int(msg.num_turns or 0))
                     if msg.subtype == "error_max_budget_usd":
-                        result.budget_exceeded = True
-                    ctx.emit("result", {"subtype": msg.subtype, "turns": msg.num_turns,
+                        st["budget"] = True
+                    st["summary"] = msg.result or ""
+                    s.flush_usage(turn={"subtype": msg.subtype, "turns": msg.num_turns,
                                         "cost_usd": msg.total_cost_usd, "is_error": msg.is_error,
                                         "text": (msg.result or "")[:2000]})
-                    if msg.is_error and not bridge.permission:
-                        result.is_error = True
+                    if msg.is_error and host.outcome() != "permission":
                         errs = " ".join(str(e) for e in (msg.errors or [])) or (msg.result or msg.subtype)
-                        result.error = errs
+                        st["error"] = errs
                         if msg.api_error_status == 429 or any(w in errs.lower() for w in LIMIT_WORDS):
-                            result.rate_limited_until = result.rate_limited_until or 0.0
+                            st["limited"] = st["limited"] or 0.0
 
         try:
             async with ClaudeSDKClient(options=options) as client:
-                await client.query(ctx.message)
+                await client.query(message)
                 await consume(client)
                 # Messages that arrived after the session's last tool call: deliver them before the run
                 # ends, unless the session is parked on the user (they then wait for the next run).
-                while ctx.mailbox and not result.is_error and not _parked(bridge):
-                    text = followup(ctx.mailbox, bridge)
-                    ctx.emit("mail_delivered", {"text": text[:4000], "via": "turn"})
+                while s.mailbox and st["error"] is None and not host.parked():
+                    text = format_mail(s.mailbox.drain()) + host.reopen()
+                    s.progress("message_delivered", text[:4000], via="turn")
                     await client.query(text)
                     await consume(client)
-                if not bridge.signalled and not result.is_error:
-                    ctx.emit("nudge", {"text": nudge})
+                if host.outcome() is None and st["error"] is None:
+                    s.progress("nudge", nudge)
                     await client.query(nudge)
                     await consume(client)
-        except TimeoutError as e:
-            result.is_error, result.error = True, str(e)
         except asyncio.CancelledError:
             raise
         except Exception as e:  # CLI not found, process crash, JSON errors...
-            result.is_error, result.error = True, f"{type(e).__name__}: {e}"
-            low = str(e).lower()
-            if any(w in low for w in LIMIT_WORDS):
-                result.rate_limited_until = result.rate_limited_until or 0.0
-        return result
+            st["error"] = f"{type(e).__name__}: {e}"
+            st["crashed"] = True
+            if any(w in str(e).lower() for w in LIMIT_WORDS):
+                st["limited"] = st["limited"] or 0.0
+        ensure_started()
+        err = st["error"]
+        if st["budget"]:
+            s.emit("failed", code="budget_exceeded", message=err or "Reached maximum budget", retry_at=None)
+        elif st["limited"] is not None:
+            s.emit("failed", code="rate_limited", message=err or "", retry_at=st["limited"] or None,
+                   error=err is not None)
+        elif err is not None:
+            s.fail("crashed" if st.get("crashed") else "backend_error", err)
+        else:
+            s.complete(st["summary"])
 
-    async def summarise(self, ctx: RunContext) -> str:
+    async def summarise(self, ref: SessionRef, spec: SessionSpec) -> Summary:
         from claude_agent_sdk import (AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, HookMatcher,
                                       PermissionResultDeny, ResultMessage, TextBlock)
         from ..context import HANDOFF_REQUEST
+
+        cfg = self.config
 
         async def no_tools(_n: str, _a: dict[str, Any], _c: Any):
             return PermissionResultDeny(message="No tools during handoff; just write the summary.")
@@ -356,16 +409,16 @@ class ClaudeRunner:
                 "hookEventName": "PreToolUse", "permissionDecision": "deny",
                 "permissionDecisionReason": "No tools during handoff; just write the summary."}}
 
-        kwargs: dict[str, Any] = dict(cwd=str(ctx.cwd), resume=ctx.session_id, can_use_tool=no_tools,
+        kwargs: dict[str, Any] = dict(cwd=str(spec.cwd), resume=ref or None, can_use_tool=no_tools,
                                       hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[no_tools_hook])]},
                                       max_turns=2, setting_sources=["project"])
-        if ctx.config.get("claude.cli_path"):
-            kwargs["cli_path"] = ctx.config.get("claude.cli_path")
-        if model := (ctx.model or ctx.config.get("claude.model")):
+        if cfg.get("claude.cli_path"):
+            kwargs["cli_path"] = cfg.get("claude.cli_path")
+        if model := (spec.model or cfg.get("claude.model")):
             kwargs["model"] = model
-        if env := auth.session_env(ctx.config):
+        if env := auth.session_env(cfg):
             kwargs["env"] = env
-        if problem := auth.problem(ctx.config):
+        if problem := auth.problem(cfg):
             raise RuntimeError(problem)
         texts: list[str] = []
         cost = 0.0
@@ -375,27 +428,40 @@ class ClaudeRunner:
                 if isinstance(msg, AssistantMessage):
                     texts += [b.text for b in msg.content if isinstance(b, TextBlock)]
                 elif isinstance(msg, ResultMessage):
-                    if auth.tracks_cost(ctx.config):
+                    if auth.tracks_cost(cfg):
                         cost += float(msg.total_cost_usd or 0)
-        return "\n".join(t for t in texts if t.strip()), cost
+        return Summary("\n".join(t for t in texts if t.strip()), cost if auth.tracks_cost(cfg) else None)
 
 
-def _parked(bridge: Bridge) -> bool:
-    return any(x is not None for x in (bridge.questions, bridge.review, bridge.blocked, bridge.permission))
+class ClaudeRunner(LegacyRunner):
+    """The pre-protocol ``Runner`` interface over ``ClaudeBackend`` (kept for one release)."""
+
+    def capabilities(self) -> Capabilities:
+        return Capabilities(resume=True, summarise=True, live_messages="tool_boundary")
+
+    def backend_for_context(self, ctx: RunContext) -> ClaudeBackend:
+        return ClaudeBackend(ctx.config)
+
+    async def summarise(self, ctx: RunContext) -> tuple[str, float]:
+        return await self.summarise_legacy(ctx)
+
+
+def category(name: str) -> str:
+    """A tool's category (T38 section 3), for restricted profiles that deny web or exec tools on any backend."""
+    if name.startswith("mcp__workgang__"):
+        return "workgang"
+    if name.startswith("mcp__"):
+        return "mcp"
+    return {"Read": "read", "Glob": "read", "Grep": "read", "LS": "read", "NotebookRead": "read",
+            "Edit": "write", "Write": "write", "MultiEdit": "write", "NotebookEdit": "write",
+            "Bash": "exec", "BashOutput": "exec", "KillShell": "exec",
+            "WebFetch": "web", "WebSearch": "web"}.get(name, "other")
 
 
 def followup(mailbox: Mailbox, bridge: Bridge) -> str:
-    """A follow-up turn carrying queued messages. If the session had already finished, it must
-    finish again after taking the messages into account."""
-    text = format_mail(mailbox.drain())
-    if bridge.completed is not None:
-        bridge.completed = None
-        text += ("\n\n(These arrived as you were finishing. If they change anything, act on them; then call "
-                 "complete_task again.)")
-    if bridge.review_verdict is not None:
-        bridge.review_verdict = None
-        text += "\n\n(Take this into account, then call submit_review again.)"
-    return text
+    """A follow-up turn carrying queued messages (pre-protocol helper; ``Host.reopen`` does the second half)."""
+    host = BridgeHost(bridge, check=lambda _n, _a: (True, ""), cwd=Path("."))
+    return format_mail(mailbox.drain()) + host.reopen()
 
 
 def auth_problem(cfg: Any) -> str | None:

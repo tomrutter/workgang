@@ -114,7 +114,7 @@ def run_checks(repo: Path, config: Config | None = None) -> list[Check]:
         add(Check("Runner", "warn", f"claude.runner = {runner!r} (no Claude sessions)"))
 
     for name, prof in (cfg.get("agents") or {}).items():
-        if str(prof.get("type") or "claude") != "cli":
+        if not isinstance(prof, dict) or str(prof.get("type") or "claude") != "cli":   # agents.default is a name
             continue
         from .runner.cli import profile
         cmd = list(profile(prof).get("command") or [])
