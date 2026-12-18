@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import context as ctxmod
-from . import auth, dag, evidence, ledger, merge, redact, scopes, specs
+from . import auth, dag, evidence, ledger, merge, permissions, redact, scopes, specs
 from .config import DEFAULT_TOML, Config
 from .gitops import Git, GitError
 from .models import (ACTIVE, HUMAN_KINDS, TERMINAL, Goal, InboxType, Kind, Mode, Plan, Status, Task)
@@ -267,8 +267,92 @@ class Engine:
         return float(self.store.get_setting("paused_until", 0.0))
 
     def allow_for(self, task: Task) -> list[str]:
-        extra = self.store.get_setting(f"perm_extra:{task.kind}", [])
-        return [*self.config.allow_list(str(task.kind)), *extra]
+        """The configured allowlist for the task's kind. The user's grants are checked on top of it at each
+        tool call (``authorize``), so revoking or expiring one takes effect at once."""
+        return self.config.allow_list(str(task.kind))
+
+    # ==== permission grants (T31) =============================================================
+    def authorize(self, task_id: str, tool: str, args: dict[str, Any], *, cwd: Path, allow: list[str],
+                  write_scope: list[str] | None = None, always: list[str] | None = None) -> tuple[bool, str]:
+        """Workgang's decision for one tool call by a task's session: the allowlist, then the user's live grants
+        for the task (its own, its plan's, the project's). A one-time grant is spent here; a grant that
+        allowed the call is recorded as a ``grant_used`` event."""
+        t = self.store.task(task_id)
+        grants = self.store.grants_for(t) if t is not None else []
+        ok, reason, relied = permissions.check_with_grants(tool, args, allow, cwd, write_scope, always, grants)
+        if not ok or not relied:
+            return ok, reason
+        action = permissions.describe(tool, args)
+        session = (t.session_id or "") if t is not None else ""
+        for g in relied:
+            if not self.store.use_grant(g.id, task_id=task_id, session_id=session, action=action):
+                return False, f"grant #{g.id} is no longer valid; not in allowlist: {action}"
+        return ok, reason
+
+    def grant_permission(self, *, pattern: str = "", scope: str = "task", scope_ref: str = "", kind: str = "",
+                         once: bool = False, tool: str = "", action: str = "", cwd: str = "",
+                         expires_at: float | None = None, by: str = "", actor: str = "user", task_id: str = "",
+                         inbox_id: int = 0, note: str = "") -> permissions.Grant:
+        """Record a grant. Only a person grants: an agent (``actor`` anything but user) is refused. A persistent
+        grant needs a narrow pattern (``permissions.validate_pattern``); a one-time grant is bound to one exact
+        action (``permissions.canonical_action``) and working directory."""
+        self._require_person(actor, "grant a permission")
+        if scope not in permissions.GRANT_SCOPES:
+            raise ValueError(f"scope must be one of {', '.join(permissions.GRANT_SCOPES)}")
+        if scope == "task" and not scope_ref:
+            scope_ref = task_id
+        if scope == "plan" and not scope_ref and task_id:
+            t = self.store.task(task_id)
+            scope_ref = t.plan_id if t else ""
+        if scope == "task" and self.store.task(scope_ref) is None:
+            raise KeyError(f"no task {scope_ref!r}")
+        if scope == "plan" and self.store.plan(scope_ref) is None:
+            raise KeyError(f"no plan {scope_ref!r}")
+        if scope == "project":
+            scope_ref = ""
+        if kind:
+            kind = str(Kind(kind)) if kind != "reviewer" else kind
+        if once:
+            if not action or not tool:
+                raise ValueError("a one-time grant needs the exact action it allows")
+        else:
+            pattern = permissions.validate_pattern(pattern)
+            tool = pattern.split("(", 1)[0]
+        if expires_at is not None and expires_at <= time.time():
+            raise ValueError("an expiry must be in the future")
+        t = self.store.task(task_id) if task_id else None
+        g = permissions.Grant(scope=scope, scope_ref=scope_ref, kind=kind, tool=tool, pattern=pattern,
+                              action=action if once else "", cwd=cwd if once else "", once=once,
+                              expires_at=expires_at, granted_by=self._person(by), actor="user", task_id=task_id,
+                              session_id=(t.session_id or "") if t else "", inbox_id=inbox_id, note=note[:500])
+        out = self.store.insert_grant(g)
+        self.poke()
+        return out
+
+    def list_grants(self, *, include_inactive: bool = False, task_id: str | None = None) -> list[dict[str, Any]]:
+        """Grants as dicts (with ``state``: active, used, expired or revoked), newest first; ``task_id``: only
+        those that apply to that task."""
+        now = time.time()
+        out = self.store.grants(active_only=not include_inactive, now=now)
+        if task_id is not None:
+            t = self.store.task(task_id)
+            if t is None:
+                raise KeyError(task_id)
+            out = [g for g in out if g.applies_to(t.id, t.plan_id, str(t.kind))]
+        return [g.to_dict(now) for g in reversed(out)]
+
+    def revoke_grant(self, grant_id: int, by: str = "", actor: str = "user", reason: str = "") -> dict[str, Any]:
+        """Revoke a grant; it stops matching at the next tool call. Only a person revokes through this method."""
+        self._require_person(actor, "revoke a permission grant")
+        return self.store.revoke_grant(int(grant_id), by=self._person(by), actor="user", reason=reason).to_dict()
+
+    def granted_patterns(self) -> dict[str, list[str]]:
+        """Live persistent project grants by task kind ("*" = every kind): the Settings page's summary."""
+        out: dict[str, list[str]] = {}
+        for g in self.store.grants(active_only=True, scope="project"):
+            if not g.once:
+                out.setdefault(g.kind or "*", []).append(g.pattern)
+        return {k: sorted(set(v)) for k, v in out.items()}
 
     # ==== caps & budgets =======================================================================
     def caps(self, mode: Mode | str) -> dict[str, Any]:
@@ -1080,18 +1164,20 @@ class Engine:
         async def ask_live(questions: list[dict[str, Any]], context: str, source: str) -> dict[str, Any] | None:
             return await self._ask_live(task_id, bridge, questions, context, source)
 
-        return RunContext(
+        rc = RunContext(
             task=task, cwd=cwd, message=message, session_id=task.session_id, allow=self.allow_for(task),
             bridge=bridge, config=self.config,
             emit=lambda typ, data: self.store.emit(typ, data, task_id=task_id),
             on_session=lambda sid: self.store.update_task(task_id, session_id=sid),
-            extra_grants=self.store.get_setting(f"grants:{task_id}", []),
             ask_live=ask_live,
             write_scope=self.effective_scope(task),
             scope_always=self.scope_always(),
             budget_usd=self.budget_for(task),
             model=model, effort=effort, role=role,
         )
+        rc.authorize = lambda tool, args: self.authorize(task_id, tool, args, cwd=rc.cwd, allow=rc.allow,
+                                                         write_scope=rc.write_scope, always=rc.scope_always)
+        return rc
 
     # ==== messages to running sessions, shared notes ==========================================
     def _stash_mail(self, task_id: str, mailbox: Mailbox) -> None:
@@ -1404,8 +1490,10 @@ class Engine:
         ctx = self._context(t, wt, prompt, role="reviewer")
         ctx.session_id = None
         ctx.on_session = lambda _sid: None
-        ctx.allow = [*self.config.allow_list("reviewer"), *self.store.get_setting("perm_extra:reviewer", [])]
+        # read-only: the reviewer allowlist plus live project grants for kind "reviewer"; nothing is spent
+        ctx.allow = [*self.config.allow_list("reviewer"), *self.granted_patterns().get("reviewer", [])]
         ctx.extra_grants = []
+        ctx.authorize = None
         self.store.emit("reviewer", {"state": "start", "files": files[:200], "model": ctx.model}, task_id=task_id)
         run_id = self.store.start_run(task_id, None, str(self.mode), "reviewer", ctx.budget_usd, model=ctx.model)
         me = asyncio.current_task()
@@ -1587,7 +1675,8 @@ class Engine:
         await self._main_commit_async(files, f"workgang: {t.id} done — {t.title}", t.id)
         if self.git.worktree_exists(task_id):
             await asyncio.to_thread(self.git.remove_worktree, task_id)
-        self.store.set_setting(f"grants:{task_id}", [])
+        for g in self.store.grants(active_only=True, scope="task", scope_ref=task_id):
+            self.store.revoke_grant(g.id, by="Workgang", actor="system", reason=f"{task_id} finished")
         self.poke()
 
     # ==== commits on main ======================================================================
@@ -1717,6 +1806,7 @@ class Engine:
             fut.set_result(response)
             self.store.emit("user_answer", {"text": text, "live": True}, task_id=t.id)
             return
+        plan = self._permission_plan(t, item, response, actor) if item.type == InboxType.PERMISSION else None
         self.store.resolve_inbox(item_id, response)
         typ = item.type
         if typ == InboxType.QUESTION:
@@ -1724,7 +1814,8 @@ class Engine:
         elif typ == InboxType.REVIEW:
             await self._review_verdict(t, item.payload, response)
         elif typ == InboxType.PERMISSION:
-            self._permission_decision(t, item.payload, response)
+            assert plan is not None
+            self._permission_decision(t, item, plan)
         elif typ == InboxType.EXTERNAL:
             note = str(response.get("note", "")).strip() or "Resolved by user."
             self.store.update_task(t.id, outcome=note)
@@ -1873,35 +1964,83 @@ class Engine:
                 f"The user requested changes to `{payload.get('path', '')}`:\n\n{notes or '(no specific comments)'}\n\n"
                 "Revise, then call request_review again."))
 
-    def _permission_decision(self, t: Task, payload: dict[str, Any], response: dict[str, Any]) -> None:
+    PERMISSION_DECISIONS = ("once", "always", "deny", "widen")
+
+    def _permission_plan(self, t: Task, item: Any, response: dict[str, Any], actor: str) -> dict[str, Any]:
+        """Check an answer to a permission request before anything changes: the decision, that a person gave
+        any approval (an agent may only deny), and the grant it would create."""
+        payload = item.payload
         decision = str(response.get("decision", "once"))
+        if decision not in self.PERMISSION_DECISIONS:
+            raise ValueError(f"decision must be one of {', '.join(self.PERMISSION_DECISIONS)}")
+        if decision == "widen" and not payload.get("scope"):
+            raise ValueError("'widen' answers a write-scope request; use 'once' or 'always'")
+        if decision != "deny":
+            self._require_person(actor, "approve a permission request")
+        plan: dict[str, Any] = {"decision": decision, "by": response.get("by", ""), "actor": actor}
+        if decision == "deny" or payload.get("scope"):
+            plan["pattern"] = str(response.get("pattern") or "")
+            return plan
+        expires_at = permissions.expiry_from(response)
+        if decision == "once":
+            cwd = str(payload.get("cwd") or self.git.worktree_path(t.id))
+            tool, args = str(payload.get("tool", "")), payload.get("input") or {}
+            action = str(payload.get("action") or permissions.canonical_action(tool, args, Path(cwd)))
+            plan["grant"] = dict(once=True, tool=tool, action=action, cwd=cwd,
+                                 pattern=str(payload.get("describe") or action), scope="task", scope_ref=t.id,
+                                 expires_at=expires_at)
+            return plan
+        scope = str(response.get("scope") or "project")
+        if scope not in permissions.GRANT_SCOPES:
+            raise ValueError(f"scope must be one of {', '.join(permissions.GRANT_SCOPES)}")
+        pattern = permissions.validate_pattern(str(response.get("pattern") or payload.get("suggest")
+                                                   or payload.get("describe") or ""))
+        # "always allow" used to mean: for every task of this kind. A project grant keeps that unless the answer
+        # says otherwise ("kind": "" for every kind).
+        kind = str(response["kind"]) if "kind" in response else (str(t.kind) if scope == "project" else "")
+        plan["grant"] = dict(once=False, pattern=pattern, scope=scope,
+                             scope_ref={"task": t.id, "plan": t.plan_id}.get(scope, ""), kind=kind,
+                             expires_at=expires_at)
+        return plan
+
+    def _permission_decision(self, t: Task, item: Any, plan: dict[str, Any]) -> None:
+        payload, decision, actor = item.payload, plan["decision"], plan["actor"]
+        event = {"item": item.id, "decision": decision, "describe": payload.get("describe"),
+                 "command": payload.get("command"), "cwd": payload.get("cwd"), "reason": payload.get("reason")}
         if payload.get("scope") and decision in ("once", "widen"):
             path = str(payload.get("path", ""))
             if decision == "widen":
-                pattern = str(response.get("pattern") or payload.get("suggest_scope") or path)
+                pattern = str(plan.get("pattern") or payload.get("suggest_scope") or path)
                 self.widen_scope(t.id, [pattern])
                 granted = f"your write scope now includes `{pattern}`"
             else:
                 key = f"scope_extra:{t.id}"
                 self.store.set_setting(key, sorted({*self.store.get_setting(key, []), path}))
                 granted = f"you may write `{path}`"
+            self.store.emit("permission_decision", {**event, "path": path}, task_id=t.id, actor=actor,
+                            reason=f"the user approved a write outside the scope ({decision})")
             self.store.set_status(t.id, Status.READY, actor="user", reason="the user approved a write outside the scope",
                                   pending_message=(
                 f"The user approved a write outside your scope: {granted}. Retry it and continue."))
             return
-        pattern = str(response.get("pattern") or payload.get("suggest") or payload.get("describe"))
         if decision == "deny":
-            self.store.set_status(t.id, Status.READY, actor="user", reason="the user denied a permission", pending_message=(
+            self.store.emit("permission_decision", event, task_id=t.id, actor=actor,
+                            reason=f"denied {payload.get('describe')}")
+            self.store.set_status(t.id, Status.READY, actor=actor, reason="the user denied a permission",
+                                  pending_message=(
                 f"The user denied permission for `{payload.get('describe')}`. Find another way, or call report_blocked."))
             return
-        if decision == "always":
-            key = f"perm_extra:{t.kind}"
-            self.store.set_setting(key, sorted({*self.store.get_setting(key, []), pattern}))
-        grants = {*self.store.get_setting(f"grants:{t.id}", []), pattern, str(payload.get("describe", ""))}
-        self.store.set_setting(f"grants:{t.id}", sorted(g for g in grants if g))
+        g = self.grant_permission(**plan["grant"], by=plan["by"], actor=actor, task_id=t.id, inbox_id=item.id)
+        self.store.emit("permission_decision", {**event, "grant_id": g.id}, task_id=t.id, actor=actor,
+                        reason=f"granted {'one use of ' if g.once else ''}{g.pattern}")
+        if g.once:
+            what = f"Permission granted once for exactly `{payload.get('describe')}`"
+        else:
+            where = {"task": "this task", "plan": f"plan {g.scope_ref}",
+                     "project": f"every {g.kind} task" if g.kind else "every task"}[g.scope]
+            what = f"Permission granted for `{g.pattern}` ({where})"
         self.store.set_status(t.id, Status.READY, actor="user", reason=f"the user granted a permission ({decision})",
-                              pending_message=(
-            f"Permission granted for `{payload.get('describe')}` (pattern `{pattern}`). Retry it and continue."))
+                              pending_message=f"{what}. Retry it and continue.")
 
     # ==== manual task actions ==================================================================
     async def task_action(self, task_id: str, action: str, text: str = "") -> Task:
@@ -2148,7 +2287,8 @@ class Engine:
                 "drafts": self._drafts_of(task_id),
                 "runs": self.store.runs(limit=100, task_id=task_id),
                 "commits": self.store.commits(limit=200, task_id=task_id),
-                "grants": self.store.get_setting(f"grants:{task_id}", []),
+                "grants": [g.pattern for g in self.store.grants_for(t) if not g.once and g.scope == "task"],
+                "grant_records": self.list_grants(task_id=task_id),
                 "notes": self.store.notes(task_id=task_id),
                 "queued_mail": self.store.get_setting(f"mail:{task_id}", [])}
 

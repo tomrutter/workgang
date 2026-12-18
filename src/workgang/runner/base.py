@@ -137,6 +137,17 @@ class RunContext:
     effort: str = ""
     role: str = "task"             # "task" | "reviewer" (read-only; ends with submit_review)
     mailbox: Mailbox = field(default_factory=Mailbox)
+    # Workgang's permission decision for a tool call, with the user's grants (T31): (allowed, reason). The
+    # engine sets it; a one-time grant is spent by the call that returns True for it, so a runner calls it
+    # once per tool call it is about to run. None = the allowlist and extra_grants only.
+    authorize: Callable[[str, dict[str, Any]], tuple[bool, str]] | None = None
+
+    def check(self, tool: str, args: dict[str, Any]) -> tuple[bool, str]:
+        if self.authorize is not None:
+            return self.authorize(tool, args)
+        from .. import permissions
+        return permissions.check(tool, args, [*self.allow, *self.extra_grants], self.cwd, self.write_scope,
+                                 self.scope_always)
 
 
 @dataclass

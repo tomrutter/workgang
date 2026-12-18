@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from .permissions import Grant
 from .models import ACTORS, REASON_MAX, Goal, InboxItem, InboxType, Kind, Plan, Status, Task, check_transition
 from .specs import SchemaError
 
@@ -18,7 +19,7 @@ from .specs import SchemaError
 # SCHEMA_VERSION (decision T2/1A): ``Store`` migrates an older database in place when it opens it, after copying
 # it to ``<git dir>/workgang-backups/``. ``user_version`` 0 or 1 is the 0.1/0.2 layout (1 was written by
 # ``workgang upgrade`` for file schema 1), with any subset of the ad-hoc columns below.
-DB_VERSION = 5
+DB_VERSION = 6
 EVENT_V = 1   # the structured event record; ``v = 0`` marks rows written before it
 
 SCHEMA = """
@@ -199,6 +200,60 @@ def _db_migration_5(con: sqlite3.Connection) -> None:
             con.execute(stmt)
 
 
+# Permission grants (T31): the user's answers to permission requests, narrowed to a scope, a pattern (or one exact
+# action for a one-time grant) and an optional expiry. Rows are never deleted: using a one-time grant sets
+# ``used_at``, revoking sets ``revoked_at``, and each grant, use and revocation is also an event.
+GRANT_COLS = ["id", "scope", "scope_ref", "kind", "tool", "pattern", "action", "cwd", "once", "expires_at",
+              "created_at", "granted_by", "actor", "task_id", "session_id", "inbox_id", "note", "used_at", "uses",
+              "revoked_at", "revoked_by"]
+GRANTS_DDL = """
+CREATE TABLE IF NOT EXISTS grants (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope TEXT NOT NULL, scope_ref TEXT DEFAULT '', kind TEXT DEFAULT '', tool TEXT DEFAULT '',
+  pattern TEXT DEFAULT '', action TEXT DEFAULT '', cwd TEXT DEFAULT '', once INTEGER DEFAULT 0,
+  expires_at REAL, created_at REAL, granted_by TEXT DEFAULT '', actor TEXT DEFAULT 'user',
+  task_id TEXT DEFAULT '', session_id TEXT DEFAULT '', inbox_id INTEGER DEFAULT 0, note TEXT DEFAULT '',
+  used_at REAL, uses INTEGER DEFAULT 0, revoked_at REAL, revoked_by TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS grants_scope ON grants(scope, scope_ref);
+CREATE TRIGGER IF NOT EXISTS grants_no_delete BEFORE DELETE ON grants
+  BEGIN SELECT RAISE(ABORT, 'grants are kept for the audit trail; revoke them instead'); END
+"""
+_PAT_TOOL = re.compile(r"^([\w*]+)")
+
+
+def _db_migration_6(con: sqlite3.Connection) -> None:
+    """5 -> 6: permission grants (T31). "Always allow" answers (``perm_extra:<kind>`` settings) become
+    project grants for that kind, and a task's extra permissions (``grants:<task>``) become grants for that
+    task, each recorded with a ``grant`` event. Re-running finds no settings left to move."""
+    for stmt in re.split(r";\n", GRANTS_DDL):
+        if stmt.strip():
+            con.execute(stmt)
+    now = time.time()
+    rows = con.execute("SELECT key, value FROM settings WHERE key LIKE 'perm\\_extra:%' ESCAPE '\\' "
+                       "OR key LIKE 'grants:%'").fetchall()
+    for key, value in rows:
+        try:
+            patterns = [str(x) for x in json.loads(value or "[]") if str(x).strip()]
+        except ValueError:
+            patterns = []
+        prefix, _, ref = key.partition(":")
+        scope, kind, task_id = ("project", ref, "") if prefix == "perm_extra" else ("task", "", ref)
+        for pat in patterns:
+            m = _PAT_TOOL.match(pat.strip())
+            cur = con.execute(
+                "INSERT INTO grants(scope,scope_ref,kind,tool,pattern,created_at,granted_by,actor,task_id,note) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (scope, task_id, kind, m.group(1) if m else "", pat.strip(), now, "", "user", task_id,
+                 f"migrated from the {key} setting"))
+            data = {"grant_id": int(cur.lastrowid), "scope": scope, "scope_ref": task_id, "kind": kind,
+                    "pattern": pat.strip(), "once": False, "expires_at": None, "migrated": True}
+            con.execute("INSERT INTO events(task_id,type,data,ts,v,actor,reason) VALUES(?,?,?,?,?,?,?)",
+                        (task_id or None, "grant", json.dumps(data), now, EVENT_V, "system",
+                         f"migrated an earlier permission answer ({key})"))
+        con.execute("DELETE FROM settings WHERE key=?", (key,))
+
+
 # Entry n takes the database from version n to n + 1. Every step must be safe to re-run on a database that
 # already has its changes: a ``user_version`` of 1 may or may not have had migration 1 applied (see above).
 DB_MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None]]] = [
@@ -207,6 +262,7 @@ DB_MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None]]] = [
     ("tasks keep structured acceptance checks", _db_migration_3),
     ("merge operations with their intent and observed SHAs", _db_migration_4),
     ("immutable acceptance-check evidence bound to the tested commit", _db_migration_5),
+    ("narrow, expiring, auditable permission grants", _db_migration_6),
 ]
 assert len(DB_MIGRATIONS) == DB_VERSION
 
@@ -673,6 +729,102 @@ class Store:
         return [self._evidence_dict(r) for r in rows]
 
     # ---- inbox --------------------------------------------------------------------------------
+    # ---- permission grants (T31) --------------------------------------------------------------
+    @staticmethod
+    def _row_to_grant(r: sqlite3.Row) -> Grant:
+        d = {k: r[k] for k in GRANT_COLS}
+        d["once"] = bool(d["once"])
+        for k in ("scope_ref", "kind", "tool", "pattern", "action", "cwd", "granted_by", "task_id", "session_id",
+                  "note", "revoked_by"):
+            d[k] = d[k] or ""
+        d["inbox_id"], d["uses"], d["created_at"] = d["inbox_id"] or 0, d["uses"] or 0, d["created_at"] or 0.0
+        return Grant(**d)
+
+    def _grant_event(self, type_: str, g: Grant, *, actor: str, reason: str, task_id: str = "",
+                     session_id: str = "", extra: dict[str, Any] | None = None) -> None:
+        data = {"grant_id": g.id, "scope": g.scope, "scope_ref": g.scope_ref, "kind": g.kind, "tool": g.tool,
+                "pattern": g.pattern, "once": g.once, "expires_at": g.expires_at, "granted_by": g.granted_by,
+                "requested_by": g.task_id, "inbox_id": g.inbox_id, **(extra or {})}
+        if g.once:
+            data.update(action=g.action, cwd=g.cwd)
+        self.emit(type_, data, task_id=(task_id or g.task_id or None), actor=actor, reason=reason,
+                  session_id=session_id)
+
+    def insert_grant(self, g: Grant, *, reason: str = "") -> Grant:
+        """Record a grant and its ``grant`` event in one transaction. Only a person grants (``actor`` user)."""
+        if g.actor != "user":
+            raise ValueError("only a person can grant a permission, not an agent")
+        if g.scope not in ("task", "plan", "project"):
+            raise ValueError(f"unknown grant scope {g.scope!r} (task, plan or project)")
+        if g.scope != "project" and not g.scope_ref:
+            raise ValueError(f"a {g.scope} grant needs the {g.scope} it applies to")
+        row = {k: getattr(g, k) for k in GRANT_COLS if k not in ("id", "used_at", "uses", "revoked_at", "revoked_by")}
+        row["once"] = int(g.once)
+        row["created_at"] = g.created_at or time.time()
+        with self.transaction():
+            cur = self.db.execute(f"INSERT INTO grants({','.join(row)}) VALUES({','.join('?' * len(row))})",
+                                  list(row.values()))
+            out = self.grant(int(cur.lastrowid))
+            assert out is not None
+            self._grant_event("grant", out, actor="user", reason=reason or f"{out.granted_by or 'the user'} granted "
+                              f"{'one use of ' if out.once else ''}{out.pattern or out.action}",
+                              session_id=out.session_id)
+        return out
+
+    def grant(self, grant_id: int) -> Grant | None:
+        with self._lock:
+            r = self.db.execute("SELECT * FROM grants WHERE id=?", (int(grant_id),)).fetchone()
+        return self._row_to_grant(r) if r else None
+
+    def grants(self, *, active_only: bool = False, scope: str | None = None, scope_ref: str | None = None,
+               now: float | None = None) -> list[Grant]:
+        q, args = "SELECT * FROM grants WHERE 1=1", []
+        if scope is not None:
+            q, args = q + " AND scope=?", [*args, scope]
+        if scope_ref is not None:
+            q, args = q + " AND scope_ref=?", [*args, scope_ref]
+        with self._lock:
+            rows = self.db.execute(q + " ORDER BY id", args).fetchall()
+        out = [self._row_to_grant(r) for r in rows]
+        return [g for g in out if g.active(now)] if active_only else out
+
+    def grants_for(self, task: Task, now: float | None = None) -> list[Grant]:
+        """The live grants that apply to ``task``: its own, its plan's and the project's (for its kind)."""
+        return [g for g in self.grants(active_only=True, now=now) if g.applies_to(task.id, task.plan_id, str(task.kind))]
+
+    def use_grant(self, grant_id: int, *, task_id: str, session_id: str = "", action: str = "") -> bool:
+        """Record a use of a grant. A one-time grant is spent by it: the update only succeeds while the grant
+        is unused, unrevoked and unexpired, so two uses can't both pass. Returns whether the use is allowed."""
+        now = time.time()
+        with self.transaction():
+            g = self.grant(grant_id)
+            if g is None or not g.active(now):
+                return False
+            cur = self.db.execute(
+                "UPDATE grants SET used_at=?, uses=uses+1 WHERE id=? AND revoked_at IS NULL "
+                "AND (expires_at IS NULL OR expires_at > ?)" + (" AND used_at IS NULL" if g.once else ""),
+                (now, grant_id, now))
+            if cur.rowcount != 1:
+                return False
+            self._grant_event("grant_used", g, actor="agent", task_id=task_id, session_id=session_id,
+                              reason=f"{'spent one-time' if g.once else 'used'} grant #{g.id}",
+                              extra={"used_for": action[:500]})
+        return True
+
+    def revoke_grant(self, grant_id: int, *, by: str, actor: str = "user", reason: str = "") -> Grant:
+        with self.transaction():
+            g = self.grant(grant_id)
+            if g is None:
+                raise KeyError(f"no grant #{grant_id}")
+            if g.revoked_at is not None:
+                return g
+            self.db.execute("UPDATE grants SET revoked_at=?, revoked_by=? WHERE id=?", (time.time(), by, grant_id))
+            out = self.grant(grant_id)
+            assert out is not None
+            self._grant_event("grant_revoked", out, actor=actor, reason=reason or f"{by} revoked grant #{grant_id}",
+                              extra={"revoked_by": by})
+        return out
+
     def add_inbox(self, task_id: str, type_: InboxType, payload: dict[str, Any]) -> InboxItem:
         now = time.time()
         with self._lock:

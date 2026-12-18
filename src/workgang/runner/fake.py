@@ -130,8 +130,7 @@ class FakeRunner:
                 else:
                     path, _, content = rest.partition(" ")
                     tool, args = "Write", {"file_path": str(ctx.cwd / path), "content": content}
-                ok, reason = permissions.check(tool, args, [*ctx.allow, *ctx.extra_grants], ctx.cwd,
-                                               ctx.write_scope, ctx.scope_always)
+                ok, reason = ctx.check(tool, args)
                 if not ok:
                     ctx.bridge.permission = permissions.request_payload(tool, args, reason, ctx.cwd)
                     self._cursor[t.id] = i   # retry this step after the grant

@@ -168,3 +168,16 @@ def test_docs_file_stays_inside_the_repo(engine, tmp_path):
         assert c.get("/api/docs/file", params={"path": str(sibling / "secret.md")}).status_code == 404
         r = c.get("/api/tasks/T1/review", params={"path": f"../{sibling.name}/secret.md"})
         assert r.status_code == 404 and "sibling secret" not in r.text
+
+
+def test_grants_list_and_revoke(engine):
+    g = engine.grant_permission(pattern="Bash(make clean*)", scope="project", kind="build", by="Tom")
+    app = create_app(engine, start_engine=False)
+    with TestClient(app, base_url=LOCAL) as c:
+        (row,) = c.get("/api/grants").json()
+        assert row["id"] == g.id and row["state"] == "active" and row["granted_by"] == "Tom"
+        assert c.get("/api/settings").json()["granted_permissions"] == {"build": ["Bash(make clean*)"]}
+        out = c.post(f"/api/grants/{g.id}/revoke", json={"reason": "done"}).json()
+        assert out["grant"]["state"] == "revoked"
+        assert c.get("/api/grants").json() == [] and len(c.get("/api/grants?all=1").json()) == 1
+        assert c.post("/api/grants/999/revoke", json={}).status_code == 404
