@@ -22,7 +22,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from . import auth, timeline
+from . import auth, evidence, timeline
 from .config import redact
 from .engine import Engine
 from .models import Mode
@@ -193,17 +193,36 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         return secrets.compare_digest(supplied, token)
 
     # ---- state ------------------------------------------------------------------------------
+    def snapshot() -> dict[str, Any]:
+        return evidence.add_summaries(engine, engine.snapshot())
+
     async def state(_r: Request) -> Response:
-        return _json(engine.snapshot())
+        return _json(snapshot())
 
     async def activity(_r: Request) -> Response:
         return _json(engine.store.recent_events(100))
 
     async def task_detail(r: Request) -> Response:
         try:
-            return _json(engine.task_detail(r.path_params["id"]))
+            d = engine.task_detail(r.path_params["id"])
         except KeyError as e:
             return _err(e, 404)
+        t = engine.store.task(r.path_params["id"])
+        d["acceptance"] = evidence.task_report(engine, t) if t is not None else None
+        return _json(d)
+
+    async def evidence_log(r: Request) -> Response:
+        """The full log of one evidence row (T15 keeps it in the gitignored ``.workgang/evidence/``)."""
+        tid = r.path_params["id"]
+        row = next((x for x in engine.store.evidence(tid) if x["id"] == r.path_params["eid"]), None)
+        if row is None:
+            return _err(KeyError(f"no evidence {r.path_params['eid']} for {tid}"), 404)
+        root = (engine.repo / ".workgang" / evidence.EVIDENCE_DIR).resolve()
+        path = (engine.repo / row["log_path"]).resolve() if row["log_path"] else None
+        if path is None or not path.is_relative_to(root) or not path.is_file():
+            # no log file (a person's verdict, or a log that could not be written): the inline tail is all there is
+            return PlainTextResponse(row["output"] or "")
+        return PlainTextResponse(path.read_text(encoding="utf-8", errors="replace"))
 
     async def task_events(r: Request) -> Response:
         after = int(r.query_params.get("after", 0))
@@ -301,7 +320,9 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
             return _err(e, 404)
         except ValueError as e:
             return _err(e)
-        return _json({"ok": True, "waiver": row, "acceptance": engine.acceptance_status(r.path_params["id"])})
+        t = engine.store.task(r.path_params["id"])
+        return _json({"ok": True, "waiver": row, "acceptance": engine.acceptance_status(r.path_params["id"]),
+                      "report": evidence.task_report(engine, t) if t is not None else None})
 
     async def send_message(r: Request) -> Response:
         b = await r.json()
@@ -489,7 +510,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         subscribers.add(q)
         try:
-            await ws.send_text(json.dumps({"type": "hello", "data": engine.snapshot()}, default=str))
+            await ws.send_text(json.dumps({"type": "hello", "data": snapshot()}, default=str))
             while True:
                 msg = await q.get()
                 await ws.send_text(json.dumps(msg, default=str))
@@ -587,6 +608,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         Route("/api/tasks/{id}/action", task_action, methods=["POST"]),
         Route("/api/tasks/{id}/comments", add_comment, methods=["POST"]),
         Route("/api/tasks/{id}/checks/{check}/waive", waive_check, methods=["POST"]),
+        Route("/api/tasks/{id}/evidence/{eid:int}/log", evidence_log),
         Route("/api/tasks/{id}/message", send_message, methods=["POST"]),
         Route("/api/broadcast", broadcast, methods=["POST"]),
         Route("/api/notes", notes),

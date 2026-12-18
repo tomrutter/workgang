@@ -561,3 +561,29 @@ blockquote { margin: 0 0 0.3rem; padding: 0.2rem 0.5rem; border-left: 2px solid 
 .timeline-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
 .timeline-table th, .timeline-table td { text-align: left; padding: 0.3rem 0.5rem; border-bottom: 1px solid var(--line, #ddd); vertical-align: top; }
 .timeline-table td:nth-child(-n+4) { white-space: nowrap; }
+
+/* ---- acceptance checks (T17) ---------------------------------------------------------------- */
+.checks-badge { font: 600 0.75rem/1 var(--narrow); padding: 0.2rem 0.4rem; border-radius: var(--r); border: 1px solid var(--rule); }
+.cb-passed { color: var(--green); background: var(--green-bg); border-color: transparent; }
+.cb-failed { color: var(--brick); background: var(--brick-bg); border-color: transparent; }
+.cb-pending { color: #8A6400; background: var(--amber-bg); border-color: transparent; }
+.checks-state { font: 600 0.8rem/1 var(--narrow); padding: 0.15rem 0.4rem; border-radius: var(--r); margin-left: 0.4rem; text-transform: uppercase; }
+.acceptance { margin: 0.75rem 0 1rem; padding: 0.75rem 1rem; background: var(--sheet); border: 1px solid var(--rule-2); border-radius: var(--r); }
+.acceptance h3 { font-size: 1.05rem; }
+.checks { list-style: none; margin: 0; padding: 0; }
+.check { padding: 0.45rem 0 0.45rem 0.6rem; border-left: 3px solid var(--slate); margin-bottom: 0.35rem; }
+.check.co-passed { border-left-color: var(--green); }
+.check.co-failed { border-left-color: var(--brick); }
+.check.co-waived { border-left-color: var(--amber); }
+.check.co-pending { border-left-color: var(--slate); }
+.check.cs-awaiting_human { border-left-color: var(--amber); }
+.check-line { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: baseline; }
+.check-state { font: 600 0.85rem/1.2 var(--narrow); min-width: 6.5rem; }
+.co-passed .check-state { color: var(--green); }
+.co-failed .check-state { color: var(--brick); }
+.co-waived .check-state, .cs-awaiting_human .check-state { color: #8A6400; }
+.check-cmd { display: block; color: var(--ink-2); margin: 0.15rem 0; }
+.check-ev { font-size: 0.85rem; }
+.check-waiver { font-size: 0.9rem; margin-top: 0.15rem; }
+.check-waive input { flex: 1; min-width: 18rem; }
+.check pre.code { max-height: 18rem; overflow: auto; }

@@ -42,7 +42,44 @@ export interface Task {
   blocked_by_rejected?: string[];
   is_running?: boolean;
   schedule_reason?: ScheduleReason | null;
+  acceptance?: AcceptanceCheck[];
+  acceptance_warnings?: string[];
+  /** Board badge (T17): present in the snapshot for tasks with acceptance checks. */
+  acceptance_summary?: AcceptanceSummary | null;
 }
+
+/** One acceptance check as written in the task spec (T13/T14). */
+export interface AcceptanceCheck { id: string; description: string; kind: "command" | "human" | "review"; command: string; required: boolean }
+
+export type CheckState = "passed" | "failed" | "timed_out" | "error" | "stale" | "none" | "waived" | "awaiting_human";
+export type CheckOutcome = "passed" | "failed" | "waived" | "pending" | "advisory";
+
+/** The evidence behind a check's state (T15): a gate run, or a person's verdict (`by`, `note`). */
+export interface CheckEvidence {
+  id: number; status: string; sha: string; exit_code: number | null; started_at: number | null; finished_at: number | null;
+  duration_s: number | null; op_id: string; session_id: string; command: string; output: string; output_truncated: boolean;
+  log_path: string; log_bytes: number; stale: boolean; by: string; note?: string;
+}
+
+export interface CheckWaiver { id: number; by: string; reason: string; at: number | null; sha: string }
+
+export interface AcceptanceCheckView extends AcceptanceCheck {
+  version: string;
+  state: CheckState;
+  outcome: CheckOutcome;
+  evidence: CheckEvidence | null;
+  waiver: CheckWaiver | null;
+  inbox_id: number | null;
+  stale_runs: number;
+}
+
+export interface AcceptanceSummary {
+  state: "passed" | "failed" | "pending";
+  total: number; required: number; required_ok: number;
+  passed: number; failed: number; waived: number; pending: number; advisory: number; awaiting_human: number;
+}
+
+export interface AcceptanceReport { head: string; checks: AcceptanceCheckView[]; summary: AcceptanceSummary | null }
 
 /** Why a task is not running (absent while it runs). Rules are open-ended: show `text` for unknown ones. */
 export interface ScheduleReason {
@@ -154,6 +191,7 @@ export interface TaskDetail {
   notes: Note[];
   queued_mail: string[];
   schedule_reason?: ScheduleReason | null;
+  acceptance?: AcceptanceReport | null;
 }
 
 export interface Note { id: number; task_id: string; plan_id: string; kind: string; text: string; ts: number }

@@ -111,9 +111,11 @@ def cmd_task(args: argparse.Namespace) -> None:
 
 
 def cmd_status(args: argparse.Namespace) -> None:
+    from .evidence import add_summaries
+
     e = _engine(args)
     e.refresh()
-    snap = e.snapshot()
+    snap = add_summaries(e, e.snapshot())
     if args.json:
         print(json.dumps(snap, indent=2, default=str))
         return
@@ -128,6 +130,91 @@ def cmd_status(args: argparse.Namespace) -> None:
         why = t.get("schedule_reason")
         if why and why["rule"] != "finished":
             print(f"  {'':>5} why: {why['text']} [{why['rule']}]")
+        if t.get("acceptance_summary"):
+            print(f"  {'':>5} checks: {_summary_line(t['acceptance_summary'])}")
+
+
+def _summary_line(s: dict) -> str:
+    """One line for a task's acceptance summary (T17), e.g. ``pending: 1/2 required ok, 1 awaiting you``."""
+    parts = [f"{s['required_ok']}/{s['required']} required ok"]
+    for key, word in (("failed", "failed"), ("waived", "waived"), ("awaiting_human", "awaiting you"),
+                      ("advisory", "advisory")):
+        if s.get(key):
+            parts.append(f"{s[key]} {word}")
+    return f"{s['state']}: " + ", ".join(parts)
+
+
+def _when(ts: float | None) -> str:
+    import time
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else "-"
+
+
+def render_checks(report: dict, lines: int = 8) -> str:
+    """A task's acceptance checks as text (T17): state, kind, required, tested SHA, exit code, time, the log path,
+    waivers (who and why) and the last ``lines`` lines of output for checks that are not passing."""
+    checks = report.get("checks") or []
+    if not checks:
+        return "No acceptance checks."
+    out = [f"Acceptance ({_summary_line(report['summary'])})"
+           + (f", evidence must match {report['head'][:12]}" if report.get("head") else "")]
+    width = max(len(c["id"]) for c in checks)
+    for c in checks:
+        state = "advisory" if c["kind"] == "review" and c["state"] == "none" else c["state"].replace("_", " ")
+        req = "required" if c["required"] else "optional"
+        out.append(f"  {c['id']:<{width}}  {state:<14} {c['kind']:<8} {req}"
+                   + (f"  {c['description']}" if c["description"] else ""))
+        pad = " " * (width + 4)
+        if c["command"]:
+            out.append(f"{pad}$ {c['command']}")
+        ev = c.get("evidence")
+        if ev:
+            bits = [("last tested " if ev["stale"] else "tested ") + (ev["sha"][:12] or "-")]
+            if ev["exit_code"] is not None:
+                bits.append(f"exit {ev['exit_code']}")
+            bits.append(_when(ev["finished_at"]))
+            if ev["duration_s"]:
+                bits.append(f"{ev['duration_s']:.1f}s")
+            if ev.get("by"):
+                bits.append(f"by {ev['by']}" + (f": {ev['note']}" if ev.get("note") else ""))
+            if ev["stale"]:
+                bits.append("stale: the branch or the check changed since")
+            out.append(pad + " · ".join(bits))
+            if ev["log_path"]:
+                out.append(f"{pad}log: {ev['log_path']}")
+            if lines and c["outcome"] == "failed" and ev["output"].strip():
+                out.extend(f"{pad}| {ln}" for ln in ev["output"].rstrip().splitlines()[-lines:])
+        if c.get("waiver"):
+            w = c["waiver"]
+            out.append(f"{pad}waived by {w['by'] or '?'} ({_when(w['at'])}): {w['reason']}")
+        if c.get("inbox_id"):
+            out.append(f"{pad}waiting for your verdict: inbox item #{c['inbox_id']}")
+    return "\n".join(out)
+
+
+def cmd_checks(args: argparse.Namespace) -> None:
+    """`workgang checks <task>` / `workgang show <task>`: a task's acceptance checks and their evidence."""
+    from .evidence import task_report
+
+    e = _engine(args)
+    t = e.store.task(args.task)
+    if t is None:
+        sys.exit(f"error: no task {args.task}")
+    report = task_report(e, t)
+    if args.json:
+        print(json.dumps(report if args.cmd == "checks" else {"task": t.to_dict(), "acceptance": report},
+                         indent=2, default=str))
+        return
+    if args.cmd == "show":
+        print(f"{t.id} {t.title}\n  {t.status} · {t.kind}"
+              + (f" · after {', '.join(t.depends_on)}" if t.depends_on else "")
+              + (f" · scope {', '.join(t.scope)}" if t.scope else ""))
+        why = e.schedule_reason(t.id)
+        if why and why.get("rule") != "finished":
+            print(f"  why: {why['text']} [{why['rule']}]")
+        if t.error and str(t.status) == "error":
+            print(f"  error: {t.error.strip()[-500:]}")
+        print()
+    print(render_checks(report, args.lines))
 
 
 def cmd_doctor(args: argparse.Namespace) -> None:
@@ -428,6 +515,12 @@ def main(argv: list[str] | None = None) -> None:
     p = add("status", cmd_status, "print plans and tasks")
     p.add_argument("--json", action="store_true")
     add("inbox", cmd_inbox, "list items waiting on you")
+    for name, help_ in (("checks", "show a task's acceptance checks: state, evidence, waivers"),
+                        ("show", "show a task: status, why it waits, and its acceptance checks")):
+        p = add(name, cmd_checks, help_)
+        p.add_argument("task")
+        p.add_argument("--json", action="store_true")
+        p.add_argument("--lines", type=int, default=8, help="output lines shown for failing checks (default 8)")
     p = add("events", cmd_events, "show the event timeline, or export it as redacted JSON")
     p.add_argument("--task", default="", help="only this task's events")
     p.add_argument("--json", action="store_true",
