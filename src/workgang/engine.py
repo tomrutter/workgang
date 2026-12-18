@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import context as ctxmod
-from . import auth, dag, evidence, ledger, merge, permissions, redact, scopes, specs
+from . import auth, dag, evidence, ledger, merge, permissions, planlint, redact, scopes, specs
 from .config import DEFAULT_TOML, Config
 from .gitops import Git, GitError
 from .models import (ACTIVE, HUMAN_KINDS, TERMINAL, Goal, InboxType, Kind, Mode, Plan, Status, Task)
@@ -1352,7 +1352,10 @@ class Engine:
                                      {"questions": bridge.questions, "context": bridge.question_context})
         elif bridge.review:
             self.store.set_status(task_id, Status.NEEDS_INPUT, actor="agent", reason="the agent requested a review")
-            self.store.add_inbox(task_id, InboxType.REVIEW, {**bridge.review, "drafts": self._drafts_of(task_id)})
+            payload = {**bridge.review, "drafts": self._drafts_of(task_id)}
+            if payload["drafts"]:
+                payload["lint"] = self.lint_drafts(task_id)
+            self.store.add_inbox(task_id, InboxType.REVIEW, payload)
         elif bridge.blocked:
             self.store.set_status(task_id, Status.NEEDS_INPUT, actor="agent", reason="the agent reported it is blocked")
             self.store.add_inbox(task_id, InboxType.ERROR, {"kind": "blocked", "reason": bridge.blocked})
@@ -1407,7 +1410,8 @@ class Engine:
                 else:
                     raise ValueError(f"unknown dependency '{d}' in task '{p.get('key')}'")
             new.append(Task(id=key_to_id[str(p["key"])], plan_id=planner.plan_id, title=str(p.get("title", p["key"])),
-                            kind=kind, status=Status.DRAFT, body=str(p.get("description", "")), depends_on=deps,
+                            kind=kind, status=Status.DRAFT, depends_on=deps,
+                            body=planlint.with_body_fields(str(p.get("description", "")), p),
                             estimate=float(p.get("estimate", 1.0) or 1.0),
                             scope=scopes.normalise_patterns(p.get("scope")),
                             model=str(p.get("model") or "").strip(),
@@ -1428,6 +1432,43 @@ class Engine:
         self.store.set_setting(f"drafts:{planner.id}", [t.id for t in new])
         self.store.emit("proposal", {"tasks": [t.id for t in new]}, task_id=planner.id)
         return new
+
+    def lint_limits(self) -> planlint.Limits:
+        return planlint.Limits.from_config(self.config.get)
+
+    def lint_drafts(self, planner_id: str, only: list[str] | None = None) -> dict[str, Any]:
+        """Plan lint (T21) on a planner's drafts (or the ``only`` subset of them), beside every other task."""
+        drafts = set(self._drafts_of(planner_id) if only is None else only)
+        tasks = self.store.tasks()
+        subjects = [t for t in tasks if t.id in drafts and t.status == Status.DRAFT]
+        context = [t for t in tasks if t.id not in drafts and t.status != Status.DRAFT]
+        found = planlint.lint(subjects, context, {p.id: p.scope for p in self.store.plans()}, self.lint_limits())
+        return planlint.report(found)
+
+    def _plan_lint_gate(self, t: Task, response: dict[str, Any], actor: str) -> dict[str, Any] | None:
+        """Before a planner's review is approved: refuse while its drafts have lint errors, unless the response
+        carries ``override: true`` from a person. Returns the overridden report (to be logged), else None."""
+        if t.kind != Kind.PLAN or str(response.get("verdict", "approve")) != "approve" or not self._drafts_of(t.id):
+            return None
+        rep = self.lint_drafts(t.id)
+        if rep["ok"]:
+            return None
+        if not response.get("override"):
+            first = "; ".join(f["message"] for f in rep["findings"] if f["severity"] == planlint.ERROR)
+            raise ValueError(f"the proposed plan has {rep['errors']} lint error(s): {first[:1500]}. Request changes, "
+                             "or approve with an explicit override")
+        self._require_person(actor, "override plan lint errors")
+        return rep
+
+    def _log_lint_override(self, t: Task, rep: dict[str, Any], response: dict[str, Any]) -> str:
+        reason = str(response.get("override_reason") or response.get("text") or "").strip()
+        errs = [f for f in rep["findings"] if f["severity"] == planlint.ERROR]
+        self.store.emit("plan_lint_override", {"reason": reason, "errors": errs, "drafts": self._drafts_of(t.id)},
+                        task_id=t.id, actor="user", reason=f"the user approved the plan despite {len(errs)} lint "
+                        "error(s)" + (f": {reason}" if reason else ""))
+        lines = "\n".join(f"- {f['rule']}: {f['message']}" for f in errs)
+        return (f"Approved with a lint override ({len(errs)} error(s))" + (f": {reason}" if reason else "") +
+                f"\n{lines}")
 
     def _activate_drafts(self, planner_id: str) -> list[Path]:
         files = []
@@ -1807,12 +1848,14 @@ class Engine:
             self.store.emit("user_answer", {"text": text, "live": True}, task_id=t.id)
             return
         plan = self._permission_plan(t, item, response, actor) if item.type == InboxType.PERMISSION else None
+        overridden = self._plan_lint_gate(t, response, actor) if item.type == InboxType.REVIEW else None
         self.store.resolve_inbox(item_id, response)
         typ = item.type
         if typ == InboxType.QUESTION:
             await self._answer_questions(t, item.payload, response)
         elif typ == InboxType.REVIEW:
-            await self._review_verdict(t, item.payload, response)
+            override = self._log_lint_override(t, overridden, response) if overridden else ""
+            await self._review_verdict(t, item.payload, response, override)
         elif typ == InboxType.PERMISSION:
             assert plan is not None
             self._permission_decision(t, item, plan)
@@ -1936,7 +1979,8 @@ class Engine:
         self.store.set_status(t.id, Status.READY, pending_message=f"The user answered:\n\n{text}", actor="user",
                               reason="the user answered the agent's questions")
 
-    async def _review_verdict(self, t: Task, payload: dict[str, Any], response: dict[str, Any]) -> None:
+    async def _review_verdict(self, t: Task, payload: dict[str, Any], response: dict[str, Any],
+                              override: str = "") -> None:
         verdict = str(response.get("verdict", "approve"))
         comments = self.store.comments(t.id, open_only=True)
         general = str(response.get("text", "")).strip()
@@ -1948,6 +1992,8 @@ class Engine:
             summary = (payload.get("summary") or f"Approved {payload.get('path', '')}").strip()
             if notes:
                 summary += f"\n\nReviewer notes:\n{notes}"
+            if override:
+                summary += f"\n\n{override}"
             await self._main_commit_async(
                 [ctxmod.append_decision(self.repo, t, f"Approved `{payload.get('path', '')}`. {summary}")],
                 f"workgang: {t.id} approved")
@@ -2285,6 +2331,7 @@ class Engine:
                 "comments": self.store.comments(task_id),
                 "worktree": str(self.git.worktree_path(task_id)) if self.git.worktree_exists(task_id) else None,
                 "drafts": self._drafts_of(task_id),
+                "lint": self.lint_drafts(task_id) if self._drafts_of(task_id) else None,
                 "runs": self.store.runs(limit=100, task_id=task_id),
                 "commits": self.store.commits(limit=200, task_id=task_id),
                 "grants": [g.pattern for g in self.store.grants_for(t) if not g.once and g.scope == "task"],

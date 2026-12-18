@@ -95,7 +95,10 @@ def build_tools(bridge: Bridge, ask_live: AskLive = _never, role: str = "task"):
             "estimate": {"type": "number", "description": "Relative size, 1 = typical"},
             "scope": {"type": "array", "items": {"type": "string"},
                       "description": "Write scope: glob patterns of paths this task may change, "
-                                     "e.g. ['packages/api/**']. Omit for unrestricted."},
+                                     "e.g. ['packages/api/**']. A build task without one needs scope_reason."},
+            "scope_reason": {"type": "string", "description": "Build tasks without a scope: why none is needed"},
+            "owner": {"type": "string", "description": "External tasks: who provides the outside input"},
+            "done_when": {"type": "string", "description": "External tasks: the signal that it is complete"},
             "model": {"type": "string", "description": "Optional model tier for this task: 'haiku' for small "
                                                        "mechanical work, 'opus' for hard design or debugging. "
                                                        "Omit for the default."},

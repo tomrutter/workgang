@@ -43,6 +43,26 @@ def dependants(tasks: list[Task]) -> dict[str, list[str]]:
     return out
 
 
+def ancestors(tasks: list[Task]) -> dict[str, frozenset[str]]:
+    """Every task each task (transitively) depends on. Two unfinished tasks may run at the same time exactly when
+    neither is among the other's ancestors. Unknown dependencies are ignored; call ``validate`` first for cycles."""
+    by_id = {t.id: t for t in tasks}
+    memo: dict[str, frozenset[str]] = {}
+
+    def up(tid: str, path: frozenset[str]) -> frozenset[str]:
+        if tid in memo:
+            return memo[tid]
+        out: set[str] = set()
+        for d in by_id[tid].depends_on:
+            if d in by_id and d not in path:
+                out.add(d)
+                out |= up(d, path | {tid})
+        memo[tid] = frozenset(out)
+        return memo[tid]
+
+    return {t.id: up(t.id, frozenset()) for t in tasks}
+
+
 def critical_path_lengths(tasks: list[Task]) -> dict[str, float]:
     """Longest estimate-weighted chain of not-yet-finished work starting at each task (inclusive)."""
     by_id = {t.id: t for t in tasks}

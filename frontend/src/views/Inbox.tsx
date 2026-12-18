@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import { live, useLiveMessages } from "../live";
-import type { InboxItem } from "../types";
+import type { InboxItem, LintReport } from "../types";
 import { QuestionDeck } from "../components/QuestionDeck";
 import { KindTag, TaskLink, ago } from "../components/bits";
 import { Markdown } from "../components/Markdown";
@@ -192,16 +192,42 @@ function ApplyOptions({ linked, applyTo, setApplyTo, standingOn, setStandingOn, 
   );
 }
 
+function LintList({ lint }: { lint: LintReport }) {
+  if (lint.findings.length === 0) return <p className="muted">Plan lint: no findings.</p>;
+  return (
+    <div>
+      <p className={lint.errors ? "error-text" : "muted"}>Plan lint: {lint.errors} error(s), {lint.warnings} warning(s)</p>
+      <ul>
+        {lint.findings.map((f, i) => (
+          <li key={i} className={f.severity === "error" ? "error-text" : "muted"} title={f.hint}>
+            <strong>{f.severity}</strong> <code>{f.rule}</code> {f.message}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 function ReviewBox({ it, busy, onSubmit }: { it: InboxItem; busy: boolean; onSubmit: (b: unknown) => void }) {
   const [text, setText] = useState("");
+  const [override, setOverride] = useState(false);
+  const lint: LintReport | undefined = it.payload.lint;
+  const blocked = !!lint && lint.errors > 0 && !override;
   return (
     <div className="form">
       <p>{it.payload.summary || "A document is ready for your review."} <code>{it.payload.path}</code></p>
       {it.payload.drafts?.length > 0 && <p className="muted">Approving also activates {it.payload.drafts.length} proposed tasks: {it.payload.drafts.join(", ")}.</p>}
+      {lint && <LintList lint={lint} />}
       <p><a href={`#/task/${it.task_id}/review`}>Open the document to read and comment</a></p>
       <label>Overall comment<textarea rows={2} value={text} onChange={(e) => setText(e.target.value)} /></label>
+      {lint && lint.errors > 0 && (
+        <label className="check">
+          <input type="checkbox" checked={override} onChange={(e) => setOverride(e.target.checked)} />
+          Approve despite the lint errors (logged; the comment is recorded as the reason)
+        </label>
+      )}
       <div className="row">
-        <button disabled={busy} onClick={() => onSubmit({ verdict: "approve", text })}>Approve</button>
+        <button disabled={busy || blocked} onClick={() => onSubmit(override ? { verdict: "approve", text, override: true, override_reason: text } : { verdict: "approve", text })}>Approve</button>
         <button className="quiet" disabled={busy} onClick={() => onSubmit({ verdict: "changes", text })}>Request changes</button>
         <button className="danger" disabled={busy} onClick={() => onSubmit({ verdict: "reject", text })}>Reject</button>
       </div>

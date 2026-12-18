@@ -238,8 +238,8 @@ def test_planner_proposals_carry_checks(engine):
         await engine.wait_idle()
         drafts = {t.title: t for t in engine.store.tasks() if t.status == Status.DRAFT}
         assert drafts["Build"].acceptance[0]["command"] == "pytest -q" and drafts["Docs"].acceptance == []
-        (item,) = engine.store.inbox()
-        await engine.respond(item.id, {"verdict": "approve"})
+        (item,) = engine.store.inbox()   # unscoped, and Docs has no criteria: plan lint errors (T21)
+        await engine.respond(item.id, {"verdict": "approve", "override": True})
 
     run(go())
     built = next(t for t in engine.store.tasks() if t.title == "Build")
