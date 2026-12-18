@@ -848,3 +848,67 @@ def test_landing_keeps_uncommitted_edits_in_the_primary_checkout(engine, repo):
     assert (repo / "src" / "o.txt").read_text().strip() == "other"
     assert (repo / "README.md").read_text() == "still mine\n"
     assert (repo / "notes.txt").exists()
+
+
+# ---- cancel during the merge gate (T6, decision T2/5) -----------------------------------------------
+def _cancel_from_gate_thread(engine, monkeypatch, where):
+    """Wrap ``engine.git.<where>`` so the user's cancel arrives (through the event loop) while it runs."""
+    import asyncio
+    got = {}
+    real = getattr(engine.git, where)
+
+    def wrapped(*a, **k):
+        res = real(*a, **k)
+        fut = asyncio.run_coroutine_threadsafe(engine.task_action(a[0] if where == "run_gate" else got["task"],
+                                                                  "cancel"), got["loop"])
+        try:
+            got["task_after"] = fut.result(timeout=30)
+        except Exception as e:  # noqa: BLE001
+            got["error"] = e
+        return res
+
+    monkeypatch.setattr(engine.git, where, wrapped)
+    return got
+
+
+def test_cancel_during_the_gate_stops_before_landing(engine, repo, monkeypatch):
+    got = _cancel_from_gate_thread(engine, monkeypatch, "run_gate")
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f")
+    before = git(repo, "rev-parse", "main")
+
+    async def go():
+        got["loop"] = asyncio.get_running_loop()
+        await engine.wait_idle()
+
+    import asyncio
+    run(go())
+    assert "error" not in got and got["task_after"].status == Status.MERGING   # requested, not yet honoured
+    assert engine.store.task(t.id).status == Status.CANCELLED
+    assert git(repo, "rev-parse", "main") == before and not (repo / "src" / "f.txt").exists()
+    assert f"workgang/pre-{t.id}" not in git(repo, "tag")
+    assert not engine.git.worktree_exists(t.id)
+    (op,) = engine.store.merge_ops(t.id)
+    assert op["state"] == "ABORTED" and op["cancel_requested"] == 1
+    last = [e for e in engine.store.events(t.id) if e["type"] == "status"][-1]
+    assert (last["prev_state"], last["new_state"], last["actor"], last["op_id"]) == ("merging", "cancelled", "user",
+                                                                                     op["id"])
+
+
+def test_cancel_after_the_swap_is_too_late(engine, repo, monkeypatch):
+    got = _cancel_from_gate_thread(engine, monkeypatch, "advance_main")
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f")
+    got["task"] = t.id
+
+    async def go():
+        got["loop"] = asyncio.get_running_loop()
+        await engine.wait_idle()
+
+    import asyncio
+    run(go())
+    assert isinstance(got.get("error"), ValueError) and "too late" in str(got["error"])
+    assert engine.store.task(t.id).status == Status.DONE and (repo / "src" / "f.txt").exists()
+    (op,) = engine.store.merge_ops(t.id)
+    assert op["state"] == "COMPLETED"
+    assert any(e["data"].get("code") == "cancel_too_late" for e in engine.store.merge_op_events(op["id"]))

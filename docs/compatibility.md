@@ -41,6 +41,7 @@ for this. A database from a newer Workgang is refused.
 | 1 | `workgang upgrade` in 0.2.0 | The same layout; 0.2.0 stored the file schema here. |
 | 2 | Unreleased | Events are structured (previous and new status, actor, reason, plan and goal, session, commit and operation ids) and append-only. Status events written before have `v = 0`, with the previous and new status filled in from their data. |
 | 3 | Unreleased | Tasks have an `acceptance` column (their checks, as JSON). |
+| 4 | Unreleased | A `merge_ops` table: one row per merge operation, with its state and the SHAs recorded before and after each git step. |
 
 ## What Workgang does with older and newer files
 
