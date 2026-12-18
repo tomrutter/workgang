@@ -71,9 +71,11 @@ _FAIL_ANY = {S.FAILED_RETRYABLE, S.FAILED_FATAL}
 # with no op open), AWAITING_PR -> ABORTED (cancel or reject while the PR is open). T16 adds AWAITING_CHECKS: the
 # gate passed but required human checks have no verdict yet. It holds no lock and no git work; once they are
 # resolved it lands the recorded candidate if nothing moved (ROLLBACK_POINT_CREATED / PUSHING), else rebases again
-# (REBASING / MAIN_MOVED). A person failing a check ends it in FAILED_CHECKS.
+# (REBASING / MAIN_MOVED). A person failing a check ends it in FAILED_CHECKS. T11: a rollback op (kind "rollback")
+# goes QUEUED -> LANDING (the compare-and-swap of main back to the rollback point) -> LANDED -> COMPLETED, or
+# QUEUED/LANDING -> FAILED_POLICY when it is refused (checkout off main or with clashing edits, main moved).
 OP_TRANSITIONS: dict[OpState, set[OpState]] = {
-    S.QUEUED: {S.PREPARING, S.SYNCING_MAIN, S.ABORTED} | _FAIL_ANY,
+    S.QUEUED: {S.PREPARING, S.SYNCING_MAIN, S.LANDING, S.FAILED_POLICY, S.ABORTED} | _FAIL_ANY,
     S.PREPARING: {S.REBASING, S.COMPLETED, S.FAILED_POLICY, S.ABORTED} | _FAIL_ANY,
     S.REBASING: {S.VALIDATING, S.FAILED_CONFLICT, S.ABORTED} | _FAIL_ANY,
     S.VALIDATING: {S.ROLLBACK_POINT_CREATED, S.PUSHING, S.FAILED_CHECKS, S.MAIN_MOVED, S.FAILED_POLICY,
@@ -205,7 +207,7 @@ class MergeOps:
         aborted now, and the task status changed with it), ``"requested"`` (honoured at the next step boundary)
         or ``"too_late"`` (main has moved: the landing stands)."""
         op = self.store.open_merge_op(task_id)
-        if op is None:
+        if op is None or op["kind"] == "rollback":   # a rollback op belongs to a done task; nothing to cancel
             return "none"
         what = "take-over" if kind == CANCEL_TAKEOVER else "cancel"
         if S(op["state"]) in IDLE_OPS:   # no git work in flight: abort now
@@ -731,6 +733,193 @@ class MergeOps:
         await e._finish(t.id, "git", f"pull request #{t.pr_number} was merged")
         self._complete(op)
 
+    # ==== rollback (kind "rollback", T11; design section 3, last row) ===============================
+    async def rollback(self, task_id: str, actor: str = "user") -> list[str]:
+        """Move main back to ``workgang/pre-<task_id>`` and reopen that task and every task landed after it.
+
+        A persisted op like a landing: the intent (target, ``expected_old`` = main, the tasks to reopen) is written
+        before main moves; the move is a compare-and-swap on ``refs/heads/main`` followed by ``read-tree -m -u`` in
+        the primary checkout, so uncommitted edits survive unless they touch a path the rollback changes, in which
+        case nothing moves (``FAILED_POLICY``, ``ValueError``). Returns the reopened task ids."""
+        async with self.e.merge_lock:
+            op = await asyncio.to_thread(self._rollback_open, task_id, actor)
+            op = await asyncio.to_thread(self._rollback_land, op)
+        return await self._rollback_finish(op)
+
+    def _rollback_open(self, task_id: str, actor: str) -> dict[str, Any]:
+        g = self.git
+        ids = [x["task_id"] for x in g.rollback_tags()]
+        if task_id not in ids:
+            raise ValueError(f"no rollback point for {task_id}")
+        if self.store.open_merge_op(task_id) is not None:
+            raise ValueError(f"{task_id} has a merge operation in progress; wait for it to finish")
+        tag = f"{TAG_PREFIX}{task_id}"
+        base, old = self._tag_sha(task_id), g.head()
+        if not g.is_ancestor(base, old):
+            raise ValueError(f"{g.main} no longer contains the rollback point {tag} ({base[:12]}); nothing to roll back")
+        reopen = [tid for tid in ids if (sha := self._tag_sha(tid)) and g.is_ancestor(base, sha)
+                  and g.is_ancestor(sha, old)]
+        log_out = g.run("log", "--format=%H%x1f%s", f"{base}..{old}", check=False).stdout
+        removed = [dict(zip(("sha", "subject"), line.split("\x1f", 1))) for line in log_out.splitlines() if line]
+        carrying = []   # unfinished tasks whose branch already holds work that is about to leave main
+        for t in self.store.tasks():
+            if t.id in reopen or not g.worktree_exists(t.id):
+                continue
+            mb = g.run("merge-base", g.worktree_head(t.id), old, check=False).stdout.strip()
+            if mb and not g.is_ancestor(mb, base):
+                carrying.append(t.id)
+        return self.store.insert_merge_op(
+            task_id, "rollback", str(S.QUEUED), actor=actor, owner=self.owner, base_sha=base, expected_old=old,
+            rollback_tag=tag, data={"reopen": reopen, "removed": removed[:200], "removed_count": len(removed),
+                                    "in_flight": carrying},
+            reason=f"rollback of {task_id}: move {g.main} back from {old[:12]} to {base[:12]} and reopen "
+                   f"{len(reopen)} task(s)")
+
+    def _tag_sha(self, task_id: str) -> str:
+        return self.git.run("rev-parse", "--verify", "--quiet", f"refs/tags/{TAG_PREFIX}{task_id}^{{commit}}",
+                            check=False).stdout.strip()
+
+    def _rollback_plan(self, op: dict[str, Any]) -> dict[str, Any]:
+        """What the op recorded before main moved (its QUEUED intent): ``reopen``, ``removed``, ``in_flight``."""
+        for ev in self.store.merge_op_events(op["id"]):
+            if ev["type"] == "merge_step" and "reopen" in ev["data"]:
+                return ev["data"]
+        return {"reopen": [op["task_id"]], "removed": [], "in_flight": []}
+
+    def _rollback_land(self, op: dict[str, Any]) -> dict[str, Any]:
+        """The compare-and-swap of main from ``expected_old`` back to ``base_sha``, then the checkout sync. Raises
+        ``ValueError`` (with the op closed as FAILED_POLICY) if it is refused; nothing has moved then."""
+        g, task_id = self.git, op["task_id"]
+        base, old = op["base_sha"], op["expected_old"]
+        if g.current_branch() != g.main:
+            self._rollback_refused(op, f"the primary checkout is not on {g.main}; check it out, then retry")
+        op = self.step(op, S.LANDING, actor="git", data={"target": base},
+                       reason=f"compare-and-swap of {g.main} from {old[:12]} back to {base[:12]} (rollback of "
+                              f"{task_id})")
+        _fault("rollback.before_cas")
+        res = g.advance_main(base, old, f"workgang: roll back {task_id} ({op['id']})")
+        if not res.ok:
+            if res.stage == "checkout":
+                paths = [line for line in res.output.splitlines() if line.startswith("- ")]
+                text = ("The primary checkout has uncommitted changes to files the rollback would change. Commit or "
+                        "stash them, then retry:\n" + "\n".join(paths))
+            elif res.stage == "main_moved":
+                text = f"{res.output}: main moved while the rollback started. Nothing moved; retry."
+            else:
+                text = res.output
+            self._rollback_refused(op, text)
+        _fault("rollback.after_cas")
+        return self.step(op, S.LANDED, phase="observed", landed_sha=base, checkout_synced=int(res.checkout_synced),
+                         commit_sha=base, data={"from_sha": old, "to_sha": base},
+                         reason=f"{g.main} moved back from {old[:12]} to {base[:12]}"
+                                + ("" if res.checkout_synced else "; the primary checkout was not synced"))
+
+    def _rollback_refused(self, op: dict[str, Any], text: str, actor: str = "git") -> None:
+        self.step(op, S.FAILED_POLICY, actor=actor, phase="observed", error_class=str(S.FAILED_POLICY),
+                  error=text[:20_000], reason=f"rollback refused; nothing moved: {text}"[:300])
+        raise ValueError(f"rollback of {op['task_id']} refused: {text}")
+
+    async def _rollback_finish(self, op: dict[str, Any]) -> list[str]:
+        """The bookkeeping after main moved back, each step safe to repeat after a restart: delete the rollback
+        tags of the reopened tasks, mark their ledger commits rolled back, reopen the tasks, record one
+        ``rollback`` event with both SHAs, then COMPLETED."""
+        e, g = self.e, self.git
+        target, base, old = op["task_id"], op["base_sha"], op["expected_old"]
+        plan = self._rollback_plan(op)
+        reopen: list[str] = list(plan.get("reopen") or [])
+        async with e.merge_lock:
+            deleted = []
+            for tid in reopen:
+                sha = self._tag_sha(tid)
+                if sha and g.is_ancestor(base, sha) and g.is_ancestor(sha, old):
+                    g.run("tag", "-d", f"{TAG_PREFIX}{tid}", check=False)
+                    deleted.append(f"{TAG_PREFIX}{tid}")
+            if deleted:
+                op = self.observe(op, data={"tags_deleted": deleted},
+                                  reason=f"deleted {len(deleted)} rollback point(s) that main no longer has")
+            _fault("rollback.after_tags")
+            for c in self.store.commits(limit=100_000):
+                if c["kind"] != "rolled_back" and not g.is_ancestor(c["sha"], g.main):
+                    self.store.add_commit({**c, "kind": "rolled_back"})
+            for tid in reopen:
+                t = self.store.task(tid)
+                if t and t.status == Status.DONE:
+                    self.store.set_status(tid, Status.READY, session_id=None, outcome="", fix_attempts=0, tier=0,
+                                          actor="user", code="rollback", op_id=op["id"],
+                                          reason=f"reopened by the rollback of {target}")
+            if not self._has_event(op, "rollback"):
+                carrying = list(plan.get("in_flight") or [])
+                self.store.emit("rollback", {"to_before": target, "reopened": reopen, "from_sha": old,
+                                             "to_sha": base, "removed_count": plan.get("removed_count", 0),
+                                             "removed": plan.get("removed", []), "in_flight": carrying,
+                                             "checkout_synced": bool(op["checkout_synced"])},
+                                task_id=target, actor="user", commit_sha=base, op_id=op["id"],
+                                reason=f"rolled {g.main} back from {old[:12]} to {base[:12]}, before {target}")
+                if carrying:
+                    self.store.emit("warning", {"text": (
+                        f"{', '.join(carrying)} already hold(s) work the rollback of {target} took off {g.main}; "
+                        "landing them as they are brings it back. Restart them or drop those commits.")},
+                        task_id=target, op_id=op["id"])
+                if not op["checkout_synced"]:
+                    text = (f"{g.main} moved back to {base[:12]}, but the primary checkout was not brought along. "
+                            f"Stash or commit your changes, then run `git read-tree -m -u {old} {base}` in the "
+                            "primary checkout (and `git stash pop`).")
+                    self.store.emit("warning", {"text": text}, task_id=target, op_id=op["id"])
+                    self.store.add_inbox(target, InboxType.ERROR, {"kind": "checkout_not_synced", "reason": text})
+            cur = self.store.merge_op(op["id"])
+            if cur is not None and cur["finished_at"] is None:
+                self.step(cur, S.COMPLETED, actor="system", phase="observed", finish_sha=g.head(), commit_sha=base,
+                          reason=f"rollback of {target} finished: {len(reopen)} task(s) reopened")
+        e.sync_from_files()
+        e.poke()
+        return reopen
+
+    def _reconcile_rollback(self, op: dict[str, Any]) -> bool:
+        """Design section 5, rollback row: main at the target means only the bookkeeping is left; main still at
+        ``expected_old`` means the compare-and-swap never ran, so it is retried; anything else stops with an inbox
+        item. True: :meth:`resume` carries it on."""
+        g, st = self.git, S(op["state"])
+        base, old = op["base_sha"], op["expected_old"]
+        if st == S.LANDED:
+            self._note(op, "finish", "the rollback had moved main before the restart; finishing its bookkeeping")
+            return True
+        main = g.head()
+        if main == base:
+            if st == S.QUEUED:
+                op = self.step(op, S.LANDING, actor="system", phase="observed",
+                               reason=f"{g.main} is already at the rollback target {base[:12]}")
+            synced = self._sync_checkout(old, base)
+            self.step(op, S.LANDED, actor="system", phase="observed", landed_sha=base, checkout_synced=int(synced),
+                      commit_sha=base, data={"from_sha": old, "to_sha": base},
+                      reason=f"{g.main} is already at {base[:12]}; recorded the rollback"
+                             + ("" if synced else "; the primary checkout was not synced"))
+            self._note(op, "rolled_back", f"the compare-and-swap had moved {g.main} back to {base[:12]} before the "
+                                          "restart; recorded it")
+            return True
+        if main == old:
+            self._note(op, "retry", f"{g.main} is still {old[:12]}: the rollback never moved it; trying again")
+            return True
+        text = (f"{g.main} is at {main[:12]}, neither the rollback target {base[:12]} nor {old[:12]} where the "
+                f"rollback of {op['task_id']} started. It was stopped; nothing was changed. Roll back again if you "
+                "still want it.")
+        self._note(op, "main_moved", text)
+        self.step(op, S.FAILED_POLICY, actor="system", phase="observed", error_class=str(S.FAILED_POLICY),
+                  error=text, reason=text[:300])
+        self.store.emit("warning", {"text": text}, task_id=op["task_id"], op_id=op["id"])
+        self.store.add_inbox(op["task_id"], InboxType.ERROR, {"kind": "rollback", "reason": text})
+        return False
+
+    async def _rollback_resume(self, op: dict[str, Any]) -> None:
+        if S(op["state"]) != S.LANDED:
+            async with self.e.merge_lock:
+                try:
+                    op = await asyncio.to_thread(self._rollback_land, op)
+                except ValueError as ex:   # recorded on the op as FAILED_POLICY; tell the user
+                    self.store.emit("warning", {"text": str(ex)}, task_id=op["task_id"], op_id=op["id"])
+                    self.store.add_inbox(op["task_id"], InboxType.ERROR, {"kind": "rollback", "reason": str(ex)})
+                    return
+        await self._rollback_finish(op)
+
     # ==== restart ==============================================================================
     def reconcile(self) -> list[tuple[str, str]]:
         """Compare each open op with the repository, oldest first (design section 5). Each op is rolled back, has
@@ -769,6 +958,8 @@ class MergeOps:
         g, task_id = self.git, op["task_id"]
         st = S(op["state"])
         t = self.store.task(task_id)
+        if op["kind"] == "rollback":
+            return self._reconcile_rollback(op)
         if op["kind"] not in ("merge", "pr"):
             self._note(op, "unknown_kind", f"merge operation kind '{op['kind']}' is not reconciled; left open")
             return False
@@ -942,6 +1133,9 @@ class MergeOps:
                 return
             op = self.store.merge_op(ref)
             if op is None or op["finished_at"] is not None:
+                return
+            if op["kind"] == "rollback":
+                await self._rollback_resume(op)
                 return
             st = S(op["state"])
             t = self.store.task(task_id)

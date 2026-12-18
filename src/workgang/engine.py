@@ -405,7 +405,7 @@ class Engine:
         if self.git.worktree_exists(task_id):
             return self.git.worktree_head(task_id)
         for op in reversed(self.store.merge_ops(task_id)):
-            if op["landed_sha"] or op["pr_merge_sha"]:
+            if op["kind"] != "rollback" and (op["landed_sha"] or op["pr_merge_sha"]):
                 return op["validated_sha"] or op["landed_sha"]
         return ""
 
@@ -2044,32 +2044,11 @@ class Engine:
         return t2
 
     # ==== rollback =============================================================================
-    async def rollback(self, task_id: str) -> list[str]:
-        """Reset main to before task_id's merge and reopen it and every task merged after it."""
-        async with self.merge_lock:
-            tags = await asyncio.to_thread(self.git.rollback_tags)
-            ids = [x["task_id"] for x in tags]
-            if task_id not in ids:
-                raise ValueError(f"no rollback point for {task_id}")
-            base = self.git.out("rev-parse", f"workgang/pre-{task_id}")
-            reopen = [tid for tid in ids if self.git.run(
-                "merge-base", "--is-ancestor", base, f"workgang/pre-{tid}", check=False).returncode == 0]
-            await asyncio.to_thread(self.git.rollback, task_id)
-            for tid in reopen:
-                self.git.run("tag", "-d", f"workgang/pre-{tid}", check=False)
-        for c in self.store.commits(limit=100_000):
-            if c["kind"] != "rolled_back" and self.git.run("merge-base", "--is-ancestor", c["sha"], self.git.main,
-                                                           check=False).returncode != 0:
-                self.store.add_commit({**c, "kind": "rolled_back"})
-        for tid in reopen:
-            t = self.store.task(tid)
-            if t and t.status == Status.DONE:
-                self.store.set_status(tid, Status.READY, session_id=None, outcome="", fix_attempts=0, tier=0,
-                                      actor="user", code="rollback", reason=f"reopened by the rollback of {task_id}")
-        self.store.emit("rollback", {"to_before": task_id, "reopened": reopen})
-        self.sync_from_files()
-        self.poke()
-        return reopen
+    async def rollback(self, task_id: str, actor: str = "user") -> list[str]:
+        """Move main back to just before task_id landed and reopen it and every task landed after it. A persisted
+        merge operation of kind ``rollback`` (``MergeOps.rollback``): a compare-and-swap on main plus ``read-tree``
+        in the primary checkout, refused if uncommitted edits there touch a path it would change."""
+        return await self.merger.rollback(task_id, actor)
 
     # ==== views ================================================================================
     def snapshot(self) -> dict[str, Any]:
