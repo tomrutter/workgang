@@ -214,6 +214,9 @@ class Task:
     pr_url: str = ""
     deadline: str = ""          # optional ISO date or date-time; overdue tasks rank first within a priority
     acceptance: list[dict[str, Any]] = field(default_factory=list)   # checks, canonical form (normalise_acceptance)
+    # interface contracts (T25/T26), canonical form (contracts.normalise_produces / normalise_consumes):
+    produces: list[dict[str, Any]] = field(default_factory=list)   # [{"path": str, "check": check dict | None}]
+    consumes: list[str] = field(default_factory=list)              # repo paths another task produces
     created_at: float = 0.0
     updated_at: float = 0.0
 
@@ -227,6 +230,8 @@ class Task:
         d["status"] = str(self.status)
         d["needs_human"] = self.needs_human
         d["acceptance"] = [dict(c) for c in self.acceptance]
+        d["produces"] = [dict(c) for c in self.produces]
+        d["consumes"] = list(self.consumes)
         d["acceptance_warnings"] = [] if self.status in TERMINAL else acceptance_warnings(self.kind, self.acceptance)
         return d
 

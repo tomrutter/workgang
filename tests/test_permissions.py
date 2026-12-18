@@ -13,7 +13,7 @@ import pytest
 from workgang import permissions as perm
 from workgang.models import Kind, Plan, Status, Task
 from workgang.permissions import Grant
-from workgang.store import DB_VERSION, Store
+from workgang.store import Store
 
 # ---- property-style matching tests -------------------------------------------------------------
 # Random command lines built from words and every shell construct that could smuggle in a second command or a
@@ -237,11 +237,11 @@ def test_earlier_always_allow_answers_migrate_to_grants(tmp_path):
     s.set_setting("perm_extra:reviewer", ["Bash(ls*)"])
     s.set_setting("grants:T4", ["Bash(rm -rf build)"])
     s.db.execute("DROP TABLE grants")
-    s.db.execute(f"PRAGMA user_version = {DB_VERSION - 1}")
+    s.db.execute("PRAGMA user_version = 5")   # before the grants table (version 6)
     s.db.close()
 
     s = Store(path)
-    assert s.migrated_from == DB_VERSION - 1 and s.backup_path is not None
+    assert s.migrated_from == 5 and s.backup_path is not None
     got = {(g.scope, g.scope_ref, g.kind, g.pattern) for g in s.grants()}
     assert got == {("project", "", "build", "Bash(make clean*)"), ("project", "", "build", "Bash(npm install*)"),
                    ("project", "", "reviewer", "Bash(ls*)"), ("task", "T4", "", "Bash(rm -rf build)")}

@@ -1825,3 +1825,57 @@ def test_effort_the_agent_does_not_accept_is_refused(engine, repo):
     with pytest.raises(ValueError, match="accepts effort low"):
         engine.edit_task(t.id, effort="max")
     assert engine.create_task(p.id, "y", "build", effort="max").effort == "max"   # the default agent takes it
+
+
+def test_contract_readiness_and_approved_change_flags_consumers(engine, repo):
+    """T26: a consumer starts when the contract it consumes is on main (published early), not when its producer
+    finishes; changing that contract afterwards goes to the inbox and, once approved, flags the consumer."""
+    p = plan_of(engine)
+    prod = engine.create_task(p.id, "API", "build", "fake: write api/users.md GET /users v1\nfake: ask Finish?\n"
+                              "fake: write api/users.md GET /users v2\nfake: commit v2", scope=["api/**"],
+                              produces=["api/users.md"])
+    cons = engine.create_task(p.id, "Client", "build", "fake: write src/client.txt uses v1\nfake: commit client",
+                              scope=["src/**"], consumes=["api/users.md"])
+    assert engine.store.task(cons.id).depends_on == []   # the edge is implicit
+
+    async def go():
+        await engine.wait_idle()
+        assert engine.store.task(prod.id).status == Status.NEEDS_INPUT
+        assert engine.store.task(cons.id).status == Status.BLOCKED
+        reason = engine.schedule_reason(cons.id)
+        assert reason["detail"]["contracts"] == ["api/users.md"] and prod.id in reason["tasks"]
+        assert "not on main yet" in reason["text"]
+        out = await engine.publish_contract(prod.id)
+        assert out["changed"] == ["api/users.md"]
+        assert (repo / "api" / "users.md").read_text().strip() == "GET /users v1"
+        engine.poke()
+        await engine.wait_idle()
+        # the consumer ran and landed while the producer still waits on its question
+        assert engine.store.task(cons.id).status == Status.DONE
+        assert engine.store.task(prod.id).status == Status.NEEDS_INPUT
+        v1 = git(repo, "rev-parse", "main:api/users.md")
+        assert engine.store.get_setting(f"contract_pins:{cons.id}") == {"api/users.md": v1}
+        (q,) = engine.store.inbox(task_id=prod.id)
+        await engine.respond(q.id, {"answers": {"q1": "yes"}})
+        await engine.wait_idle()
+        # the producer changed the published contract: a person decides, naming the affected consumer
+        assert engine.store.task(prod.id).status == Status.NEEDS_INPUT
+        (item,) = engine.store.inbox(task_id=prod.id)
+        assert item.type == InboxType.REVIEW and item.payload["kind"] == "contract_change"
+        assert item.payload["consumers"] == [cons.id] and item.payload["path"] == "api/users.md"
+        assert (repo / "api" / "users.md").read_text().strip() == "GET /users v1"   # nothing landed yet
+        with pytest.raises(ValueError, match="only a person"):
+            await engine.respond(item.id, {"verdict": "approve"}, actor="agent")
+        await engine.respond(item.id, {"verdict": "approve", "text": "v2 is fine"})
+        await engine.wait_idle()
+
+    run(go())
+    assert engine.store.task(prod.id).status == Status.DONE
+    assert (repo / "api" / "users.md").read_text().strip() == "GET /users v2"
+    flags = [e for e in engine.store.events(cons.id) if e["type"] == "warning"
+             and e["data"].get("contract_stale") == ["api/users.md"]]
+    assert len(flags) == 1 and flags[0]["data"]["by"] == prod.id
+    report = engine.task_detail(cons.id)["contracts"]
+    assert report["consumes"][0]["stale"] is True
+    assert "Approved a change to the published contract `api/users.md`" in \
+        (repo / ".workgang/context/decisions.md").read_text()

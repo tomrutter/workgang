@@ -25,7 +25,7 @@ A file without `schema` is **schema 0**, the format Workgang 0.1.0 wrote.
 |---|---|---|
 | 0 | 0.1.0 | The first format (no `schema` key). |
 | 1 | 0.2.0 | Records `schema` in every file. Task files may carry an optional `deadline`. |
-| 2 | Unreleased | Task files may carry an optional `acceptance:` list of structured checks (see [Concepts](concepts.md#acceptance-checks)). Nothing else changes, so the migration from schema 1 only updates the `schema` marker; the bump exists so that Workgang 0.2.0 refuses files that may hold checks rather than silently dropping them when it rewrites a task. |
+| 2 | Unreleased | Task files may carry an optional `acceptance:` list of structured checks (see [Concepts](concepts.md#acceptance-checks)) and optional `produces:` / `consumes:` contract lists (see [Concepts](concepts.md#interface-contracts)). Nothing else changes, so the migration from schema 1 only updates the `schema` marker; the bump exists so that Workgang 0.2.0 refuses files that may hold checks rather than silently dropping them when it rewrites a task. |
 
 ### The `state.db` version
 
@@ -44,6 +44,7 @@ for this. A database from a newer Workgang is refused.
 | 4 | Unreleased | A `merge_ops` table: one row per merge operation, with its state and the SHAs recorded before and after each git step. |
 | 5 | Unreleased | An `evidence` table: one immutable row per run of a `command` acceptance check by the merge gate, bound to the commit it tested. |
 | 6 | Unreleased | A `grants` table of permission grants (scope, pattern or exact action, expiry, who granted them, uses, revocation). Earlier "always allow" answers and a task's extra permissions move into it as grants. |
+| 7 | Unreleased | Tasks have `produces` and `consumes` columns (their interface contracts, as JSON). |
 
 ## What Workgang does with older and newer files
 

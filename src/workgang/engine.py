@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import context as ctxmod
-from . import auth, dag, evidence, faults, ledger, merge, permissions, planlint, redact, scopes, specs
+from . import auth, contracts, dag, evidence, faults, ledger, merge, permissions, planlint, redact, scopes, specs
 from .config import DEFAULT_TOML, Config
 from .gitops import Git, GitError
 from .models import (ACTIVE, HUMAN_KINDS, TERMINAL, Goal, InboxType, Kind, Mode, Plan, Status, Task)
@@ -145,6 +145,7 @@ class Engine:
         self._status_dirty = True
         self._loop_task: asyncio.Task[Any] | None = None
         self.live_waits: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._on_main: dict[str, str] = {}            # consumed contract paths on main -> blob (last refresh, T26)
         self.sessions: dict[str, Session] = {}        # running backend sessions, by task id
         self._backends: dict[str, AgentBackend] = {}  # per [agents.<name>] profile
         self._stop_by: dict[str, str] = {}            # why a run is being stopped: user | takeover
@@ -209,7 +210,7 @@ class Engine:
             else:
                 changes = {k: getattr(t, k) for k in ("title", "body", "depends_on", "priority", "estimate", "kind",
                                                       "scope", "model", "effort", "agent", "deadline",
-                                                      "acceptance")
+                                                      "acceptance", "produces", "consumes")
                            if getattr(cur, k) != getattr(t, k)}
                 if changes:
                     self.store.update_task(t.id, **changes)
@@ -220,6 +221,9 @@ class Engine:
             dag.validate(self.store.tasks())
         except ValueError as e:
             self.warnings.append(f"task graph problem: {e}")
+        everything = self.store.tasks()
+        for _rule, tid, _rel, msg, _hint in contracts.lint(everything, everything, self.effective_scope):
+            self.warnings.append(f"task {tid}: {msg}")
 
     def recover(self) -> None:
         """Reconcile tasks left mid-flight by a previous process. Open merge operations come first: each is checked
@@ -628,14 +632,17 @@ class Engine:
     def _new_task(self, plan_id: str, title: str, kind: Kind | str, body: str = "",
                   depends_on: list[str] | None = None, estimate: float = 1.0, priority: int = 0,
                   status: Status = Status.BLOCKED, scope: list[str] | None = None, model: str = "",
-                  effort: str = "", agent: str = "", deadline: Any = "", acceptance: Any = None) -> Task:
+                  effort: str = "", agent: str = "", deadline: Any = "", acceptance: Any = None,
+                  produces: Any = None, consumes: Any = None) -> Task:
         _check_model_fields({"effort": effort, "agent": agent}, self.config)
         self._check_effort(agent.strip(), effort.strip())
         deadline = specs.normalise_deadline(deadline)
         t = Task(id=self.store.next_id("T"), plan_id=plan_id, title=title, kind=Kind(kind), status=status,
                  body=body, depends_on=list(depends_on or []), estimate=estimate, priority=priority,
                  scope=scopes.normalise_patterns(scope), model=model.strip(), effort=effort.strip(),
-                 agent=agent.strip(), deadline=deadline, acceptance=specs.normalise_acceptance(acceptance))
+                 agent=agent.strip(), deadline=deadline, acceptance=specs.normalise_acceptance(acceptance),
+                 produces=contracts.normalise_produces(produces), consumes=contracts.normalise_consumes(consumes))
+        contracts.validate_task(t.produces, t.acceptance)
         dag.validate([*self.store.tasks(), t])
         return self.store.insert_task(t)
 
@@ -652,11 +659,12 @@ class Engine:
     def create_task(self, plan_id: str, title: str, kind: Kind | str, body: str = "",
                     depends_on: list[str] | None = None, estimate: float = 1.0, priority: int = 0,
                     scope: list[str] | None = None, model: str = "", effort: str = "", agent: str = "",
-                    deadline: Any = "", acceptance: Any = None) -> Task:
+                    deadline: Any = "", acceptance: Any = None, produces: Any = None, consumes: Any = None) -> Task:
         if self.store.plan(plan_id) is None:
             raise ValueError(f"unknown plan {plan_id}")
         t = self._new_task(plan_id, title, kind, body, depends_on, estimate, priority, scope=scope, model=model,
-                           effort=effort, agent=agent, deadline=deadline, acceptance=acceptance)
+                           effort=effort, agent=agent, deadline=deadline, acceptance=acceptance,
+                           produces=produces, consumes=consumes)
         self._commit_main([specs.write_task(self.repo, t)], f"workgang: add task {t.id} {title}")
         self.poke()
         return t
@@ -664,10 +672,14 @@ class Engine:
     def edit_task(self, task_id: str, **fields: Any) -> Task:
         allowed = {k: v for k, v in fields.items()
                    if k in ("title", "body", "depends_on", "estimate", "priority", "kind", "scope", "model",
-                            "effort", "agent", "deadline", "acceptance")}
+                            "effort", "agent", "deadline", "acceptance", "produces", "consumes")}
         _check_model_fields(allowed, self.config)
         if str(allowed.get("effort") or "").strip() and (cur := self.store.task(task_id)) is not None:
             self._check_effort(str(allowed.get("agent", cur.agent) or "").strip(), str(allowed["effort"]).strip())
+        if "produces" in allowed:
+            allowed["produces"] = contracts.normalise_produces(allowed["produces"])
+        if "consumes" in allowed:
+            allowed["consumes"] = contracts.normalise_consumes(allowed["consumes"])
         if "acceptance" in allowed:
             allowed["acceptance"] = specs.normalise_acceptance(allowed["acceptance"])
         if "deadline" in allowed:
@@ -677,9 +689,11 @@ class Engine:
         t = self.store.task(task_id)
         if t is None:
             raise KeyError(task_id)
-        if "depends_on" in allowed:
-            trial = [x if x.id != task_id else Task(**{**x.__dict__, "depends_on": allowed["depends_on"]})
-                     for x in self.store.tasks()]
+        if "produces" in allowed or "acceptance" in allowed:
+            contracts.validate_task(allowed.get("produces", t.produces), allowed.get("acceptance", t.acceptance))
+        if {"depends_on", "produces", "consumes"} & set(allowed):
+            graph = {k: allowed[k] for k in ("depends_on", "produces", "consumes") if k in allowed}
+            trial = [x if x.id != task_id else Task(**{**x.__dict__, **graph}) for x in self.store.tasks()]
             dag.validate(trial)
         t = self.store.update_task(task_id, **allowed)
         self._commit_main([specs.write_task(self.repo, t)], f"workgang: edit task {t.id}")
@@ -693,6 +707,11 @@ class Engine:
         self.poke()
         return t
 
+    async def publish_contract(self, task_id: str, paths: list[str] | None = None,
+                               actor: str = "agent") -> dict[str, Any]:
+        """Land a task's produced contract files on main before the task finishes (decision T25)."""
+        return await contracts.publish(self, task_id, paths, actor)
+
     # ==== scheduling ===========================================================================
     def poke(self) -> None:
         self.wake.set()
@@ -704,12 +723,14 @@ class Engine:
     def refresh(self) -> None:
         tasks = self.store.tasks()
         by_id = {t.id: t for t in tasks}
+        self._on_main = contracts.on_main(self, tasks)   # T26: a consumed contract is ready once it is on main
         for t in tasks:
             if t.taken_over:
                 continue
-            ok = dag.deps_satisfied(t, by_id)
+            ok = dag.deps_satisfied(t, by_id, self._on_main)
             if t.status == Status.BLOCKED and ok:
-                self.store.set_status(t.id, Status.READY, actor="scheduler", reason="all dependencies are done")
+                self.store.set_status(t.id, Status.READY, actor="scheduler", reason="all dependencies are done"
+                                      + ("; the contracts it consumes are ready" if t.consumes else ""))
             elif t.status == Status.READY and not ok:
                 self.store.set_status(t.id, Status.BLOCKED, actor="scheduler",
                                       reason="a dependency is no longer done")
@@ -805,11 +826,21 @@ class Engine:
             return sched_reason("draft", "proposed by a planner; waiting for the plan review")
         if t.status == Status.BLOCKED:
             waiting = [d for d in t.depends_on if d not in by_id or by_id[d].status != Status.DONE]
-            if not waiting:
+            paths = contracts.waiting(t, by_id, self._on_main)
+            prod = contracts.producers(by_id.values()) if paths else {}
+            waiting += [d for p in paths for d in prod.get(p, []) if d not in waiting and d != t.id]
+            if not waiting and not paths:
                 return sched_reason("blocked_by", "dependencies are done; becomes ready on the next scheduler pass")
             statuses = {d: str(by_id[d].status) if d in by_id else "missing" for d in waiting}
-            dead = dag.blocked_by_rejection(t, by_id)
-            text = "blocked by " + ", ".join(f"{d} ({statuses[d].replace('_', ' ')})" for d in waiting)
+            dead = dag.blocked_by_rejection(t, by_id, self._on_main)
+            text = "blocked by " + ", ".join(f"{d} ({statuses[d].replace('_', ' ')})" for d in waiting
+                                             if d in t.depends_on)
+            if paths:   # T26: waiting for a contract file to reach main, not for its producer to finish
+                text = (text + "; " if any(d in t.depends_on for d in waiting) else "waiting for ") + \
+                    "contract " + ", ".join(f"{p} ({' / '.join(prod.get(p, [])) or 'no producer'}, not on main yet)"
+                                            for p in paths)
+                return sched_reason("blocked_by", text, tasks=waiting, statuses=statuses, rejected=dead,
+                                    contracts=paths)
             if dead:
                 text += "; re-plan or edit its dependencies"
             return sched_reason("blocked_by", text, tasks=waiting, statuses=statuses, rejected=dead)
@@ -1162,6 +1193,8 @@ class Engine:
         try:
             backend = self.backend_for(t)
             cwd = await asyncio.to_thread(self.git.create_worktree, t.id)
+            if t.consumes:   # T26: record which version of each consumed contract this run builds on
+                await asyncio.to_thread(contracts.pin, self, t)
         except Exception as e:
             self._fail(t.id, f"could not start: {e}" if isinstance(e, ValueError) else f"could not create worktree: {e}",
                        actor="system" if isinstance(e, ValueError) else "git")
@@ -1630,6 +1663,8 @@ class Engine:
             await self._main_commit_async([ctxmod.append_decision(self.repo, t, summary)],
                                           f"workgang: decisions from {t.id}")
         if self.git.worktree_exists(task_id):
+            if await contracts.hold(self, task_id, actor):   # T26: contract checks; changed published contract
+                return
             if not await self._review_gate(task_id, actor):
                 return
             await self._merge(task_id, actor)
@@ -1820,12 +1855,15 @@ class Engine:
             "pr_review": ("Your pull request got review feedback. Address it"),
             "push": ("Pushing your branch failed. Check the output below; if it needs the user, call "
                      "report_blocked"),
+            "contract": ("The check of a contract you produce (its `check:` under produces:) failed on your "
+                         "branch. Fix the contract file so the check passes"),
             "acceptance": ("The task's required acceptance checks did not pass on the rebased candidate (a person's "
                            "verdict on a human check, or a command check's run by the gate). Fix what they report; "
                            "only the user can waive a check, so don't try to work around it"),
         }.get(stage, "The project checks failed after rebasing onto main. Fix the failures")
         label = {"review": "Reviewer's comments", "ci": "Failing checks",
-                 "pr_review": "Feedback", "acceptance": "Acceptance checks"}.get(stage, "Output (tail)")
+                 "pr_review": "Feedback", "acceptance": "Acceptance checks",
+                 "contract": "Contract checks"}.get(stage, "Output (tail)")
         msg = (f"Workgang's merge gate failed at stage '{stage}'. {how}, commit, then call complete_task again.\n\n"
                f"{label}:\n```\n{output[-6000:]}\n```")
         tier = self._maybe_escalate(t)
@@ -1974,6 +2012,10 @@ class Engine:
         assert t is not None
         if item.type == InboxType.CHECK:
             await self._check_verdict(t, item, response, actor)
+            self.poke()
+            return
+        if item.type == InboxType.REVIEW and item.payload.get("kind") == contracts.CHANGE_KIND:
+            await contracts.decide(self, t, item, response, actor)
             self.poke()
             return
         if item.type == InboxType.ERROR and str(response.get("action", "")) == "waive":
@@ -2398,7 +2440,7 @@ class Engine:
             d = t.to_dict()
             d["critical_path"] = cp.get(t.id, 0)
             d["unblocks"] = down.get(t.id, 0)
-            d["blocked_by_rejected"] = dag.blocked_by_rejection(t, by_id)
+            d["blocked_by_rejected"] = dag.blocked_by_rejection(t, by_id, self._on_main)
             d["is_running"] = t.id in self.running
             d["live_question"] = t.id in live_tasks
             d["effective_scope"] = self.effective_scope(t)
@@ -2482,6 +2524,7 @@ class Engine:
                 "grants": [g.pattern for g in self.store.grants_for(t) if not g.once and g.scope == "task"],
                 "grant_records": self.list_grants(task_id=task_id),
                 "notes": self.store.notes(task_id=task_id),
+                "contracts": contracts.report(self, t),
                 "queued_mail": self.store.get_setting(f"mail:{task_id}", [])}
 
     def read_review(self, task_id: str, path: str) -> str:

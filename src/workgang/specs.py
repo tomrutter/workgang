@@ -34,10 +34,12 @@ from .models import (  # noqa: F401  (acceptance helpers are re-exported for cal
     check_version,
     normalise_acceptance,
 )
+from .contracts import normalise_consumes, normalise_produces, produces_front_matter, validate_task
 from .scopes import normalise_patterns
 
 # The .workgang/ file format this Workgang writes and understands. Bump it only together with a new
-# migration in upgrade.MIGRATIONS (see docs/compatibility.md). 2: task files may carry ``acceptance:`` (T14).
+# migration in upgrade.MIGRATIONS (see docs/compatibility.md). 2: task files may carry ``acceptance:`` (T14)
+# and ``produces:`` / ``consumes:`` contracts (T26; folded into 2 before it was released).
 SCHEMA_VERSION = 2
 
 FM = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n?(.*)\Z", re.S)
@@ -189,6 +191,10 @@ def write_task(repo: Path, t: Task) -> Path:
             meta[k] = getattr(t, k)
     if t.acceptance:
         meta["acceptance"] = acceptance_front_matter(t.acceptance)
+    if t.produces:
+        meta["produces"] = produces_front_matter(t.produces)
+    if t.consumes:
+        meta["consumes"] = list(t.consumes)
     body = t.body.strip()
     if t.outcome:
         body += f"\n{OUTCOME_HDR}\n{t.outcome.strip()}\n"
@@ -238,6 +244,9 @@ def load_all(repo: Path) -> tuple[list[Goal], list[Plan], list[Task]]:
             deadline = str(meta.get("deadline"))  # kept as written; the scheduler ignores it, sync warns
         try:
             acceptance = normalise_acceptance(meta.get("acceptance"))
+            produces = normalise_produces(meta.get("produces"))
+            consumes = normalise_consumes(meta.get("consumes"))
+            validate_task(produces, acceptance)
         except ValueError as e:
             where = f.relative_to(repo).as_posix() if f.is_relative_to(repo) else str(f)
             raise ValueError(f"{where}: {e}") from None
@@ -251,7 +260,7 @@ def load_all(repo: Path) -> tuple[list[Goal], list[Plan], list[Task]]:
                           scope=normalise_patterns(meta.get("scope")),
                           model=str(meta.get("model") or ""), effort=str(meta.get("effort") or ""),
                           agent=str(meta.get("agent") or ""), deadline=deadline,
-                          acceptance=acceptance))
+                          acceptance=acceptance, produces=produces, consumes=consumes))
     return goals, plans, tasks
 
 
