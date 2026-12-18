@@ -17,7 +17,10 @@ directives (ask, review, permission) end the run; the next run (resume) continue
     fake: mail out.txt         # write the messages received so far to out.txt
     fake: reviewer changes Add a test for x   # what a reviewer session says, in order (default approve)
 
-Each run records the model and effort it was given in ``runner.calls``. ``FakeBackend`` implements the whole
+Each run records the model and effort it was given in ``runner.calls``. ``FakeBackend(capabilities=...)`` (or an
+``[agents.<name>]`` profile with ``type = "fake"`` and a ``capabilities`` table) declares less than the full set, and
+the fake then behaves like such a backend: no resume or summaries (both refuse), messages queued for the next run,
+no cost or context figures, no reviewer role. That is how tests check that the engine degrades as documented. ``FakeBackend`` implements the whole
 agent backend protocol (``protocol.AgentBackend``); ``FakeRunner`` is the same class, with the old
 ``Runner.run`` adapter.
 
@@ -31,46 +34,68 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from ..models import Task
+from ..models import EFFORTS, Task
 from ..questions import format_answers, normalise
 from .host import LegacyRunner
 from .protocol import (PERMISSION_REQUIRED, TOOL_REQUESTED, USER_QUESTION, Capabilities, Host, SessionRef,
-                       SessionSpec, StreamSession, Summary)
+                       SessionSpec, StreamSession, Summary, unsupported)
 
 
 def _git(cwd: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False)
 
 
+# everything the fake can do; takeover_argv opens a plain shell, so no take-over
+FAKE_CAPABILITIES = Capabilities(
+    resume=True, summarise=True, live_messages="tool_boundary", live_questions=True, workgang_tools="native",
+    tool_gating="per_call", transcript="structured", interrupt="kill", usage=frozenset({"cost", "context", "turns"}),
+    budget_enforcement="backend", reviewer=True, takeover=False, efforts=EFFORTS,
+    security_profiles=frozenset({"trusted-local"}), session_identity="at_start", model_selection=True, worktree=True)
+
+
 class FakeBackend(LegacyRunner):
     name = "fake"
 
-    def __init__(self) -> None:
+    def __init__(self, capabilities: Capabilities | None = None, name: str = "") -> None:
         self._cursor: dict[str, int] = {}
         self.calls: list[dict[str, Any]] = []
         self.mail: dict[str, list[str]] = {}
         self.summaries = 0
+        self.caps = capabilities or FAKE_CAPABILITIES
+        if name:
+            self.name = name
 
     def capabilities(self) -> Capabilities:
-        return Capabilities(resume=True, summarise=True, live_messages="tool_boundary")
+        return self.caps
 
     async def start(self, spec: SessionSpec, host: Host) -> StreamSession:
+        if spec.role == "reviewer" and not self.caps.reviewer:
+            raise unsupported(self.name, "the reviewer role", "reviewer")
         return self._session(spec, host, "", spec.message)
 
     async def resume(self, ref: SessionRef, message: str, spec: SessionSpec, host: Host) -> StreamSession:
+        if not self.caps.resume:
+            raise unsupported(self.name, "resuming a session", "resume")
         return self._session(spec, host, ref, message)
 
     def _session(self, spec: SessionSpec, host: Host, ref: str, message: str) -> StreamSession:
         t = spec.task or Task(id=spec.task_id, plan_id="", title=spec.task_id)
         self.calls.append({"task": t.id, "model": spec.model, "effort": spec.effort, "role": spec.role,
                            "message": message})
+        live = self.caps.live_messages != "none"
         if spec.role == "reviewer":
-            return StreamSession(lambda s: self._review(s, t, host), backend=self.name, host=host)
+            return StreamSession(lambda s: self._review(s, t, host), backend=self.name, host=host, live_messages=live)
         sid = ref or f"fake-{t.id}-{t.handoffs}"
         return StreamSession(lambda s: self._work(s, spec, t, host, sid, message), backend=self.name, host=host,
-                             ref=ref, resumed=bool(ref))
+                             ref=ref, resumed=bool(ref), live_messages=live)
+
+    def _cost(self, s: StreamSession, usd: float) -> None:
+        if self.caps.reports_cost:
+            s.add_usage(cost_usd=usd, cost_source="backend")
 
     async def summarise(self, ref: SessionRef, spec: SessionSpec) -> Summary:
+        if not self.caps.summarise:
+            raise unsupported(self.name, "handoff summaries", "summarise")
         self.summaries += 1
         return Summary(f"Fake handoff for {spec.task_id}: earlier work is committed; continue from the next step.",
                        0.001)
@@ -87,7 +112,7 @@ class FakeBackend(LegacyRunner):
 
     async def _review(self, s: StreamSession, t: Task, host: Host) -> None:
         s.started(f"fake-review-{t.id}")
-        s.add_usage(cost_usd=0.001, cost_source="backend")
+        self._cost(s, 0.001)
         lines = [ln.strip()[5:].strip()[8:].strip() for ln in t.body.splitlines()
                  if ln.strip().startswith("fake:") and ln.strip()[5:].strip().startswith("reviewer")]
         key = f"{t.id}:review"
@@ -101,8 +126,10 @@ class FakeBackend(LegacyRunner):
 
     async def _work(self, s: StreamSession, spec: SessionSpec, t: Task, host: Host, sid: str, message: str) -> None:
         cwd = spec.cwd
-        s.started(sid, model=spec.model)
-        s.add_usage(cost_usd=0.001, cost_source="backend")
+        s.started(sid if self.caps.session_identity == "at_start" else "", model=spec.model)
+        if self.caps.session_identity == "at_exit":
+            s.set_ref(sid)       # learnt "at exit": not in `started`, but in the run's result
+        self._cost(s, 0.001)
         lines = [ln.strip()[5:].strip() for ln in t.body.splitlines() if ln.strip().startswith("fake:")
                  and not ln.strip()[5:].strip().startswith("reviewer")]
         if not lines:
@@ -137,8 +164,11 @@ class FakeBackend(LegacyRunner):
                     continue
                 return
             elif verb == "context":
-                s.set_usage(context_tokens=int(rest))
+                if "context" in self.caps.usage:
+                    s.set_usage(context_tokens=int(rest))
             elif verb == "cost":
+                if not self.caps.reports_cost:
+                    continue
                 u = s.add_usage(cost_usd=float(rest))
                 if spec.budget_usd is not None and (u.cost_usd or 0) > spec.budget_usd:
                     s.set_usage(cost_usd=spec.budget_usd)

@@ -6,6 +6,7 @@ The last tests are the "scheduler depends only on the protocol" check: an import
 the task state machine."""
 import ast
 import asyncio
+import dataclasses
 import re
 import sys
 from pathlib import Path
@@ -14,8 +15,11 @@ import pytest
 
 from workgang.config import Config
 from workgang.models import Kind, Task
-from workgang.runner import (AgentBackend, Bridge, BridgeHost, Session, SessionSpec, StreamSession, Timeouts,
-                             drive, make_backend, record)
+from workgang.runner import (AgentBackend, Bridge, BridgeHost, Capabilities, Session, SessionSpec, StreamSession,
+                             Timeouts, UnsupportedOperation, drive, make_backend, profile_backend, record)
+from workgang.runner import capabilities as capmatrix
+from workgang.runner.claude import ClaudeBackend
+from workgang.runner.cli import CliBackend, cli_capabilities
 from workgang.runner.fake import FakeBackend
 from workgang.runner.protocol import EVENTS, TERMINAL
 
@@ -395,6 +399,123 @@ def test_stream_session_emits_one_terminal_event():
         return await collect(StreamSession(producer, backend="t"))
     events, terminal = asyncio.run(go())
     assert [e.event for e in events] == ["started", "failed"] and terminal.payload["message"] == "first"
+
+
+# ---- capability declarations (T40) --------------------------------------------------------------------
+DOCS = Path(__file__).resolve().parents[1] / "docs" / "models-and-agents.md"
+
+
+def test_docs_capability_matrix_matches_the_declarations():
+    block = capmatrix.current(DOCS.read_text(encoding="utf-8"))
+    assert block is not None, "docs/models-and-agents.md lost its capability-matrix markers"
+    assert block == capmatrix.block(), \
+        "the capability matrix is stale: run python -m workgang.runner.capabilities docs/models-and-agents.md"
+    head = block.splitlines()[1]
+    for title in ("Claude", "Codex", "Gemini", "Copilot CLI"):
+        assert f"| {title} |" in head
+    for f in dataclasses.fields(Capabilities):      # every declared capability has a row
+        assert f"| `{f.name}`:" in block
+
+
+def test_reference_declarations():
+    by = {t: b.capabilities() for t, b in capmatrix.reference_backends()}
+    claude, codex, gemini, copilot = by["Claude"], by["Codex"], by["Gemini"], by["Copilot CLI"]
+    assert claude.handoff_summaries and claude.reports_cost and claude.tool_gating == "per_call" and claude.takeover
+    assert codex.resume and not codex.summarise and codex.session_identity == "at_exit"
+    assert not gemini.resume and not copilot.resume and gemini.session_identity == "none"
+    for cli in (codex, gemini, copilot):
+        assert cli.live_messages == "none" and not cli.live_questions and cli.workgang_tools == "markers"
+        assert not cli.reports_cost and cli.budget_enforcement == "none" and cli.efforts == () and cli.reviewer
+    assert cli_capabilities({"preset": "claude"}).efforts == claude.efforts    # effort_args: takes effort
+
+
+def test_claude_with_local_models_reports_no_cost():
+    cfg = Config({"claude": {"auth": "local", "model": "qwen3-coder"}})
+    caps = ClaudeBackend(cfg).capabilities()
+    assert not caps.reports_cost and caps.budget_enforcement == "none" and "context" in caps.usage
+
+
+def test_capabilities_validate():
+    with pytest.raises(ValueError):
+        Capabilities(live_messages="sometimes")
+    with pytest.raises(ValueError):
+        Capabilities(usage=frozenset({"vibes"}))
+    with pytest.raises(ValueError, match="unknown capability"):
+        Capabilities.from_dict({"teleport": True})
+    caps = Capabilities.from_dict({"resume": False, "usage": ["turns"]})
+    assert not caps.resume and caps.usage == frozenset({"turns"}) and not caps.handoff_summaries
+    assert caps.as_dict()["usage"] == ["turns"]
+
+
+def test_cli_profile_can_declare_less_but_not_more():
+    caps = CliBackend({"preset": "codex", "capabilities": {"resume": False, "reviewer": False}}).capabilities()
+    assert not caps.resume and not caps.reviewer
+    for claim in ({"live_messages": "tool_boundary"}, {"summarise": True}, {"tool_gating": "per_call"}):
+        with pytest.raises(ValueError, match="can't declare"):
+            CliBackend({"preset": "codex", "capabilities": claim})
+    with pytest.raises(ValueError, match="can't declare resume"):
+        CliBackend({"preset": "gemini", "capabilities": {"resume": True}})
+
+
+LIMITED = Capabilities(resume=False, summarise=False, live_messages="none", live_questions=False,
+                       usage=frozenset({"turns"}), budget_enforcement="none", reviewer=False, takeover=False,
+                       efforts=(), session_identity="none", model_selection=False)
+
+
+def test_limited_fake_backend_refuses_what_it_does_not_declare(tmp_path):
+    backend = FakeBackend(LIMITED)
+    assert backend.capabilities() is LIMITED
+
+    async def go():
+        host = make_host(tmp_path)
+        with pytest.raises(UnsupportedOperation, match="capability `resume`"):
+            await backend.resume("x", "go", spec_for(tmp_path), host)
+        with pytest.raises(UnsupportedOperation, match="capability `summarise`"):
+            await backend.summarise("x", spec_for(tmp_path))
+        with pytest.raises(UnsupportedOperation, match="capability `reviewer`"):
+            await backend.start(spec_for(tmp_path, role="reviewer"), host)
+        session = await backend.start(spec_for(tmp_path, body="fake: sleep 0.05"), host)
+        assert session.send_message("hello") == "queued"          # live_messages = none
+        events, _ = await collect(session)
+        check_order(events)
+        started = next(e for e in events if e.event == "started")
+        assert started.payload["ref"] == ""                       # session_identity = none
+        assert session.usage().cost_usd is None and session.usage().cost_source == "none"
+
+    asyncio.run(go())
+
+
+def test_cli_backend_refuses_resume_and_summaries_clearly(tmp_path):
+    backend = CliBackend({"preset": "gemini"}, "gemini")
+
+    async def go():
+        with pytest.raises(UnsupportedOperation, match="gemini.*resume"):
+            await backend.resume("x", "go", spec_for(tmp_path), make_host(tmp_path))
+        with pytest.raises(UnsupportedOperation, match="summarise"):
+            await backend.summarise("x", spec_for(tmp_path))
+
+    asyncio.run(go())
+
+
+def test_fake_profile_declares_capabilities():
+    backend = profile_backend("lite", {"type": "fake", "capabilities": {"live_messages": "none", "efforts": []}})
+    assert backend.name == "lite"
+    caps = backend.capabilities()
+    assert caps.live_messages == "none" and caps.efforts == () and caps.resume
+
+
+def test_host_without_live_questions_parks_at_once(tmp_path):
+    from workgang import permissions
+    bridge, asked = Bridge(), []
+
+    async def ask(qs, context, source):
+        asked.append(source)
+        return {"q1": "yes"}
+
+    host = BridgeHost(bridge, check=lambda t, a: permissions.check(t, a, [], tmp_path, [], []), cwd=tmp_path,
+                      ask=ask, live=False)
+    assert asyncio.run(host.ask([{"question": "Which?"}], "", "ask_user")) is None
+    assert asked == [] and bridge.questions and host.outcome() == "question"
 
 
 # ---- the scheduler and the task state machine depend only on the protocol -----------------------------

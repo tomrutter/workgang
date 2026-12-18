@@ -16,6 +16,9 @@ The rules, by id (see :data:`RULES`):
 - ``external.signal`` (error): an external task does not say how anyone knows it is complete.
 - ``external.owner`` (warning): an external task names no owner, so it defaults to whoever answers the inbox.
 - ``size.estimate`` / ``size.scope`` (warning): a large estimate, or a broad write scope.
+- ``contract.producer`` / ``contract.producers`` / ``contract.scope`` / ``contract.self`` (error): a consumed path
+  no task produces, a path with several producers, a produced path outside the producer's write scope, a task
+  consuming its own contract (decision T25; see :mod:`workgang.contracts`).
 
 Fields that have no front-matter key yet are read from lines in the task body, so they survive every
 round trip through the task files without a schema change: ``Scope reason: ...``, ``Owner: ...`` and
@@ -33,7 +36,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import dag, scopes
+from . import contracts, dag, scopes
 from .models import TERMINAL, Kind, Task, acceptance_warnings
 
 ERROR = "error"
@@ -239,6 +242,11 @@ def rule_size(ctx: Context) -> Iterable[Finding]:
                           f"{lim.max_scope_patterns})", t.id, hint="split it, or group the paths under fewer patterns")
 
 
+def rule_contracts(ctx: Context) -> Iterable[Finding]:
+    for rule, tid, related, message, hint in contracts.lint(ctx.subjects, ctx.everything, ctx.scope_of):
+        yield Finding(rule, ERROR, message, tid, related, hint)
+
+
 # Rule id -> what it checks. Ordered as reported.
 RULES: dict[str, str] = {
     "deps.unknown": "every dependency exists",
@@ -252,8 +260,13 @@ RULES: dict[str, str] = {
     "external.owner": "external tasks name an owner",
     "size.estimate": "estimates are not large",
     "size.scope": "write scopes are not broad",
+    "contract.producer": "every consumed contract has a producer",
+    "contract.producers": "every contract has exactly one producer",
+    "contract.scope": "produced contracts are inside the producer's write scope",
+    "contract.self": "no task consumes its own contract",
 }
-CHECKS: list[Rule] = [rule_deps, rule_acceptance, rule_scope, rule_overlap, rule_external, rule_size]
+CHECKS: list[Rule] = [rule_deps, rule_acceptance, rule_scope, rule_overlap, rule_external, rule_size,
+                      rule_contracts]
 
 
 def lint(subjects: Sequence[Task], context: Sequence[Task] = (), plan_scopes: dict[str, list[str]] | None = None,

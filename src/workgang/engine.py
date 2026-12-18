@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import context as ctxmod
-from . import auth, dag, evidence, faults, ledger, merge, permissions, planlint, redact, scopes, specs
+from . import auth, contracts, dag, evidence, faults, ledger, merge, permissions, planlint, redact, scopes, specs
 from .config import DEFAULT_TOML, Config
 from .gitops import Git, GitError
 from .models import (ACTIVE, HUMAN_KINDS, TERMINAL, Goal, InboxType, Kind, Mode, Plan, Status, Task)
@@ -18,7 +18,7 @@ from .questions import answer_of, format_answers
 from .github import GitHubCli, GitHubError
 from .models import EFFORTS
 from .notify import Notifier
-from .runner import (AgentBackend, Bridge, BridgeHost, Session, SessionEvent, SessionSpec, Timeouts,
+from .runner import (AgentBackend, Bridge, BridgeHost, Capabilities, Session, SessionEvent, SessionSpec, Timeouts,
                      default_backend_name, drive, make_backend, profile_backend, record, to_result)
 from .store import CANCEL_TAKEOVER, CANCEL_USER, Store
 
@@ -53,6 +53,7 @@ REASON_RULES: dict[str, str] = {
     "paused": "Paused",                        # the scheduler is in paused mode
     "usage_limit": "Usage limit",              # waiting out a provider usage limit
     "auth": "Sign-in problem",                 # the runner has no usable credentials / model
+    "backend_unsupported": "Agent can't run",  # the task's agent lacks a capability this mode needs (T40)
     "not_on_main": "Checkout off main",        # the primary checkout is not on the main branch
     "taken_over": "Taken over",                # the user is driving the task in a terminal
     "merging": "Merging",                      # in the merge gate
@@ -144,9 +145,12 @@ class Engine:
         self._status_dirty = True
         self._loop_task: asyncio.Task[Any] | None = None
         self.live_waits: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._on_main: dict[str, str] = {}            # consumed contract paths on main -> blob (last refresh, T26)
         self.sessions: dict[str, Session] = {}        # running backend sessions, by task id
         self._backends: dict[str, AgentBackend] = {}  # per [agents.<name>] profile
         self._stop_by: dict[str, str] = {}            # why a run is being stopped: user | takeover
+        if self.config.get("gate.reviewer") or self.config.get("gate.reviewer_agent"):
+            self.reviewer_backend()                   # T38 decision 4: refuse a reviewer that can't review
         self.github: Any = None                       # GitHubCli, created on first use (tests inject a fake)
         self._last_pr_poll = 0.0
         self.notifier = Notifier(lambda: self.config, self._task_title,
@@ -206,7 +210,7 @@ class Engine:
             else:
                 changes = {k: getattr(t, k) for k in ("title", "body", "depends_on", "priority", "estimate", "kind",
                                                       "scope", "model", "effort", "agent", "deadline",
-                                                      "acceptance")
+                                                      "acceptance", "produces", "consumes")
                            if getattr(cur, k) != getattr(t, k)}
                 if changes:
                     self.store.update_task(t.id, **changes)
@@ -217,6 +221,9 @@ class Engine:
             dag.validate(self.store.tasks())
         except ValueError as e:
             self.warnings.append(f"task graph problem: {e}")
+        everything = self.store.tasks()
+        for _rule, tid, _rel, msg, _hint in contracts.lint(everything, everything, self.effective_scope):
+            self.warnings.append(f"task {tid}: {msg}")
 
     def recover(self) -> None:
         """Reconcile tasks left mid-flight by a previous process. Open merge operations come first: each is checked
@@ -442,12 +449,42 @@ class Engine:
 
     def backend_for(self, task: Task) -> AgentBackend:
         """The task's agent backend: its ``agent:`` profile's, else the default one."""
-        prof = self.agent_profile(task)
-        if not prof:
+        return self._agent_backend(task.agent)
+
+    def _agent_backend(self, agent: str) -> AgentBackend:
+        if not agent:
             return self.runner
-        if task.agent not in self._backends:
-            self._backends[task.agent] = profile_backend(task.agent, prof, self.config) or self.runner
-        return self._backends[task.agent]
+        if agent not in self._backends:
+            prof = (self.config.get("agents") or {}).get(agent)
+            if not isinstance(prof, dict):
+                raise ValueError(f"unknown agent '{agent}' (define it under [agents.{agent}] in config.toml)")
+            self._backends[agent] = profile_backend(agent, dict(prof), self.config) or self.runner
+        return self._backends[agent]
+
+    def capabilities_for(self, task: Task | str) -> Capabilities | None:
+        """The capabilities (T40) of a task's backend, or of an agent by name; None when the agent is unknown
+        (starting it fails clearly)."""
+        try:
+            return self._agent_backend(task if isinstance(task, str) else task.agent).capabilities()
+        except ValueError:
+            return None
+
+    def reviewer_backend(self) -> AgentBackend:
+        """The backend that reviews diffs: ``gate.reviewer_agent`` (an ``[agents.<name>]`` profile or a backend
+        name), else the default backend (T38 decision 4). Raises ValueError if it lacks the ``reviewer``
+        capability."""
+        name = str(self.config.get("gate.reviewer_agent") or "").strip()
+        if not name or name == default_backend_name(self.config):
+            backend = self.runner
+        elif isinstance((self.config.get("agents") or {}).get(name), dict):
+            backend = self._agent_backend(name)
+        else:
+            backend = self._backends.get(name) or make_backend(name, self.config)
+            self._backends[name] = backend
+        if not backend.capabilities().reviewer:
+            raise ValueError(f"gate.reviewer_agent: agent '{name or default_backend_name(self.config)}' can't "
+                             "review (it lacks the reviewer capability); pick another agent")
+        return backend
 
     def model_for(self, task: Task) -> tuple[str, str]:
         """(model, effort) for the task's next session: the task's own, else its agent profile's, else the
@@ -595,24 +632,39 @@ class Engine:
     def _new_task(self, plan_id: str, title: str, kind: Kind | str, body: str = "",
                   depends_on: list[str] | None = None, estimate: float = 1.0, priority: int = 0,
                   status: Status = Status.BLOCKED, scope: list[str] | None = None, model: str = "",
-                  effort: str = "", agent: str = "", deadline: Any = "", acceptance: Any = None) -> Task:
+                  effort: str = "", agent: str = "", deadline: Any = "", acceptance: Any = None,
+                  produces: Any = None, consumes: Any = None) -> Task:
         _check_model_fields({"effort": effort, "agent": agent}, self.config)
+        self._check_effort(agent.strip(), effort.strip())
         deadline = specs.normalise_deadline(deadline)
         t = Task(id=self.store.next_id("T"), plan_id=plan_id, title=title, kind=Kind(kind), status=status,
                  body=body, depends_on=list(depends_on or []), estimate=estimate, priority=priority,
                  scope=scopes.normalise_patterns(scope), model=model.strip(), effort=effort.strip(),
-                 agent=agent.strip(), deadline=deadline, acceptance=specs.normalise_acceptance(acceptance))
+                 agent=agent.strip(), deadline=deadline, acceptance=specs.normalise_acceptance(acceptance),
+                 produces=contracts.normalise_produces(produces), consumes=contracts.normalise_consumes(consumes))
+        contracts.validate_task(t.produces, t.acceptance)
         dag.validate([*self.store.tasks(), t])
         return self.store.insert_task(t)
+
+    def _check_effort(self, agent: str, effort: str) -> None:
+        """Refuse an effort the task's backend doesn't accept (capability ``efforts``; T40)."""
+        if not effort:
+            return
+        caps = self.capabilities_for(agent)
+        if caps is not None and effort not in caps.efforts:
+            who = f"agent '{agent or default_backend_name(self.config)}'"
+            raise ValueError(f"{who} ignores effort" if not caps.efforts
+                             else f"{who} accepts effort {', '.join(caps.efforts)}")
 
     def create_task(self, plan_id: str, title: str, kind: Kind | str, body: str = "",
                     depends_on: list[str] | None = None, estimate: float = 1.0, priority: int = 0,
                     scope: list[str] | None = None, model: str = "", effort: str = "", agent: str = "",
-                    deadline: Any = "", acceptance: Any = None) -> Task:
+                    deadline: Any = "", acceptance: Any = None, produces: Any = None, consumes: Any = None) -> Task:
         if self.store.plan(plan_id) is None:
             raise ValueError(f"unknown plan {plan_id}")
         t = self._new_task(plan_id, title, kind, body, depends_on, estimate, priority, scope=scope, model=model,
-                           effort=effort, agent=agent, deadline=deadline, acceptance=acceptance)
+                           effort=effort, agent=agent, deadline=deadline, acceptance=acceptance,
+                           produces=produces, consumes=consumes)
         self._commit_main([specs.write_task(self.repo, t)], f"workgang: add task {t.id} {title}")
         self.poke()
         return t
@@ -620,8 +672,14 @@ class Engine:
     def edit_task(self, task_id: str, **fields: Any) -> Task:
         allowed = {k: v for k, v in fields.items()
                    if k in ("title", "body", "depends_on", "estimate", "priority", "kind", "scope", "model",
-                            "effort", "agent", "deadline", "acceptance")}
+                            "effort", "agent", "deadline", "acceptance", "produces", "consumes")}
         _check_model_fields(allowed, self.config)
+        if str(allowed.get("effort") or "").strip() and (cur := self.store.task(task_id)) is not None:
+            self._check_effort(str(allowed.get("agent", cur.agent) or "").strip(), str(allowed["effort"]).strip())
+        if "produces" in allowed:
+            allowed["produces"] = contracts.normalise_produces(allowed["produces"])
+        if "consumes" in allowed:
+            allowed["consumes"] = contracts.normalise_consumes(allowed["consumes"])
         if "acceptance" in allowed:
             allowed["acceptance"] = specs.normalise_acceptance(allowed["acceptance"])
         if "deadline" in allowed:
@@ -631,9 +689,11 @@ class Engine:
         t = self.store.task(task_id)
         if t is None:
             raise KeyError(task_id)
-        if "depends_on" in allowed:
-            trial = [x if x.id != task_id else Task(**{**x.__dict__, "depends_on": allowed["depends_on"]})
-                     for x in self.store.tasks()]
+        if "produces" in allowed or "acceptance" in allowed:
+            contracts.validate_task(allowed.get("produces", t.produces), allowed.get("acceptance", t.acceptance))
+        if {"depends_on", "produces", "consumes"} & set(allowed):
+            graph = {k: allowed[k] for k in ("depends_on", "produces", "consumes") if k in allowed}
+            trial = [x if x.id != task_id else Task(**{**x.__dict__, **graph}) for x in self.store.tasks()]
             dag.validate(trial)
         t = self.store.update_task(task_id, **allowed)
         self._commit_main([specs.write_task(self.repo, t)], f"workgang: edit task {t.id}")
@@ -647,6 +707,11 @@ class Engine:
         self.poke()
         return t
 
+    async def publish_contract(self, task_id: str, paths: list[str] | None = None,
+                               actor: str = "agent") -> dict[str, Any]:
+        """Land a task's produced contract files on main before the task finishes (decision T25)."""
+        return await contracts.publish(self, task_id, paths, actor)
+
     # ==== scheduling ===========================================================================
     def poke(self) -> None:
         self.wake.set()
@@ -658,12 +723,14 @@ class Engine:
     def refresh(self) -> None:
         tasks = self.store.tasks()
         by_id = {t.id: t for t in tasks}
+        self._on_main = contracts.on_main(self, tasks)   # T26: a consumed contract is ready once it is on main
         for t in tasks:
             if t.taken_over:
                 continue
-            ok = dag.deps_satisfied(t, by_id)
+            ok = dag.deps_satisfied(t, by_id, self._on_main)
             if t.status == Status.BLOCKED and ok:
-                self.store.set_status(t.id, Status.READY, actor="scheduler", reason="all dependencies are done")
+                self.store.set_status(t.id, Status.READY, actor="scheduler", reason="all dependencies are done"
+                                      + ("; the contracts it consumes are ready" if t.consumes else ""))
             elif t.status == Status.READY and not ok:
                 self.store.set_status(t.id, Status.BLOCKED, actor="scheduler",
                                       reason="a dependency is no longer done")
@@ -759,11 +826,21 @@ class Engine:
             return sched_reason("draft", "proposed by a planner; waiting for the plan review")
         if t.status == Status.BLOCKED:
             waiting = [d for d in t.depends_on if d not in by_id or by_id[d].status != Status.DONE]
-            if not waiting:
+            paths = contracts.waiting(t, by_id, self._on_main)
+            prod = contracts.producers(by_id.values()) if paths else {}
+            waiting += [d for p in paths for d in prod.get(p, []) if d not in waiting and d != t.id]
+            if not waiting and not paths:
                 return sched_reason("blocked_by", "dependencies are done; becomes ready on the next scheduler pass")
             statuses = {d: str(by_id[d].status) if d in by_id else "missing" for d in waiting}
-            dead = dag.blocked_by_rejection(t, by_id)
-            text = "blocked by " + ", ".join(f"{d} ({statuses[d].replace('_', ' ')})" for d in waiting)
+            dead = dag.blocked_by_rejection(t, by_id, self._on_main)
+            text = "blocked by " + ", ".join(f"{d} ({statuses[d].replace('_', ' ')})" for d in waiting
+                                             if d in t.depends_on)
+            if paths:   # T26: waiting for a contract file to reach main, not for its producer to finish
+                text = (text + "; " if any(d in t.depends_on for d in waiting) else "waiting for ") + \
+                    "contract " + ", ".join(f"{p} ({' / '.join(prod.get(p, [])) or 'no producer'}, not on main yet)"
+                                            for p in paths)
+                return sched_reason("blocked_by", text, tasks=waiting, statuses=statuses, rejected=dead,
+                                    contracts=paths)
             if dead:
                 text += "; re-plan or edit its dependencies"
             return sched_reason("blocked_by", text, tasks=waiting, statuses=statuses, rejected=dead)
@@ -843,6 +920,13 @@ class Engine:
             if budget is not None and budget < 0.01:
                 return sched_reason("budget_reached", "no spending budget left for its next session",
                                     budget_usd=budget, queue_position=pos)
+            caps = self.capabilities_for(t)
+            if mode == Mode.UNATTENDED and budget is not None and caps is not None and not caps.reports_cost:
+                agent = t.agent or default_backend_name(self.config)
+                return sched_reason(   # T38 decision 3: spending no cap can see
+                    "backend_unsupported", f"agent '{agent}' reports no cost and a dollar cap is set; unattended "
+                    "mode doesn't start it (remove the cap or run it attended)", capability="usage.cost",
+                    agent=agent, queue_position=pos)
             mine = self.effective_scope(t)
             clash = [i for i, other in busy if mine and other and scopes.overlap(mine, other)] if avoid else []
             if clash:
@@ -1090,7 +1174,8 @@ class Engine:
         if after and t.fix_attempts >= after and t.fix_attempts > last:
             return f"fix attempt {t.fix_attempts}"
         limit = int(self.config.get("context.handoff_context_tokens", 0) or 0)
-        if limit and t.context_tokens >= limit:
+        caps = self.capabilities_for(t)
+        if limit and t.context_tokens >= limit and (caps is None or "context" in caps.usage):
             return f"context reached {t.context_tokens:,} tokens"
         return None
 
@@ -1108,11 +1193,15 @@ class Engine:
         try:
             backend = self.backend_for(t)
             cwd = await asyncio.to_thread(self.git.create_worktree, t.id)
+            if t.consumes:   # T26: record which version of each consumed contract this run builds on
+                await asyncio.to_thread(contracts.pin, self, t)
         except Exception as e:
             self._fail(t.id, f"could not start: {e}" if isinstance(e, ValueError) else f"could not create worktree: {e}",
                        actor="system" if isinstance(e, ValueError) else "git")
             return
-        can_resume = backend.capabilities().resume
+        caps = backend.capabilities()
+        can_resume = caps.resume
+        self._warn_unknown_cost(t, caps)
         if reason and can_resume:
             self.running[t.id] = self._track(asyncio.create_task(self._handoff_then_run(t.id, cwd, pending, reason),
                                                                  name=f"handoff-{t.id}"))
@@ -1127,6 +1216,19 @@ class Engine:
                                       "effort": effort, "agent": t.agent}, task_id=t.id)
         self.running[t.id] = self._track(asyncio.create_task(self._run(t.id, cwd, message), name=f"run-{t.id}"))
 
+    def _warn_unknown_cost(self, t: Task, caps: Capabilities) -> None:
+        """T38 decision 3, attended side: say once per agent that dollar caps can't see what it spends."""
+        if caps.reports_cost or self.budget_for(t) is None:
+            return
+        agent = t.agent or default_backend_name(self.config)
+        key = f"unknown_cost_warned:{agent}"
+        if self.store.get_setting(key, False):
+            return
+        self.store.set_setting(key, True)
+        self.store.emit("warning", {"text": f"agent '{agent}' reports no cost: its runs are recorded as unknown "
+                                            "spending and dollar caps can't stop them", "agent": agent},
+                        task_id=t.id)
+
     def _track(self, task: asyncio.Task[Any]) -> asyncio.Task[Any]:
         self.inflight.add(task)
         task.add_done_callback(self.inflight.discard)
@@ -1138,22 +1240,26 @@ class Engine:
         assert t is not None
         self.store.emit("handoff", {"state": "start", "reason": reason, "old_session": t.session_id,
                                     "context_tokens": t.context_tokens}, task_id=task_id)
-        spec = self._spec(t, cwd, "", role="handoff")
-        run_id = self.store.start_run(task_id, t.session_id, str(self.mode), "handoff", spec.budget_usd, handoff=True)
-        spec.run_id = run_id
-        try:
-            got = await self.backend_for(t).summarise(t.session_id or "", spec)
-            summary, cost = got.text.strip(), float(got.cost_usd or 0.0)
-            self.store.add_spend(task_id, cost)
-            self.store.end_run(run_id, cost_usd=cost, result="handoff")
-        except asyncio.CancelledError:
-            self.store.end_run(run_id, result="cancelled")
-            self.running.pop(task_id, None)
-            raise
-        except Exception as e:
-            summary = ""
-            self.store.end_run(run_id, result="error")
-            self.store.emit("warning", {"text": f"handoff summary failed: {e}"}, task_id=task_id)
+        summary = ""
+        backend = self.backend_for(t)
+        if backend.capabilities().handoff_summaries:   # T40: else no summary run, straight to the git log below
+            spec = self._spec(t, cwd, "", role="handoff")
+            run_id = self.store.start_run(task_id, t.session_id, str(self.mode), "handoff", spec.budget_usd,
+                                          handoff=True)
+            spec.run_id = run_id
+            try:
+                got = await backend.summarise(t.session_id or "", spec)
+                summary, cost = got.text.strip(), float(got.cost_usd or 0.0)
+                self.store.add_spend(task_id, cost)
+                self.store.end_run(run_id, cost_usd=cost, result="handoff")
+            except asyncio.CancelledError:
+                self.store.end_run(run_id, result="cancelled")
+                self.running.pop(task_id, None)
+                raise
+            except Exception as e:
+                summary = ""
+                self.store.end_run(run_id, result="error")
+                self.store.emit("warning", {"text": f"handoff summary failed: {e}"}, task_id=task_id)
         if not summary:
             log_ = await asyncio.to_thread(self.git.run, "log", "--oneline", f"{self.git.main}..HEAD", cwd=cwd, check=False)
             summary = ("The previous session couldn't write a handoff. Its commits on this branch:\n\n"
@@ -1170,6 +1276,10 @@ class Engine:
         model, effort = self.model_for(task)
         if role == "reviewer":
             model = str(self.config.get("gate.reviewer_model") or "") or model
+        caps = self.capabilities_for(task)
+        if caps is not None:      # T40: never pass a backend a value it can't use
+            model = model if caps.model_selection else ""
+            effort = effort if effort in caps.efforts else ""
         return SessionSpec(task_id=task.id, cwd=cwd, message=message, role=role, model=model, effort=effort,
                            budget_usd=self.budget_for(task), write_scope=self.effective_scope(task),
                            scope_always=self.scope_always(), allow=self.allow_for(task),
@@ -1189,7 +1299,9 @@ class Engine:
             return self.authorize(task_id, tool, args, cwd=spec.cwd, allow=spec.allow, write_scope=spec.write_scope,
                                   always=spec.scope_always)
 
-        return BridgeHost(bridge, check=check, cwd=spec.cwd, ask=ask_live, role=spec.role)
+        caps = self.capabilities_for(task)
+        return BridgeHost(bridge, check=check, cwd=spec.cwd, ask=ask_live, role=spec.role,
+                          live=caps is None or caps.live_questions)
 
     async def _drive(self, task_id: str, session: Session, spec: SessionSpec, *, track_session: bool = True):
         """Run a session to its terminal event under the engine's watchdog, recording every event (T38
@@ -1551,6 +1663,8 @@ class Engine:
             await self._main_commit_async([ctxmod.append_decision(self.repo, t, summary)],
                                           f"workgang: decisions from {t.id}")
         if self.git.worktree_exists(task_id):
+            if await contracts.hold(self, task_id, actor):   # T26: contract checks; changed published contract
+                return
             if not await self._review_gate(task_id, actor):
                 return
             await self._merge(task_id, actor)
@@ -1591,7 +1705,7 @@ class Engine:
             self.running[task_id] = me    # the reviewer occupies the task's slot
         session: Session | None = None
         try:
-            session = await self.runner.start(spec, host)
+            session = await self.reviewer_backend().start(spec, host)
             terminal = await self._drive(task_id, session, spec, track_session=False)
             result = to_result(terminal, session.usage(), None)
         except asyncio.CancelledError:
@@ -1741,12 +1855,15 @@ class Engine:
             "pr_review": ("Your pull request got review feedback. Address it"),
             "push": ("Pushing your branch failed. Check the output below; if it needs the user, call "
                      "report_blocked"),
+            "contract": ("The check of a contract you produce (its `check:` under produces:) failed on your "
+                         "branch. Fix the contract file so the check passes"),
             "acceptance": ("The task's required acceptance checks did not pass on the rebased candidate (a person's "
                            "verdict on a human check, or a command check's run by the gate). Fix what they report; "
                            "only the user can waive a check, so don't try to work around it"),
         }.get(stage, "The project checks failed after rebasing onto main. Fix the failures")
         label = {"review": "Reviewer's comments", "ci": "Failing checks",
-                 "pr_review": "Feedback", "acceptance": "Acceptance checks"}.get(stage, "Output (tail)")
+                 "pr_review": "Feedback", "acceptance": "Acceptance checks",
+                 "contract": "Contract checks"}.get(stage, "Output (tail)")
         msg = (f"Workgang's merge gate failed at stage '{stage}'. {how}, commit, then call complete_task again.\n\n"
                f"{label}:\n```\n{output[-6000:]}\n```")
         tier = self._maybe_escalate(t)
@@ -1895,6 +2012,10 @@ class Engine:
         assert t is not None
         if item.type == InboxType.CHECK:
             await self._check_verdict(t, item, response, actor)
+            self.poke()
+            return
+        if item.type == InboxType.REVIEW and item.payload.get("kind") == contracts.CHANGE_KIND:
+            await contracts.decide(self, t, item, response, actor)
             self.poke()
             return
         if item.type == InboxType.ERROR and str(response.get("action", "")) == "waive":
@@ -2319,7 +2440,7 @@ class Engine:
             d = t.to_dict()
             d["critical_path"] = cp.get(t.id, 0)
             d["unblocks"] = down.get(t.id, 0)
-            d["blocked_by_rejected"] = dag.blocked_by_rejection(t, by_id)
+            d["blocked_by_rejected"] = dag.blocked_by_rejection(t, by_id, self._on_main)
             d["is_running"] = t.id in self.running
             d["live_question"] = t.id in live_tasks
             d["effective_scope"] = self.effective_scope(t)
@@ -2403,6 +2524,7 @@ class Engine:
                 "grants": [g.pattern for g in self.store.grants_for(t) if not g.once and g.scope == "task"],
                 "grant_records": self.list_grants(task_id=task_id),
                 "notes": self.store.notes(task_id=task_id),
+                "contracts": contracts.report(self, t),
                 "queued_mail": self.store.get_setting(f"mail:{task_id}", [])}
 
     def read_review(self, task_id: str, path: str) -> str:

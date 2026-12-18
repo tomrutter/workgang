@@ -17,12 +17,14 @@ Check = Callable[[str, dict[str, Any]], "tuple[bool, str]"]
 
 class BridgeHost:
     """A ``Host`` over a ``Bridge``. ``check`` is Workgang's permission decision for a tool call (the engine's
-    ``authorize``, with the T31 grants), ``ask`` the live-question window (the engine's ``_ask_live``)."""
+    ``authorize``, with the T31 grants), ``ask`` the live-question window (the engine's ``_ask_live``). With
+    ``live = False`` (a backend without the ``live_questions`` capability) questions are parked at once."""
 
-    def __init__(self, bridge: Bridge, *, check: Check, cwd: Path, ask: AskLive = _never, role: str = "task"):
+    def __init__(self, bridge: Bridge, *, check: Check, cwd: Path, ask: AskLive = _never, role: str = "task",
+                 live: bool = True):
         self.bridge = bridge
         self._check = check
-        self._ask = ask
+        self._ask = ask if live else _never
         self.cwd = cwd
         self.role = role
 

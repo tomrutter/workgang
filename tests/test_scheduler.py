@@ -424,6 +424,7 @@ def test_lifecycle_states(engine):
 def test_every_rule_is_covered():
     covered = {"starting", "blocked_by", "scope_overlap", "concurrency_limit", "needs_human", "waiting_external",
                "draft", "mode_kind", "cap_reached", "reserved_slot", "budget_reached", "paused", "usage_limit", "auth",
+               "backend_unsupported",
                "not_on_main", "taken_over", "merging", "pr_open", "error", "finished"}
     assert covered == set(REASON_RULES)
 

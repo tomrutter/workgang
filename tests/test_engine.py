@@ -1678,3 +1678,212 @@ def test_cli_agent_messages_wait_for_the_next_run(engine, repo):
         return got
     assert run(go()) == "queued"
     assert any("use tabs" in m for m in engine.store.get_setting(f"mail:{t.id}", []))
+
+
+# ---- backend capabilities (T40): the engine degrades as documented --------------------------------
+def _caps(**kw):
+    from workgang.runner import Capabilities
+    from workgang.runner.fake import FAKE_CAPABILITIES
+    return Capabilities.from_dict(kw, FAKE_CAPABILITIES)
+
+
+def test_backend_without_resume_live_questions_or_model_degrades(engine, monkeypatch):
+    from workgang.runner.fake import FakeBackend
+    engine.runner = FakeBackend(_caps(resume=False, summarise=False, live_messages="none", live_questions=False,
+                                      model_selection=False, efforts=[]))
+    engine.config.data.setdefault("models", {})["efforts"] = {"grill": "high"}
+
+    async def no_live_window(*a, **kw):
+        raise AssertionError("a backend without live questions got a live window")
+
+    monkeypatch.setattr(engine, "_ask_live", no_live_window)
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Pick a database", "grill", "fake: ask Which database?", model="haiku")
+
+    async def go():
+        await engine.wait_idle()
+        assert engine.store.task(t.id).status == Status.NEEDS_INPUT
+        (item,) = engine.store.inbox()
+        assert item.type == InboxType.QUESTION and not item.payload.get("live")
+        assert engine.send_message(t.id, "use the cheap one") is not None   # not running: kept for the next run
+        await engine.respond(item.id, {"answers": {"q1": "SQLite"}})
+        await engine.wait_idle()
+
+    run(go())
+    assert engine.store.task(t.id).status == Status.DONE
+    calls = [c for c in engine.runner.calls if c["task"] == t.id]
+    assert len(calls) == 2
+    assert all(c["model"] == "" and c["effort"] == "" for c in calls)   # no model selection, effort ignored
+    # no resume: the second run is a fresh start with the full briefing plus what happened since
+    assert "Pick a database" in calls[1]["message"] and "SQLite" in calls[1]["message"]
+    starts = [e["data"] for e in engine.store.events(t.id) if e["type"] == "run_start"]
+    assert [s["resume"] for s in starts] == [False, False]
+
+
+def test_message_to_a_running_backend_without_live_messages_waits_for_the_next_run(engine):
+    import asyncio
+
+    from workgang.runner.fake import FakeBackend
+    engine.runner = FakeBackend(_caps(live_messages="none"))
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Slow", "build", "fake: sleep 0.3\nfake: ask Go on?\nfake: mail got.txt")
+
+    async def go():
+        await engine.tick()
+        while engine.sessions.get(t.id) is None:
+            await asyncio.sleep(0.01)
+        engine.send_message(t.id, "please also update the docs")
+        await engine.wait_idle()
+        assert engine.runner.mail.get(t.id) is None                # never delivered live
+        (item,) = engine.store.inbox()
+        await engine.respond(item.id, {"answers": {"q1": "yes"}})
+        await engine.wait_idle()
+
+    run(go())
+    assert engine.store.task(t.id).status == Status.DONE
+    resumed = [c for c in engine.runner.calls if c["task"] == t.id][-1]
+    assert "please also update the docs" in resumed["message"]
+
+
+def test_handoff_without_summaries_uses_the_git_log_without_a_run(engine):
+    from workgang.runner.fake import FakeBackend
+    engine.runner = FakeBackend(_caps(summarise=False))
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Big", "build", "fake: context 200000\nfake: ask Which way?")
+
+    async def go():
+        await engine.wait_idle()
+        (item,) = engine.store.inbox()
+        await engine.respond(item.id, {"answers": {"q1": "left"}})
+        await engine.wait_idle()
+
+    run(go())
+    task = engine.store.task(t.id)
+    assert task.status == Status.DONE and task.handoffs == 1
+    assert engine.runner.summaries == 0
+    assert not [r for r in engine.store.runs(task_id=t.id) if r["kind"] == "handoff"]
+    starts = [e["data"] for e in engine.store.events(t.id) if e["type"] == "run_start"]
+    assert starts[-1].get("handoff") and "couldn't write a handoff" in starts[-1]["message"]
+
+
+def test_no_context_handoff_for_a_backend_that_reports_no_context(engine):
+    from workgang.runner.fake import FakeBackend
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Big", "build")
+    engine.store.update_task(t.id, session_id="s1", pending_message="go on", context_tokens=500_000)
+    engine.config.data.setdefault("context", {})["handoff_context_tokens"] = 1000
+    assert "context reached" in engine.handoff_reason(engine.store.task(t.id))
+    engine.runner = FakeBackend(_caps(usage=["cost", "turns"]))
+    assert engine.handoff_reason(engine.store.task(t.id)) is None
+
+
+def test_unknown_cost_backend_is_refused_unattended_with_a_cap_and_warned_once_attended(engine):
+    from workgang.runner.fake import FakeBackend
+    engine.runner = FakeBackend(_caps(usage=["turns"], budget_enforcement="none"))
+    engine.config.data.setdefault("limits", {})["task_budget_usd"] = 5.0
+    p = plan_of(engine)
+    a = engine.create_task(p.id, "A", "build")
+    b = engine.create_task(p.id, "B", "build", depends_on=[a.id])
+    engine.set_mode(Mode.UNATTENDED)
+    engine.refresh()
+    r = engine.schedule().reasons[a.id]
+    assert r["rule"] == "backend_unsupported" and "reports no cost" in r["text"]
+    assert r["detail"]["capability"] == "usage.cost"
+    run(engine.wait_idle())
+    assert engine.store.task(a.id).status == Status.READY
+    engine.config.data["limits"]["task_budget_usd"] = 0          # no dollar cap: unattended may run it
+    assert engine.schedule().reasons[a.id]["rule"] == "starting"
+    engine.config.data["limits"]["task_budget_usd"] = 5.0
+    engine.set_mode(Mode.ATTENDED)
+    run(engine.wait_idle())
+    assert engine.store.task(a.id).status == Status.DONE and engine.store.task(b.id).status == Status.DONE
+    warnings = [e for tid in (a.id, b.id) for e in engine.store.events(tid)
+                if e["type"] == "warning" and "reports no cost" in e["data"].get("text", "")]
+    assert len(warnings) == 1
+
+
+def test_reviewer_agent_must_be_able_to_review(engine, repo):
+    from workgang.config import Config
+    _reload(engine, repo, '[agents.lite]\ntype = "fake"\ncapabilities = { reviewer = false }\n'
+                          '[agents.rev]\ntype = "fake"\n')
+    cfg = Config.load(repo)
+    cfg.data["gate"].update(reviewer=True, reviewer_agent="lite")
+    with pytest.raises(ValueError, match="can't review"):
+        Engine(repo, runner=FakeRunner(), config=cfg)
+    cfg.data["gate"]["reviewer_agent"] = "nobody"
+    with pytest.raises(ValueError):
+        Engine(repo, runner=FakeRunner(), config=cfg)
+    # the named agent reviews, not the default one
+    engine.config.data["gate"].update(reviewer=True, reviewer_agent="rev")
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Build", "build", "fake: reviewer changes add a test\nfake: reviewer approve")
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE
+    assert not [c for c in engine.runner.calls if c["role"] == "reviewer"]
+    assert len([c for c in engine.reviewer_backend().calls if c["role"] == "reviewer"]) == 2
+
+
+def test_effort_the_agent_does_not_accept_is_refused(engine, repo):
+    _reload(engine, repo, '[agents.lite]\ntype = "fake"\ncapabilities = { efforts = [] }\n'
+                          '[agents.lowonly]\ntype = "fake"\ncapabilities = { efforts = ["low"] }\n')
+    p = plan_of(engine)
+    with pytest.raises(ValueError, match="ignores effort"):
+        engine.create_task(p.id, "x", "build", agent="lite", effort="high")
+    t = engine.create_task(p.id, "x", "build", agent="lowonly", effort="low")
+    with pytest.raises(ValueError, match="accepts effort low"):
+        engine.edit_task(t.id, effort="max")
+    assert engine.create_task(p.id, "y", "build", effort="max").effort == "max"   # the default agent takes it
+
+
+def test_contract_readiness_and_approved_change_flags_consumers(engine, repo):
+    """T26: a consumer starts when the contract it consumes is on main (published early), not when its producer
+    finishes; changing that contract afterwards goes to the inbox and, once approved, flags the consumer."""
+    p = plan_of(engine)
+    prod = engine.create_task(p.id, "API", "build", "fake: write api/users.md GET /users v1\nfake: ask Finish?\n"
+                              "fake: write api/users.md GET /users v2\nfake: commit v2", scope=["api/**"],
+                              produces=["api/users.md"])
+    cons = engine.create_task(p.id, "Client", "build", "fake: write src/client.txt uses v1\nfake: commit client",
+                              scope=["src/**"], consumes=["api/users.md"])
+    assert engine.store.task(cons.id).depends_on == []   # the edge is implicit
+
+    async def go():
+        await engine.wait_idle()
+        assert engine.store.task(prod.id).status == Status.NEEDS_INPUT
+        assert engine.store.task(cons.id).status == Status.BLOCKED
+        reason = engine.schedule_reason(cons.id)
+        assert reason["detail"]["contracts"] == ["api/users.md"] and prod.id in reason["tasks"]
+        assert "not on main yet" in reason["text"]
+        out = await engine.publish_contract(prod.id)
+        assert out["changed"] == ["api/users.md"]
+        assert (repo / "api" / "users.md").read_text().strip() == "GET /users v1"
+        engine.poke()
+        await engine.wait_idle()
+        # the consumer ran and landed while the producer still waits on its question
+        assert engine.store.task(cons.id).status == Status.DONE
+        assert engine.store.task(prod.id).status == Status.NEEDS_INPUT
+        v1 = git(repo, "rev-parse", "main:api/users.md")
+        assert engine.store.get_setting(f"contract_pins:{cons.id}") == {"api/users.md": v1}
+        (q,) = engine.store.inbox(task_id=prod.id)
+        await engine.respond(q.id, {"answers": {"q1": "yes"}})
+        await engine.wait_idle()
+        # the producer changed the published contract: a person decides, naming the affected consumer
+        assert engine.store.task(prod.id).status == Status.NEEDS_INPUT
+        (item,) = engine.store.inbox(task_id=prod.id)
+        assert item.type == InboxType.REVIEW and item.payload["kind"] == "contract_change"
+        assert item.payload["consumers"] == [cons.id] and item.payload["path"] == "api/users.md"
+        assert (repo / "api" / "users.md").read_text().strip() == "GET /users v1"   # nothing landed yet
+        with pytest.raises(ValueError, match="only a person"):
+            await engine.respond(item.id, {"verdict": "approve"}, actor="agent")
+        await engine.respond(item.id, {"verdict": "approve", "text": "v2 is fine"})
+        await engine.wait_idle()
+
+    run(go())
+    assert engine.store.task(prod.id).status == Status.DONE
+    assert (repo / "api" / "users.md").read_text().strip() == "GET /users v2"
+    flags = [e for e in engine.store.events(cons.id) if e["type"] == "warning"
+             and e["data"].get("contract_stale") == ["api/users.md"]]
+    assert len(flags) == 1 and flags[0]["data"]["by"] == prod.id
+    report = engine.task_detail(cons.id)["contracts"]
+    assert report["consumes"][0]["stale"] is True
+    assert "Approved a change to the published contract `api/users.md`" in \
+        (repo / ".workgang/context/decisions.md").read_text()

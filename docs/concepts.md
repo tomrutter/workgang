@@ -71,6 +71,26 @@ A session calling `complete_task` no longer makes a task `done` on its own: the 
 
 **Seeing where a task stands.** The task page lists each check with its state (passed, failed, timed out, could not run, stale, not run yet, waived, awaiting you, or advisory for review checks), the commit it was tested on, the exit code, when it ran, the tail of its output and a link to the full log; a waiver shows who waived it, when and why, and a check can be waived from there. Board tickets carry a badge (`checks 2/3`: required checks passing or waived) coloured by the overall state. `GET /api/tasks/<id>` returns the same under `acceptance` (and `/api/state` a per-task `acceptance_summary`), `GET /api/tasks/<id>/evidence/<n>/log` the full log, `workgang checks T12` (or `workgang show T12`, `--json` for either) prints it, `workgang status` adds a `checks:` line per task, and the MCP `get_task` tool includes it.
 
+### Interface contracts
+
+When one task builds on an interface another task defines (an API description, a schema, a shared type file), say so with contracts instead of waiting for the whole producing task. A task lists the files it hands over under `produces:` and the files it builds on under `consumes:`. The path is the contract; any file type works:
+
+```yaml
+produces:
+- api/openapi.yaml
+- path: api/events.md
+  check: python tools/check_events.py   # optional; a command check in the acceptance format, or a mapping
+consumes:
+- db/schema.sql
+```
+
+- `consumes:` adds an implicit dependency on the path's producer: the graph, cycle detection, the critical path and the board's counts include it, without a `depends_on` entry.
+- A consumed contract is **ready when its file is on main**. The producer can land it early, while it keeps working: `Engine.publish_contract(task, paths)` takes the files from the task's worktree, checks they are listed in its `produces:` and inside its write scope, runs their `check:` (recorded as evidence), and commits just those files on main. The consumer becomes `ready` then. A dependency named in `depends_on` still waits until that task is `done`. A blocked consumer's reason says which contract it waits for.
+- When a consumer's session starts it records the blob SHA of each contract it consumes (a `contract_pin` event).
+- **Changing a published contract** that a started consumer built on is a decision for a person. When the producer finishes with a different version, its merge waits (`needs_input`) on a review item in the inbox that lists the changed contracts and the affected consumers. **Approve** lands it: unfinished consumers get a message saying what changed, finished ones get a warning on their task, and the approval goes into `decisions.md`. **Request changes** or **Reject** sends the producer back with a note to restore the published version. If no consumer has started yet, the change lands without asking. A contract's `check:` also runs before the producer's merge gate; a failure sends the task back for a fix (stage `contract`).
+- `GET /api/tasks/<id>` returns a `contracts` section: each produced contract with its consumers and whether they built on an older version, and each consumed contract with its producer, the pinned and current versions.
+- Plan lint reports a consumed path that no task produces, a path with several producers, a produced path outside the producer's write scope and a task consuming its own contract, all as errors.
+
 **Statuses:** `draft`, `blocked`, `ready`, `running`, `needs_input`, `waiting_external`, `merging`, `pr_open`, `done`, `rejected`, `error`, `cancelled`.
 
 ## Modes
