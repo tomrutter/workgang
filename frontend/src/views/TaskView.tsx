@@ -1,16 +1,16 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api, taskAction } from "../api";
 import { live, useLiveMessages } from "../live";
-import type { Comment, Task, TaskDetail, TaskEvent } from "../types";
+import type { Comment, Task, TaskDetail, TaskEvent, TimelineEvent } from "../types";
 import { KindTag, ScopeChips, StatusMark, TaskLink, WhyNot, ago, go, money } from "../components/bits";
 import { Markdown } from "../components/Markdown";
 import { Terminal } from "../components/Terminal";
 import { Item } from "./Inbox";
 import { RunsTable } from "./Ledger";
 
-const TABS = ["activity", "review", "spec", "diff", "cost", "terminal"] as const;
+const TABS = ["activity", "timeline", "review", "spec", "diff", "cost", "terminal"] as const;
 type Tab = (typeof TABS)[number];
-const TAB_LABEL: Record<Tab, string> = { activity: "Activity", review: "Review doc", spec: "Spec & outcome", diff: "Changes",
+const TAB_LABEL: Record<Tab, string> = { activity: "Activity", timeline: "Timeline", review: "Review doc", spec: "Spec & outcome", diff: "Changes",
   cost: "Sessions & commits", terminal: "Take over" };
 
 export function TaskView({ id, tab }: { id: string; tab?: string }) {
@@ -92,6 +92,7 @@ export function TaskView({ id, tab }: { id: string; tab?: string }) {
 
       {current === "activity" && <Activity events={d.events} taskId={id} running={t.status === "running"} queued={d.queued_mail}
         canMessage={["needs_input", "error", "ready", "running"].includes(t.status)} onSend={(text) => act("message", text)} />}
+      {current === "timeline" && <Timeline id={id} status={t.status} />}
       {current === "review" && review && <ReviewDoc taskId={id} path={review.payload.path} comments={d.comments} reload={load} open={review.open} />}
       {current === "spec" && (
         <div className="spec">
@@ -293,6 +294,51 @@ function EventRow({ e }: { e: TaskEvent }) {
   }
   if (!body) return null;
   return <li className={`ev ev-${e.type}`}><time>{time}</time><div>{body}</div></li>;
+}
+
+function Timeline({ id, status }: { id: string; status: string }) {
+  const [events, setEvents] = useState<TimelineEvent[] | null>(null);
+  const [all, setAll] = useState(false);
+  const [err, setErr] = useState("");
+  useEffect(() => {
+    api.get<{ events: TimelineEvent[] }>(`/api/tasks/${id}/timeline${all ? "?all=1" : ""}`)
+      .then((x) => { setEvents(x.events); setErr(""); }).catch((e) => setErr(String(e.message)));
+  }, [id, all, status]);
+  const download = async () => {
+    try {
+      const doc = await api.get<unknown>(`/api/tasks/${id}/timeline?export=1`);
+      const url = URL.createObjectURL(new Blob([JSON.stringify(doc, null, 2)], { type: "application/json" }));
+      const a = document.createElement("a");
+      a.href = url; a.download = `${id}-events.json`; a.click();
+      URL.revokeObjectURL(url);
+    } catch (e) { setErr(String((e as Error).message)); }
+  };
+  return (
+    <div className="timeline">
+      <div className="row wrap">
+        <label><input type="checkbox" checked={all} onChange={(e) => setAll(e.target.checked)} /> Include the session transcript</label>
+        <button className="quiet" onClick={download} title="Secrets and prompt bodies are redacted in the export">Export JSON</button>
+      </div>
+      {err && <p className="error-text">{err}</p>}
+      {events === null ? <p className="muted">Loading…</p> : events.length === 0 ? <p className="empty">No events recorded yet.</p> : (
+        <table className="timeline-table">
+          <thead><tr><th>#</th><th>When</th><th>Event</th><th>By</th><th>What happened</th></tr></thead>
+          <tbody>{events.map((e) => (
+            <tr key={e.id} className={`tl-${e.type}`}>
+              <td className="muted">{e.id}</td>
+              <td title={e.ts}>{new Date(e.ts).toLocaleString()}</td>
+              <td><code>{e.type}</code></td>
+              <td>{e.actor}</td>
+              <td>{e.type === "status" ? <span>{e.prev_state} → <strong>{e.new_state}</strong></span> : e.summary}
+                {e.commit_sha && <> <code title={e.commit_sha}>{e.commit_sha.slice(0, 8)}</code></>}
+                {e.op_id && <span className="muted"> {e.op_id}</span>}
+                {e.reason && <div className="muted">{e.reason}</div>}</td>
+            </tr>
+          ))}</tbody>
+        </table>
+      )}
+    </div>
+  );
 }
 
 function ReviewDoc({ taskId, path, comments, reload, open }: { taskId: string; path: string; comments: Comment[]; reload: () => void; open: boolean }) {

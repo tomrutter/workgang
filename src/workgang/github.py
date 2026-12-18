@@ -30,6 +30,7 @@ class PrStatus:
     checks_pending: bool = False
     failed_checks: list[dict[str, Any]] = field(default_factory=list)   # {name, url}
     feedback: list[dict[str, Any]] = field(default_factory=list)        # {id, author, body, path, kind}
+    merge_commit: str = ""        # the merge (or squash/rebase) commit's SHA once MERGED
 
 
 class GitHubCli:
@@ -73,9 +74,10 @@ class GitHubCli:
 
     def status(self, number: int) -> PrStatus:
         data = json.loads(self._run("pr", "view", str(number), "--json",
-                                    "state,headRefOid,reviewDecision,statusCheckRollup,reviews,comments"))
+                                    "state,headRefOid,reviewDecision,statusCheckRollup,reviews,comments,mergeCommit"))
         st = PrStatus(state=str(data.get("state", "")), head_sha=str(data.get("headRefOid", "")),
-                      review_decision=str(data.get("reviewDecision") or ""))
+                      review_decision=str(data.get("reviewDecision") or ""),
+                      merge_commit=str((data.get("mergeCommit") or {}).get("oid") or ""))
         for c in data.get("statusCheckRollup") or []:
             # CheckRun: status/conclusion; StatusContext: state
             conclusion = str(c.get("conclusion") or c.get("state") or "").upper()

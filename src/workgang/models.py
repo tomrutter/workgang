@@ -59,7 +59,8 @@ TRANSITIONS: dict[Status, set[Status]] = {
     Status.NEEDS_INPUT: {Status.READY, Status.DONE, Status.REJECTED, Status.CANCELLED, Status.ERROR,
                          Status.MERGING, Status.RUNNING},
     Status.WAITING_EXTERNAL: {Status.DONE, Status.REJECTED, Status.CANCELLED, Status.READY},
-    Status.MERGING: {Status.DONE, Status.READY, Status.ERROR, Status.PR_OPEN},
+    # MERGING -> CANCELLED: a cancel honoured at a merge step boundary before the compare-and-swap (T2/5)
+    Status.MERGING: {Status.DONE, Status.READY, Status.ERROR, Status.PR_OPEN, Status.CANCELLED},
     Status.PR_OPEN: {Status.DONE, Status.READY, Status.ERROR, Status.REJECTED, Status.CANCELLED},
     Status.ERROR: {Status.READY, Status.REJECTED, Status.CANCELLED, Status.DONE, Status.RUNNING,
                    Status.MERGING, Status.PR_OPEN},

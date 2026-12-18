@@ -22,7 +22,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from . import auth
+from . import auth, timeline
 from .config import redact
 from .engine import Engine
 from .models import Mode
@@ -208,6 +208,23 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
     async def task_events(r: Request) -> Response:
         after = int(r.query_params.get("after", 0))
         return _json(engine.store.events(r.path_params["id"], after=after))
+
+    async def task_timeline(r: Request) -> Response:
+        """The task's timeline from the event log; ``?export=1`` gives the redacted JSON export instead
+        (``include_prompts=1`` keeps prompt bodies, secrets still redacted), ``?all=1`` adds the transcript."""
+        tid = r.path_params["id"]
+        if engine.store.task(tid) is None:
+            return _err(KeyError(tid), 404)
+        q = r.query_params
+        flag = lambda name: q.get(name, "") in ("1", "true", "yes")   # noqa: E731
+        if flag("export"):
+            current = getattr(engine.store.redactor, "redactor", None)
+            doc = await asyncio.to_thread(timeline.export, engine.store, tid, prompts=flag("include_prompts"),
+                                          redactor=current() if current else None)
+            return JSONResponse(doc, headers={"content-disposition": f'attachment; filename="{tid}-events.json"'})
+        records = await asyncio.to_thread(timeline.timeline, engine.store, tid, transcript=flag("all"),
+                                          after=int(q.get("after", 0) or 0))
+        return _json({"task_id": tid, "events": records})
 
     async def task_diff(r: Request) -> Response:
         tid = r.path_params["id"]
@@ -534,6 +551,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         Route("/api/tasks/{id}", task_detail),
         Route("/api/tasks/{id}", edit_task, methods=["PATCH"]),
         Route("/api/tasks/{id}/events", task_events),
+        Route("/api/tasks/{id}/timeline", task_timeline),
         Route("/api/tasks/{id}/diff", task_diff),
         Route("/api/tasks/{id}/review", review_doc),
         Route("/api/tasks/{id}/action", task_action, methods=["POST"]),

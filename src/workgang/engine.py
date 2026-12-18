@@ -10,16 +10,16 @@ from pathlib import Path
 from typing import Any
 
 from . import context as ctxmod
-from . import auth, dag, ledger, scopes, specs
+from . import auth, dag, ledger, merge, redact, scopes, specs
 from .config import DEFAULT_TOML, Config
-from .gitops import GateResult, Git, GitError
+from .gitops import Git, GitError
 from .models import (ACTIVE, HUMAN_KINDS, TERMINAL, Goal, InboxType, Kind, Mode, Plan, Status, Task)
 from .questions import answer_of, format_answers
 from .github import GitHubCli, GitHubError
 from .models import EFFORTS
 from .notify import Notifier
 from .runner import Bridge, Mailbox, RunContext, Runner, make_runner
-from .store import Store
+from .store import CANCEL_TAKEOVER, CANCEL_USER, Store
 
 log = logging.getLogger("workgang")
 
@@ -125,12 +125,14 @@ class Engine:
         wt_root = self.config.get("git.worktree_root") or None
         self.git = Git(self.repo, self.config.get("git.main_branch", "main"), Path(wt_root) if wt_root else None)
         self.store = Store(self.fdir / "state.db")
+        self.store.redactor = redact.for_config(lambda: self.config)   # secrets redacted on event write (T12)
         self.runner: Runner = runner or make_runner(self.config.get("claude.runner", "claude"))
         self.running: dict[str, asyncio.Task[Any]] = {}
         # every run coroutine until it fully ends: a run leaves `running` when its session ends, but goes on
         # to review and merge its work, which wait_idle must also wait for
         self.inflight: set[asyncio.Task[Any]] = set()
         self.merge_lock = asyncio.Lock()
+        self.merger = merge.MergeOps(self)
         self.wake = asyncio.Event()
         self.warnings: list[str] = []
         self._status_dirty = True
@@ -1390,111 +1392,8 @@ class Engine:
         return True
 
     async def _merge(self, task_id: str, actor: str = "agent") -> None:
-        t = self.store.task(task_id)
-        assert t is not None
-        if t.status != Status.MERGING:
-            self.store.set_status(task_id, Status.MERGING, actor=actor, reason="task completed; running the merge gate")
-        gate_cmds = list(self.config.get("gate.commands") or [])
-        skip_docs = bool(self.config.get("gate.skip_for_docs_only", True))
-        timeout = int(self.config.get("gate.timeout_s") or 1800)
-        write_scope = self.effective_scope(t)
-        always = self.scope_always()
-        land_pr = self.land_mode() == "pr"
-        remote = str(self.config.get("git.remote", "origin"))
-
-        def do_merge():
-            g = self.git
-            g.commit_all(g.worktree_path(task_id), f"{t.title} (workgang: uncommitted work)", task_id)
-            if land_pr:   # rebase onto what the remote has, not a stale local main
-                ok, why = g.sync_main(remote)
-                if not ok:
-                    self.store.emit("warning", {"text": f"could not update {g.main} from {remote}: {why}"},
-                                    task_id=task_id)
-            files = g.changed_files(task_id)
-            if not files:
-                return None, []
-            out_of_scope = scopes.outside(files, write_scope, always)
-            if out_of_scope:
-                return GateResult(False, "scope", "Files changed outside the task's write scope "
-                                  f"({', '.join(write_scope)}):\n" + "\n".join(f"- {f}" for f in out_of_scope)), files
-            moves = 0
-            while True:
-                # Validate against a pinned main, and land exactly what was validated, only onto that main.
-                expected_old = g.head()
-                r = g.rebase_onto_main(task_id, expected_old)
-                if not r.ok:
-                    return r, files
-                rebased = g.worktree_head(task_id)
-                files = g.files_between(expected_old, rebased)
-                if not (skip_docs and g.is_docs_only(files)):
-                    groups = self.scoped_gate_groups(files)
-                    cmds = gate_cmds + [c for grp in groups for c in grp["commands"]]
-                    if groups:
-                        self.store.emit("gate_groups", {"groups": [grp["name"] for grp in groups]}, task_id=task_id)
-                    if cmds:
-                        r = g.run_gate(task_id, cmds, timeout)
-                        if not r.ok:
-                            return r, files
-                validated = g.worktree_head(task_id)
-                if validated != rebased:
-                    res: GateResult = GateResult(False, "branch_moved",
-                                                 f"the branch moved from {rebased} to {validated} during the gate")
-                elif land_pr:
-                    return g.push_branch(task_id, remote, validated), files
-                else:
-                    res = g.land(task_id, validated, expected_old)
-                    if res.ok:
-                        self._record_commits(expected_old, validated, task_id, "task")
-                        return res, files
-                    if res.stage != "main_moved":
-                        return res, files
-                moves += 1
-                now = g.head()
-                code = "main_moved" if res.stage == "main_moved" else "branch_moved"
-                what = (f"{g.main} moved from {expected_old[:12]} to {now[:12]}" if code == "main_moved"
-                        else f"the branch moved from {rebased[:12]} to {validated[:12]}")
-                if moves > MAX_MAIN_MOVES:
-                    return GateResult(False, "main_moved",
-                                      f"{what} while the merge gate ran, {moves} times in a row. Nothing landed. "
-                                      "Retry when main is quiet."), files
-                self.store.emit("merge_op", {"code": code, "expected_old": expected_old, "main": now,
-                                             "candidate": validated, "revalidation": moves, "max": MAX_MAIN_MOVES},
-                                task_id=task_id, actor="git", commit_sha=now,
-                                reason=f"{what} during validation; nothing landed, re-validating against the "
-                                       f"new {g.main} ({moves} of {MAX_MAIN_MOVES})")
-
-        async with self.merge_lock:
-            self.store.emit("merge_start", {}, task_id=task_id)
-            try:
-                res, files = await asyncio.to_thread(do_merge)
-            except Exception as e:
-                self._fail(task_id, f"merge error: {e}", actor="git")
-                return
-            if res is not None and not res.ok:
-                self.store.emit("gate_failed", {"stage": res.stage, "output": res.output[-8000:]}, task_id=task_id)
-                if res.stage in ("main_moved", "checkout", "push_lease"):   # policy: ask the user, no fix attempt
-                    extra: dict[str, Any] = {"kind": res.stage}
-                    if res.stage == "checkout":
-                        extra["files"] = _scope_files(res.output)
-                    self._fail(task_id, f"cannot land: {res.output}", extra=extra, actor="git")
-                    return
-                await self._gate_failed(task_id, res.stage, res.output)
-                return
-            if res is not None and land_pr:
-                await self._open_pr(task_id, files)
-                return
-            if res is not None:
-                landed = getattr(res, "landed_sha", "")
-                self.store.emit("merged", {"files": files[:200], "sha": landed}, task_id=task_id, actor="git",
-                                commit_sha=landed, reason=f"compare-and-swap moved {self.git.main} to {landed[:12]}")
-                if not getattr(res, "checkout_synced", True):
-                    self.store.emit("warning", {"text": res.output}, task_id=task_id)
-                    self.store.add_inbox(task_id, InboxType.ERROR, {"kind": "checkout_not_synced",
-                                                                    "reason": res.output})
-                if self.config.get("git.push_after_merge"):
-                    await asyncio.to_thread(self.git.push, self.config.get("git.remote", "origin"))
-        await self._finish(task_id, "git", "merge gate passed and the validated commit landed on main"
-                           if res is not None else "no changes to merge")
+        """The merge gate, as a durable merge operation (see ``merge.MergeOps``)."""
+        await self.merger.merge(task_id, actor)
 
     # ==== pull requests (git.land = "pr") ======================================================
     def land_mode(self) -> str:
@@ -1504,28 +1403,6 @@ class Engine:
         if self.github is None:
             self.github = GitHubCli(self.repo)
         return self.github
-
-    async def _open_pr(self, task_id: str, files: list[str]) -> None:
-        t = self.store.task(task_id)
-        assert t is not None
-        body = (f"{t.body.strip()}\n\n## Outcome\n\n{t.outcome.strip() or '(none recorded)'}\n\n"
-                f"---\nOpened by Workgang for task {t.id}. {len(files)} file(s) changed.")
-        try:
-            if t.pr_number:
-                number, url = t.pr_number, t.pr_url    # the push updated the existing PR
-            else:
-                number, url = await asyncio.to_thread(
-                    self._gh().create_pr, self.git.branch(task_id), self.git.main, f"{t.id}: {t.title}", body,
-                    bool(self.config.get("pr.draft")))
-        except (GitHubError, OSError) as e:
-            self._fail(task_id, f"could not open a pull request: {e}", actor="git")
-            return
-        self.store.set_status(task_id, Status.PR_OPEN, pr_number=number, pr_url=url, actor="git",
-                              reason=f"merge gate passed; pull request #{number} is open")
-        self.store.set_setting(f"pr_seen_sha:{task_id}", "")
-        self.store.emit("pr", {"state": "opened" if not t.pr_number else "updated", "url": url, "number": number},
-                        task_id=task_id)
-        self.poke()
 
     async def poll_prs(self, force: bool = False) -> None:
         """Check open pull requests: merged ones finish their task; failing CI and review feedback go back
@@ -1549,10 +1426,12 @@ class Engine:
 
     async def _react_to_pr(self, t: Task, st: Any) -> None:
         if st.state == "MERGED":
-            await self._pr_merged(t)
+            await self._pr_merged(t, getattr(st, "merge_commit", ""))
             return
         if st.state == "CLOSED":
             if t.status != Status.ERROR:
+                self.merger.close_open(t.id, merge.OpState.FAILED_POLICY, f"pull request #{t.pr_number} was closed "
+                                       "without merging", actor="user")
                 self._fail(t.id, f"Pull request #{t.pr_number} was closed without merging. Reopen it on GitHub, "
                                  "or reject the task.", extra={"kind": "pr_closed", "url": t.pr_url}, actor="user")
             return
@@ -1567,6 +1446,7 @@ class Engine:
                                f" {f['body']}" for f in new)
             self.store.emit("pr", {"state": "feedback", "url": t.pr_url, "count": len(new)}, task_id=t.id)
             if str(self.config.get("pr.review_comments") or "agent") == "agent" and t.session_id:
+                self.merger.close_open(t.id, merge.OpState.FAILED_CHECKS, "the pull request got review feedback")
                 await self._gate_failed(t.id, "pr_review", text, enforce_limit=False)
             else:
                 self.store.add_inbox(t.id, InboxType.ERROR, {"kind": "pr_feedback", "reason": text, "url": t.pr_url})
@@ -1582,6 +1462,8 @@ class Engine:
             tries = int(self.store.get_setting(key, 0))
             self.store.emit("pr", {"state": "ci_failed", "url": t.pr_url,
                                    "checks": [c["name"] for c in st.failed_checks]}, task_id=t.id)
+            self.merger.close_open(t.id, merge.OpState.FAILED_CHECKS, f"CI failed on pull request #{t.pr_number}",
+                                   actor="ci")
             if tries < int(self.config.get("pr.ci_retries", 2) or 0) and t.session_id:
                 self.store.set_setting(key, tries + 1)
                 await self._gate_failed(t.id, "ci", text, enforce_limit=False)
@@ -1589,24 +1471,15 @@ class Engine:
                 self._fail(t.id, f"CI is failing on pull request #{t.pr_number} after {tries} fix attempt(s):\n\n"
                                  f"{text[-6000:]}", extra={"kind": "pr_ci", "url": t.pr_url}, actor="ci")
 
-    async def _pr_merged(self, t: Task) -> None:
-        remote = str(self.config.get("git.remote", "origin"))
-        async with self.merge_lock:
-            before = await asyncio.to_thread(self.git.head)
-            ok, why = await asyncio.to_thread(self.git.sync_main, remote)
-            if ok:
-                await asyncio.to_thread(self._record_commits, before, self.git.main, t.id, "task")
-            else:
-                self.store.emit("warning", {"text": f"PR merged, but {self.git.main} could not be updated from "
-                                                    f"{remote}: {why}"}, task_id=t.id)
-        if self.config.get("pr.delete_branch", True):
-            await asyncio.to_thread(self.git.delete_remote_branch, t.id, remote)
-        self.store.close_inbox_for(t.id, "pr merged")
-        self.store.emit("pr", {"state": "merged", "url": t.pr_url}, task_id=t.id)
-        self.store.emit("merged", {"pr": t.pr_url}, task_id=t.id)
-        await self._finish(t.id, "git", f"pull request #{t.pr_number} was merged")
+    async def _pr_merged(self, t: Task, merge_commit: str = "") -> None:
+        await self.merger.pr_merged(t, merge_commit)
 
     async def _gate_failed(self, task_id: str, stage: str, output: str, enforce_limit: bool = True) -> None:
+        self._gate_failed_now(task_id, stage, output, enforce_limit)
+
+    def _gate_failed_now(self, task_id: str, stage: str, output: str, enforce_limit: bool = True) -> None:
+        """Send a failed gate stage back to the session (a fix attempt) or, past the limit, to error. Synchronous,
+        so a merge operation can close in the same transaction."""
         t = self.store.task(task_id)
         assert t is not None
         max_fix = int(self.config.get("gate.max_fix_attempts", 2))
@@ -1878,13 +1751,26 @@ class Engine:
             self.store.set_status(task_id, Status.READY, session_id=None, pending_message="", error="", fix_attempts=0,
                                   tier=0, actor="user", reason="the user restarted the task with a fresh session")
         elif action in ("reject", "cancel"):
+            got = "none"
+            if action == "cancel" and t.status in (Status.MERGING, Status.PR_OPEN):
+                got = self.merger.request_cancel(task_id, CANCEL_USER)
+            elif action == "reject" and t.status == Status.PR_OPEN:
+                self.merger.close_open(task_id, merge.OpState.ABORTED, "the user rejected the task", actor="user")
+            if got == "requested":   # honoured by the merge operation at its next step boundary
+                self.poke()
+                t2 = self.store.task(task_id)
+                assert t2 is not None
+                return t2
+            if got == "too_late":
+                raise ValueError(f"too late to cancel {task_id}: its commit has already landed on {self.git.main}")
             await self._stop_run(task_id)
             self.store.close_inbox_for(task_id, action)
             if t.kind == Kind.PLAN:
                 self._reject_drafts(task_id)
-            self.store.set_status(task_id, Status.REJECTED if action == "reject" else Status.CANCELLED,
-                                  taken_over=False, actor="user", reason=f"the user chose {action}"
-                                  + (f": {text}" if text else ""))
+            if self.store.task(task_id).status != (Status.REJECTED if action == "reject" else Status.CANCELLED):
+                self.store.set_status(task_id, Status.REJECTED if action == "reject" else Status.CANCELLED,
+                                      taken_over=False, actor="user", reason=f"the user chose {action}"
+                                      + (f": {text}" if text else ""))
             if self.git.worktree_exists(task_id):
                 await asyncio.to_thread(self.git.remove_worktree, task_id)
             self._flag_dependants(task_id)
@@ -1944,6 +1830,8 @@ class Engine:
             raise KeyError(task_id)
         if t.status in TERMINAL:
             raise ValueError("task is finished")
+        if t.status == Status.MERGING:   # a merge in flight stops at its next step boundary, before the swap
+            self.merger.request_cancel(task_id, CANCEL_TAKEOVER)
         await self._stop_run(task_id)
         t = self.store.task(task_id)
         assert t is not None
@@ -2152,7 +2040,7 @@ def _run_label(bridge: Bridge, result: Any) -> str:
 
 
 # "Main moved" re-validates this many times in a row before asking the user (T2 decision 6)
-MAX_MAIN_MOVES = 5
+MAX_MAIN_MOVES = merge.MAX_MAIN_MOVES   # re-exported; lives in merge.py
 
 # Who a merge-gate failure is attributed to, by GateResult.stage
 _GATE_ACTORS = {"rebase": "git", "scope": "git", "merge": "git", "push": "git", "gate": "ci", "ci": "ci",

@@ -90,6 +90,18 @@ If the rebase conflicts or the checks fail, the same session resumes with the ou
 
 Optionally, a read-only reviewer session reads the change first, and with `git.land = "pr"` the last step opens a pull request instead of fast-forwarding main. See [Reviewer and pull requests](review-and-pull-requests.md).
 
+## Timeline and event export
+
+Workgang records every status change, merge step and session event in `.workgang/state.db`, append-only. Each record says what changed (previous and new status), who caused it (`user`, `scheduler`, `agent`, `backend`, `git`, `ci` or `system`), why, and the commit it is about, so a task's history can be read back from the record alone.
+
+- **In the GUI**, a task's **Timeline** tab lists its events oldest first. Tick *Include the session transcript* to add assistant text and tool calls. **Export JSON** downloads the redacted export described below.
+- **On the command line**, `workgang events --task T5` prints the same timeline (`--all` adds the transcript, `--limit N` keeps the newest N; without `--task`, every task). `workgang events --task T5 --json` prints the export.
+- **Over HTTP**, `GET /api/tasks/<id>/timeline` returns `{"task_id", "events": [...]}`; `?all=1` adds the transcript and `?export=1` returns the export.
+
+An export (`"format": "workgang-events"`) holds every event of the task, transcript included, each with `id`, `ts` (RFC 3339, UTC), `type`, `goal_id`, `plan_id`, `task_id`, `session_id`, `run_id`, `prev_state`, `new_state`, `actor`, `reason`, `op_id`, `commit_sha` and `payload`. Order by `id`: timestamps are informational.
+
+**Redaction.** Secrets are redacted when an event is written (best effort: if redaction fails the event is still written, marked `redaction_skipped`) and again on export. A secret is the value of an environment variable whose name contains `KEY`, `TOKEN`, `SECRET`, `PASS`, `PASSWORD`, `CREDENTIAL`, `AUTH`, `COOKIE` or `PRIVATE` (8 characters or more, not a file path), the variables you list under `[redact] env = ["NAME"]` in `config.toml`, secret config values such as `server.token` and webhook URLs, and anything that looks like an Anthropic, OpenAI, GitHub, AWS, Slack or Google key, a JWT, a PEM private key, an `Authorization` header, a `Bearer`/`Basic`/`token` credential, a password in a URL or a `token=`/`key=` query value. Each becomes `[redacted:<kind>]`. Commit SHAs, ids, status names and file paths are never redacted. An export also replaces prompt bodies (what sessions were told, said and saw: assistant and user text, tool input and output, briefings, pending messages) with `{"redacted": "prompt", "chars": N, "sha256": "<12 hex>"}`; pass `--include-prompts` (or `include_prompts=1`) to keep them, secrets still redacted. The GUI's Activity tab shows prompt bodies: they are your own data on your own machine. Redaction is pattern-based, so check an export before you share it.
+
 ## Lean sessions
 
 Every task starts its own session, briefed with only what it needs: `global.md`, your curated `standing.md`, the decision-log entries from its own plan and from the tasks it depends on (newest first, within `context.decisions_chars`), the outcomes of its dependencies, and its spec. Never other sessions' transcripts.

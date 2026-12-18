@@ -93,7 +93,7 @@ Only Workgang moves statuses. You ask for a change through a task action or an i
 | `running` | `ready`, `needs_input`, `merging`, `error`, `done`, `rejected`, `cancelled` |
 | `needs_input` | `ready`, `running`, `merging`, `error`, `done`, `rejected`, `cancelled` |
 | `waiting_external` | `ready`, `done`, `rejected`, `cancelled` |
-| `merging` | `ready`, `pr_open`, `error`, `done` |
+| `merging` | `ready`, `pr_open`, `error`, `done`, `cancelled` (a cancel honoured before the merge lands) |
 | `pr_open` | `ready`, `error`, `done`, `rejected`, `cancelled` |
 | `error` | `ready`, `running`, `merging`, `pr_open`, `done`, `rejected`, `cancelled` |
 | `done` | `ready` |

@@ -17,7 +17,7 @@ from .specs import SchemaError
 # SCHEMA_VERSION (decision T2/1A): ``Store`` migrates an older database in place when it opens it, after copying
 # it to ``<git dir>/workgang-backups/``. ``user_version`` 0 or 1 is the 0.1/0.2 layout (1 was written by
 # ``workgang upgrade`` for file schema 1), with any subset of the ad-hoc columns below.
-DB_VERSION = 3
+DB_VERSION = 4
 EVENT_V = 1   # the structured event record; ``v = 0`` marks rows written before it
 
 SCHEMA = """
@@ -131,12 +131,47 @@ def _db_migration_3(con: sqlite3.Connection) -> None:
     _add_missing_columns(con, "tasks", [("acceptance", "TEXT DEFAULT '[]'")])
 
 
+# Merge operations (T6; design .workgang/reviews/T2.md, section 6). One row per attempt to land one candidate; the
+# SHAs are written before (intent) and after (observed) each git mutation, so a restart can tell what happened.
+MERGE_OP_COLS = ["id", "task_id", "kind", "state", "land_mode", "attempt", "main_moves", "base_sha",
+                 "branch_sha_before", "branch_sha", "onto_sha", "rebased_sha", "expected_old", "validated_sha",
+                 "gate_digest", "rollback_tag", "landed_sha", "checkout_synced", "finish_sha", "remote_sha_before",
+                 "pr_number", "pr_merge_sha", "error_class", "error", "cancel_requested", "owner", "retry_at",
+                 "created_at", "updated_at", "finished_at"]
+MERGE_OPS_DDL = """
+CREATE TABLE IF NOT EXISTS merge_ops (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL, kind TEXT NOT NULL,
+  state TEXT NOT NULL, land_mode TEXT, attempt INTEGER DEFAULT 0, main_moves INTEGER DEFAULT 0,
+  base_sha TEXT, branch_sha_before TEXT, branch_sha TEXT, onto_sha TEXT, rebased_sha TEXT,
+  expected_old TEXT, validated_sha TEXT, gate_digest TEXT, rollback_tag TEXT,
+  landed_sha TEXT, checkout_synced INTEGER DEFAULT 0, finish_sha TEXT,
+  remote_sha_before TEXT, pr_number INTEGER DEFAULT 0, pr_merge_sha TEXT,
+  error_class TEXT DEFAULT '', error TEXT DEFAULT '', cancel_requested INTEGER DEFAULT 0,
+  owner TEXT, retry_at REAL DEFAULT 0, created_at REAL, updated_at REAL, finished_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS merge_ops_one_open ON merge_ops(task_id) WHERE finished_at IS NULL;
+CREATE INDEX IF NOT EXISTS merge_ops_task ON merge_ops(task_id, created_at)
+"""
+# ``merge_ops.cancel_requested``: 0 none, 1 the user cancelled (the task ends cancelled), 2 the user took the task
+# over (it goes back to ready, taken over). Honoured at step boundaries up to the compare-and-swap (decision T2/5).
+CANCEL_NONE, CANCEL_USER, CANCEL_TAKEOVER = 0, 1, 2
+
+
+def _db_migration_4(con: sqlite3.Connection) -> None:
+    """3 -> 4: merge operations (T6)."""
+    for stmt in MERGE_OPS_DDL.split(";"):
+        if stmt.strip():
+            con.execute(stmt)
+
+
 # Entry n takes the database from version n to n + 1. Every step must be safe to re-run on a database that
 # already has its changes: a ``user_version`` of 1 may or may not have had migration 1 applied (see above).
 DB_MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None]]] = [
     ("fold in the columns added ad hoc by 0.1 and 0.2", _db_migration_1),
     ("structured, append-only events (actor, reason, previous and new state, correlation ids)", _db_migration_2),
     ("tasks keep structured acceptance checks", _db_migration_3),
+    ("merge operations with their intent and observed SHAs", _db_migration_4),
 ]
 assert len(DB_MIGRATIONS) == DB_VERSION
 
@@ -422,7 +457,7 @@ class Store:
         return [_row_to_task(r) for r in rows]
 
     def update_task(self, task_id: str, *, actor: str = "system", reason: str = "", code: str = "",
-                    commit_sha: str = "", **fields: Any) -> Task:
+                    commit_sha: str = "", op_id: str = "", **fields: Any) -> Task:
         """Change a task's fields. A status change is checked against ``models.TRANSITIONS`` and recorded as a
         ``status`` event (previous and new status, ``actor``, ``reason``, optional ``payload.code`` and
         ``commit_sha``) in the same SQLite transaction as the change itself."""
@@ -460,10 +495,10 @@ class Store:
                 ts = time.time()
                 event_id, data, reason = self._insert_event(
                     "status", data, task_id, ts, actor=actor, reason=reason or "no reason given",
-                    prev_state=str(t.status), new_state=str(new_t.status), commit_sha=commit_sha, op_id="",
+                    prev_state=str(t.status), new_state=str(new_t.status), commit_sha=commit_sha, op_id=op_id,
                     session_id="", run_id=0)
                 status_payload = {"type": "status", "task_id": task_id, "data": data, "ts": ts, "id": event_id,
-                                  "actor": actor, "reason": reason}
+                                  "actor": actor, "reason": reason, "op_id": op_id}
         if status_payload is not None:   # listeners hear about committed changes only
             self._notify("status", status_payload)
         self.emit("task", {"task": new_t.to_dict()}, task_id=task_id, persist=False)
@@ -472,6 +507,94 @@ class Store:
     def set_status(self, task_id: str, status: Status, *, actor: str = "system", reason: str = "",
                    **extra: Any) -> Task:
         return self.update_task(task_id, status=status, actor=actor, reason=reason, **extra)
+
+    # ---- merge operations ---------------------------------------------------------------------
+    # The rows are written by ``merge.MergeOps``, which checks the operation state machine; the store only
+    # persists a change and its ``merge_step`` event in one transaction.
+    @staticmethod
+    def _op_dict(r: sqlite3.Row | None) -> dict[str, Any] | None:
+        return {c: r[c] for c in MERGE_OP_COLS} if r is not None else None
+
+    def merge_op(self, op_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            return self._op_dict(self.db.execute("SELECT * FROM merge_ops WHERE id=?", (op_id,)).fetchone())
+
+    def open_merge_op(self, task_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            return self._op_dict(self.db.execute(
+                "SELECT * FROM merge_ops WHERE task_id=? AND finished_at IS NULL", (task_id,)).fetchone())
+
+    def merge_ops(self, task_id: str | None = None, open_only: bool = False) -> list[dict[str, Any]]:
+        q, args = "SELECT * FROM merge_ops WHERE 1=1", []
+        if task_id:
+            q += " AND task_id=?"
+            args.append(task_id)
+        if open_only:
+            q += " AND finished_at IS NULL"
+        with self._lock:
+            rows = self.db.execute(q + " ORDER BY created_at, rowid", args).fetchall()
+        return [d for d in (self._op_dict(r) for r in rows) if d is not None]
+
+    def merge_op_events(self, op_id: str) -> list[dict[str, Any]]:
+        """Every event correlated with an operation (``merge_step``, ``merge_op``, status changes), in order."""
+        with self._lock:
+            rows = self.db.execute("SELECT * FROM events WHERE op_id=? ORDER BY id", (op_id,)).fetchall()
+        return [self._event_dict(r) for r in rows]
+
+    def insert_merge_op(self, task_id: str, kind: str, state: str, *, actor: str, reason: str,
+                        data: dict[str, Any] | None = None, **fields: Any) -> dict[str, Any]:
+        unknown = set(fields) - set(MERGE_OP_COLS)
+        if unknown:
+            raise ValueError(f"unknown merge_ops columns: {sorted(unknown)}")
+        now = time.time()
+        with self.transaction():
+            op_id = self.next_id("M")
+            row = {"id": op_id, "task_id": task_id, "kind": kind, "state": state, "created_at": now,
+                   "updated_at": now, **fields}
+            self.db.execute(f"INSERT INTO merge_ops({','.join(row)}) VALUES({','.join('?' * len(row))})",
+                            list(row.values()))
+            self.emit("merge_step", {"step": state, "phase": "intent", **(data or {}), **fields}, task_id=task_id,
+                      actor=actor, reason=reason, new_state=state, op_id=op_id)
+            op = self.merge_op(op_id)
+        assert op is not None
+        return op
+
+    def update_merge_op(self, op_id: str, *, actor: str, reason: str, phase: str, state: str | None = None,
+                        finished: bool = False, commit_sha: str = "", data: dict[str, Any] | None = None,
+                        **fields: Any) -> dict[str, Any]:
+        """Write ``fields`` (and ``state``) to the operation and record a ``merge_step`` event (``phase`` intent or
+        observed) correlated with it, in one transaction. ``finished`` closes the operation."""
+        unknown = set(fields) - set(MERGE_OP_COLS)
+        if unknown:
+            raise ValueError(f"unknown merge_ops columns: {sorted(unknown)}")
+        with self.transaction():
+            old = self.merge_op(op_id)
+            if old is None:
+                raise KeyError(op_id)
+            row = dict(fields, updated_at=time.time())
+            if state is not None:
+                row["state"] = state
+            if finished:
+                row["finished_at"] = row["updated_at"]
+            self.db.execute(f"UPDATE merge_ops SET {','.join(f'{k}=?' for k in row)} WHERE id=?",
+                            [*row.values(), op_id])
+            new_state = state or old["state"]
+            self.emit("merge_step", {"step": new_state, "phase": phase, **(data or {}), **fields},
+                      task_id=old["task_id"], actor=actor, reason=reason,
+                      prev_state=old["state"] if state is not None else "", new_state=new_state if state else "",
+                      commit_sha=commit_sha, op_id=op_id)
+            op = self.merge_op(op_id)
+        assert op is not None
+        return op
+
+    def request_merge_op_cancel(self, op_id: str, value: int, states: tuple[str, ...]) -> bool:
+        """Set ``cancel_requested`` if the operation is still open and in one of ``states`` (atomic with the
+        worker's guarded steps). Returns whether it was set."""
+        marks = ",".join("?" * len(states))
+        with self.transaction():
+            cur = self.db.execute(f"UPDATE merge_ops SET cancel_requested=?, updated_at=? WHERE id=? AND "
+                                  f"finished_at IS NULL AND state IN ({marks})", [value, time.time(), op_id, *states])
+        return cur.rowcount == 1
 
     # ---- inbox --------------------------------------------------------------------------------
     def add_inbox(self, task_id: str, type_: InboxType, payload: dict[str, Any]) -> InboxItem:
