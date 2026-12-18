@@ -38,6 +38,14 @@ DEFAULTS: dict[str, Any] = {
         # Monorepos: extra commands for the parts of the repo a task changed, e.g.
         # [{"name": "api", "paths": ["packages/api/**"], "commands": ["uv run --directory packages/api pytest -q"]}]
         "scoped": [],
+        # Integration candidates (T19): project-level checks on the exact commit that will become main, run in
+        # a separate worktree after a task's own gate passed. Empty = the stage is off (the default).
+        "integration_commands": [],
+        "integration_batch_max": 1,            # >1: tasks that queue during a run share the next candidate
+        "integration_timeout_s": 3600,
+        "integration_on_batch_failure": "split",   # or "ask": hold the batch and ask in the inbox
+        "integration_keep_days": 14,           # failed candidates (branch + logs) older than this are pruned...
+        "integration_keep_failed": 10,         # ...but the newest N failures are always kept
     },
     # Resettable caps per mode, counted from the last reset: distinct tasks run, and USD spent.
     # 0 = no cap. Adjustable (and resettable) live in the GUI's Ledger page.
@@ -171,6 +179,15 @@ desktop = false                          # desktop notification when something n
 # Commands run in the task worktree (after rebasing onto main) before a fast-forward merge.
 commands = ["pytest -q"]
 skip_for_docs_only = true
+
+# Integration checks: run on main + the task(s) about to land, in a separate worktree, before main moves.
+# Empty (the default) = off. See docs/review-and-pull-requests.md.
+# integration_commands = ["pytest -q -m slow", "npm run build"]
+# integration_batch_max = 1                 # >1: tasks that queue up during a run share the next one
+# integration_timeout_s = 3600
+# integration_on_batch_failure = "split"    # or "ask"
+# integration_keep_days = 14
+# integration_keep_failed = 10
 
 # Monorepo: commands that run only when a task changed files under `paths`
 # [[gate.scoped]]

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import context as ctxmod
-from . import auth, contracts, dag, evidence, faults, ledger, merge, permissions, planlint, redact, scopes, specs
+from . import auth, contracts, dag, evidence, faults, integration, ledger, merge, permissions, planlint, redact, scopes, specs
 from .config import DEFAULT_TOML, Config
 from .gitops import Git, GitError
 from .models import (ACTIVE, HUMAN_KINDS, TERMINAL, Goal, InboxType, Kind, Mode, Plan, Status, Task)
@@ -139,6 +139,8 @@ class Engine:
         self.inflight: set[asyncio.Task[Any]] = set()
         self.merge_lock = asyncio.Lock()
         self.merger = merge.MergeOps(self)
+        self.integrator = integration.Integrator(self)   # integration candidates (T19); idle unless configured
+        self.integration_lock = self.integrator.lock
         self._resume: list[tuple[str, str]] = []    # what recover() found to carry on with (merge.reconcile)
         self.wake = asyncio.Event()
         self.warnings: list[str] = []
@@ -249,6 +251,10 @@ class Engine:
                                       reason=f"Workgang restarted while the task was {t.status}")
             elif t.taken_over:
                 self.store.update_task(t.id, taken_over=False)
+        try:   # T19: retention of failed integration candidates (never an open one)
+            self.integrator.prune()
+        except Exception as e:   # noqa: BLE001 - cleanup must never stop the start-up
+            self.warnings.append(f"could not prune integration candidates: {e}")
         live = {t.id for t in self.store.tasks() if t.status not in TERMINAL} | open_ops | finishing
         try:
             removed = self.git.prune_orphans(live)
@@ -856,6 +862,13 @@ class Engine:
                 names = ", ".join(str(i.payload.get("check_id", "")) for i in checks)
                 return sched_reason("needs_human", f"waiting for you to confirm human check(s): {names}",
                                     inbox=[i.id for i in checks], types=["check"])
+            op = self.store.open_merge_op(t.id)
+            if op is not None and op["state"] == str(merge.OpState.AWAITING_INTEGRATION):   # T19
+                if op["held"]:
+                    return sched_reason("needs_human", "waiting for your decision on a failed integration batch",
+                                        inbox=ids, types=["error"])
+                pos = self.integrator.position(t.id)
+                return sched_reason("merging", f"waiting for integration (position {pos})", position=pos)
             return sched_reason("merging", "in the merge gate")
         if t.status == Status.PR_OPEN:
             return sched_reason("pr_open", f"waiting for pull request #{t.pr_number} to merge", pr=t.pr_number)
@@ -1107,6 +1120,7 @@ class Engine:
         resume, self._resume = self._resume, []
         for item in resume:   # merges that recover() reconciled: carry them on before anything new starts
             self._track(asyncio.create_task(self.merger.resume(item), name=f"merge-resume-{item[1]}"))
+        self.integrator.kick()   # T19: tasks waiting for an integration candidate (also after a restart)
         try:
             await self.poll_prs()
         except Exception:
@@ -1857,13 +1871,16 @@ class Engine:
                      "report_blocked"),
             "contract": ("The check of a contract you produce (its `check:` under produces:) failed on your "
                          "branch. Fix the contract file so the check passes"),
+            "integration": ("Workgang's integration checks (project-level checks on main plus your change, run after "
+                            "your own gate passed) failed; the details are below. Rebase onto the current main, fix "
+                            "the failures"),
             "acceptance": ("The task's required acceptance checks did not pass on the rebased candidate (a person's "
                            "verdict on a human check, or a command check's run by the gate). Fix what they report; "
                            "only the user can waive a check, so don't try to work around it"),
         }.get(stage, "The project checks failed after rebasing onto main. Fix the failures")
         label = {"review": "Reviewer's comments", "ci": "Failing checks",
                  "pr_review": "Feedback", "acceptance": "Acceptance checks",
-                 "contract": "Contract checks"}.get(stage, "Output (tail)")
+                 "contract": "Contract checks", "integration": "Integration checks"}.get(stage, "Output (tail)")
         msg = (f"Workgang's merge gate failed at stage '{stage}'. {how}, commit, then call complete_task again.\n\n"
                f"{label}:\n```\n{output[-6000:]}\n```")
         tier = self._maybe_escalate(t)
@@ -2016,6 +2033,10 @@ class Engine:
             return
         if item.type == InboxType.REVIEW and item.payload.get("kind") == contracts.CHANGE_KIND:
             await contracts.decide(self, t, item, response, actor)
+            self.poke()
+            return
+        if item.payload.get("kind") in integration.INBOX_KINDS:   # T19: red main, or a failed batch in "ask" mode
+            await self.integrator.respond(item, response, actor)
             self.poke()
             return
         if item.type == InboxType.ERROR and str(response.get("action", "")) == "waive":
@@ -2568,7 +2589,7 @@ MAX_MAIN_MOVES = merge.MAX_MAIN_MOVES   # re-exported; lives in merge.py
 
 # Who a merge-gate failure is attributed to, by GateResult.stage
 _GATE_ACTORS = {"rebase": "git", "scope": "git", "merge": "git", "push": "git", "gate": "ci", "ci": "ci",
-                "review": "agent", "pr_review": "user", "acceptance": "ci"}
+                "review": "agent", "pr_review": "user", "acceptance": "ci", "integration": "ci"}
 
 
 def _scope_files(output: str) -> list[str]:

@@ -217,6 +217,13 @@ def cmd_checks(args: argparse.Namespace) -> None:
     print(render_checks(report, args.lines))
 
 
+def cmd_integration(args: argparse.Namespace) -> None:
+    """`workgang integration prune [--all]`: delete kept failed integration candidates (branch and logs)."""
+    e = _engine(args)
+    pruned = e.integrator.prune(all_=args.all)
+    print(f"pruned {len(pruned)} integration candidate(s)" + (f": {', '.join(pruned)}" if pruned else ""))
+
+
 def cmd_doctor(args: argparse.Namespace) -> None:
     from .doctor import render, run_checks
 
@@ -620,6 +627,10 @@ def main(argv: list[str] | None = None) -> None:
                    help="a plan (P3), goal (G1: all its plans), task, or planning task (its drafts); default: all")
     p.add_argument("--json", action="store_true")
     p.add_argument("--errors-only", action="store_true", help="leave warnings out")
+    p = add("integration", cmd_integration, "manage integration candidates (gate.integration_commands)")
+    p.add_argument("action", choices=["prune"])
+    p.add_argument("--all", action="store_true",
+                   help="delete every finished candidate's branch and logs, whatever its age (never an open one)")
     p = add("mode", cmd_mode, "set attended / unattended / paused")
     p.add_argument("mode", choices=[m.value for m in Mode])
     p = add("run", cmd_run, "headless: run until idle")

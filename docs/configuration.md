@@ -32,7 +32,7 @@ extra = ["Bash(cargo test*)", "Bash(dotnet test*)"]
 | Section | What it controls |
 |---|---|
 | `[git]` | Main branch name, worktree location, optional push after each merge, `land = "merge"` or `"pr"` |
-| `[gate]` | Merge-gate commands, timeouts, fix attempts, the optional `reviewer`, and [`[[gate.scoped]]`](write-scopes.md#per-package-gate-checks) per-package checks |
+| `[gate]` | Merge-gate commands, timeouts, fix attempts, the optional `reviewer`, [`[[gate.scoped]]`](write-scopes.md#per-package-gate-checks) per-package checks, and the optional [integration checks](review-and-pull-requests.md#integration-checks-before-main-moves) (`integration_commands`, `integration_batch_max`, `integration_timeout_s`, `integration_on_batch_failure`, `integration_keep_days`, `integration_keep_failed`) |
 | `[scope]` | Paths every task may write, and whether overlapping scopes may run together |
 | `[limits]` | Concurrency, watchdogs and USD caps; `reserve_for_unblockers` keeps a slot for short tasks that unblock others (see [Concepts](concepts.md#modes)) |
 | `[caps.attended]`, `[caps.unattended]` | Starting caps per mode; see [Ledger and caps](ledger-and-caps.md) |

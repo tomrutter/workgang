@@ -23,6 +23,8 @@ from pathlib import Path
 BRANCH_PREFIX = "workgang/"
 TAG_PREFIX = "workgang/pre-"
 TRAILER = "Workgang-Task"
+INTEGRATION_DIR = "_integration"        # <worktree_root>/_integration: the reusable integration worktree (T19)
+INTEGRATION_BRANCH_PREFIX = "workgang/int/"
 
 
 class GitError(RuntimeError):
@@ -140,11 +142,59 @@ class Git:
         removed = []
         if self.worktree_root.exists():
             for d in self.worktree_root.iterdir():
-                if d.is_dir() and d.name not in live_task_ids:
+                if d.is_dir() and d.name not in live_task_ids and d.name != INTEGRATION_DIR:
                     self.remove_worktree(d.name, delete_branch=False)
                     removed.append(d.name)
         self.run("worktree", "prune", check=False)
         return removed
+
+    # ---- integration candidates (T19) ---------------------------------------------------------
+    def integration_path(self) -> Path:
+        return self.worktree_root / INTEGRATION_DIR
+
+    def integration_checkout(self, sha: str) -> Path:
+        """Reset the reusable integration worktree to ``sha`` (detached). Ignored files (``.venv``,
+        ``node_modules``) stay as a cache; anything else left by an earlier candidate goes."""
+        path = self.integration_path()
+        if not (path / ".git").exists():
+            if path.exists():
+                shutil.rmtree(path, onerror=_rm_readonly)
+            self.worktree_root.mkdir(parents=True, exist_ok=True)
+            self.run("worktree", "prune", check=False)
+            self.run("worktree", "add", "--detach", str(path), sha)
+        for name in ("CHERRY_PICK_HEAD", "sequencer"):
+            p = self.run("rev-parse", "--git-path", name, cwd=path, check=False).stdout.strip()
+            if p and (Path(p) if Path(p).is_absolute() else path / p).exists():
+                self.run("cherry-pick", "--abort", cwd=path, check=False)
+                break
+        self.run("checkout", "--force", "--detach", sha, cwd=path)
+        self.run("clean", "-fd", cwd=path, check=False)
+        return path
+
+    def cherry_pick(self, cwd: Path, base: str, tip: str) -> GateResult:
+        """Apply the commits ``base..tip`` on top of ``cwd``'s HEAD, keeping their messages and trailers. A conflict
+        is aborted (stage "conflict"); the worktree is back at the HEAD it started from."""
+        p = self.run("cherry-pick", "--allow-empty", "--keep-redundant-commits", f"{base}..{tip}", cwd=cwd,
+                     check=False, timeout=600)
+        if p.returncode != 0:
+            self.run("cherry-pick", "--abort", cwd=cwd, check=False)
+            return GateResult(False, "conflict", (p.stdout + p.stderr)[-20_000:])
+        return GateResult(True, "ok", p.stdout)
+
+    def patch_id(self, base: str, tip: str) -> str:
+        """``git patch-id --stable`` of the diff ``base..tip``: equal for a change and its clean cherry-pick."""
+        diff = self.run("diff", "--no-renames", base, tip, check=False).stdout
+        if not diff.strip():
+            return ""
+        p = subprocess.run(["git", "patch-id", "--stable"], cwd=str(self.repo), input=diff, capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", check=False)
+        return (p.stdout.split() or [""])[0]
+
+    def integration_branch(self, op_id: str) -> str:
+        return f"{INTEGRATION_BRANCH_PREFIX}{op_id}"
+
+    def ref_exists(self, ref: str) -> bool:
+        return self.run("rev-parse", "--verify", "--quiet", ref, check=False).returncode == 0
 
     # ---- commits ------------------------------------------------------------------------------
     def commit_all(self, cwd: Path, message: str, task_id: str | None = None) -> bool:

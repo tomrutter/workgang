@@ -19,7 +19,7 @@ from .specs import SchemaError
 # SCHEMA_VERSION (decision T2/1A): ``Store`` migrates an older database in place when it opens it, after copying
 # it to ``<git dir>/workgang-backups/``. ``user_version`` 0 or 1 is the 0.1/0.2 layout (1 was written by
 # ``workgang upgrade`` for file schema 1), with any subset of the ad-hoc columns below.
-DB_VERSION = 7
+DB_VERSION = 8
 EVENT_V = 1   # the structured event record; ``v = 0`` marks rows written before it
 
 SCHEMA = """
@@ -140,7 +140,10 @@ MERGE_OP_COLS = ["id", "task_id", "kind", "state", "land_mode", "attempt", "main
                  "branch_sha_before", "branch_sha", "onto_sha", "rebased_sha", "expected_old", "validated_sha",
                  "gate_digest", "rollback_tag", "landed_sha", "checkout_synced", "finish_sha", "remote_sha_before",
                  "pr_number", "pr_merge_sha", "error_class", "error", "cancel_requested", "owner", "retry_at",
-                 "created_at", "updated_at", "finished_at"]
+                 "created_at", "updated_at", "finished_at",
+                 # v8 (T19, integration candidates): the candidate of an integration op, and a task op's place in the
+                 # integration queue (see INTEGRATION_DDL)
+                 "candidate_sha", "candidate_branch", "parent_op", "integration_seq", "single_only", "held"]
 MERGE_OPS_DDL = """
 CREATE TABLE IF NOT EXISTS merge_ops (
   id TEXT PRIMARY KEY,
@@ -173,7 +176,7 @@ def _db_migration_4(con: sqlite3.Connection) -> None:
 # (task, check, version, SHA); a failed or timed-out run at most once per op (a resumed gate reuses it).
 EVIDENCE_COLS = ["id", "task_id", "check_id", "check_version", "kind", "command", "required", "sha", "op_id",
                  "session_id", "status", "exit_code", "started_at", "finished_at", "output", "output_truncated",
-                 "log_path", "log_bytes", "created_at"]
+                 "log_path", "log_bytes", "created_at", "stage"]
 EVIDENCE_DDL = """
 CREATE TABLE IF NOT EXISTS evidence (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -260,6 +263,36 @@ def _db_migration_7(con: sqlite3.Connection) -> None:
     _add_missing_columns(con, "tasks", [("produces", "TEXT DEFAULT '[]'"), ("consumes", "TEXT DEFAULT '[]'")])
 
 
+# Integration candidates (T19; design .workgang/reviews/T18.md, section 9). An integration op is a ``merge_ops`` row of
+# kind ``integration``; ``op_tasks`` links it to the task ops it carries, in the recorded order (``position``), with
+# each task's SHAs before and after it was applied to the candidate and the patch ids that tie the task gate's
+# evidence to the landed commits. A task op waiting in AWAITING_INTEGRATION keeps its queue place
+# (``integration_seq``), whether it may only go alone (``single_only``, after a batch was split) and whether a person
+# holds it (``held``). Evidence rows say which gate produced them: ``stage`` is ``task`` or ``integration``.
+OP_TASK_COLS = ["op_id", "task_id", "position", "status", "task_op_id", "onto_sha", "validated_sha", "pre_sha",
+                "tip_sha", "patch_id", "task_patch_id", "updated_at"]
+INTEGRATION_DDL = """
+CREATE TABLE IF NOT EXISTS op_tasks (
+  op_id TEXT NOT NULL, task_id TEXT NOT NULL, position INTEGER NOT NULL, status TEXT DEFAULT 'included',
+  task_op_id TEXT DEFAULT '', onto_sha TEXT DEFAULT '', validated_sha TEXT DEFAULT '', pre_sha TEXT DEFAULT '',
+  tip_sha TEXT DEFAULT '', patch_id TEXT DEFAULT '', task_patch_id TEXT DEFAULT '', updated_at REAL,
+  PRIMARY KEY (op_id, task_id)
+);
+CREATE INDEX IF NOT EXISTS op_tasks_task ON op_tasks(task_id)
+"""
+
+
+def _db_migration_8(con: sqlite3.Connection) -> None:
+    """7 -> 8: integration candidates (T19)."""
+    _add_missing_columns(con, "merge_ops", [("candidate_sha", "TEXT DEFAULT ''"), ("candidate_branch", "TEXT DEFAULT ''"),
+                                            ("parent_op", "TEXT DEFAULT ''"), ("integration_seq", "INTEGER DEFAULT 0"),
+                                            ("single_only", "INTEGER DEFAULT 0"), ("held", "INTEGER DEFAULT 0")])
+    _add_missing_columns(con, "evidence", [("stage", "TEXT DEFAULT 'task'")])
+    for stmt in INTEGRATION_DDL.split(";"):
+        if stmt.strip():
+            con.execute(stmt)
+
+
 # Entry n takes the database from version n to n + 1. Every step must be safe to re-run on a database that
 # already has its changes: a ``user_version`` of 1 may or may not have had migration 1 applied (see above).
 DB_MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None]]] = [
@@ -270,6 +303,7 @@ DB_MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None]]] = [
     ("immutable acceptance-check evidence bound to the tested commit", _db_migration_5),
     ("narrow, expiring, auditable permission grants", _db_migration_6),
     ("tasks keep their interface contracts (produces, consumes)", _db_migration_7),
+    ("integration candidates: the integration queue, op_tasks and evidence stages", _db_migration_8),
 ]
 assert len(DB_MIGRATIONS) == DB_VERSION
 
@@ -699,6 +733,37 @@ class Store:
             cur = self.db.execute(f"UPDATE merge_ops SET cancel_requested=?, updated_at=? WHERE id=? AND "
                                   f"finished_at IS NULL AND state IN ({marks})", [value, time.time(), op_id, *states])
         return cur.rowcount == 1
+
+    # ---- integration candidates (T19) ---------------------------------------------------------
+    def add_op_task(self, op_id: str, task_id: str, position: int, **fields: Any) -> None:
+        unknown = set(fields) - set(OP_TASK_COLS)
+        if unknown:
+            raise ValueError(f"unknown op_tasks columns: {sorted(unknown)}")
+        row = {"op_id": op_id, "task_id": task_id, "position": position, "updated_at": time.time(), **fields}
+        with self.transaction():
+            self.db.execute(f"INSERT OR REPLACE INTO op_tasks({','.join(row)}) VALUES({','.join('?' * len(row))})",
+                            list(row.values()))
+
+    def update_op_task(self, op_id: str, task_id: str, **fields: Any) -> None:
+        unknown = set(fields) - set(OP_TASK_COLS)
+        if unknown:
+            raise ValueError(f"unknown op_tasks columns: {sorted(unknown)}")
+        row = dict(fields, updated_at=time.time())
+        with self.transaction():
+            self.db.execute(f"UPDATE op_tasks SET {','.join(f'{k}=?' for k in row)} WHERE op_id=? AND task_id=?",
+                            [*row.values(), op_id, task_id])
+
+    def op_tasks(self, op_id: str) -> list[dict[str, Any]]:
+        """The tasks an integration op carries, in their recorded order."""
+        with self._lock:
+            rows = self.db.execute("SELECT * FROM op_tasks WHERE op_id=? ORDER BY position", (op_id,)).fetchall()
+        return [{c: r[c] for c in OP_TASK_COLS} for r in rows]
+
+    def task_op_links(self, task_id: str) -> list[dict[str, Any]]:
+        """Every integration op a task was part of, oldest first."""
+        with self._lock:
+            rows = self.db.execute("SELECT * FROM op_tasks WHERE task_id=? ORDER BY rowid", (task_id,)).fetchall()
+        return [{c: r[c] for c in OP_TASK_COLS} for r in rows]
 
     # ---- acceptance-check evidence (T15) ------------------------------------------------------
     # Insert-only: there is no update or delete method, and triggers in the database refuse both.

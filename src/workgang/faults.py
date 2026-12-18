@@ -52,6 +52,13 @@ POINTS: dict[str, str] = {
     "rollback.before_cas": "rollback LANDING intent recorded, main not yet moved back",
     "rollback.after_cas": "main moved back, tags and tasks not yet updated",
     "rollback.after_tags": "rollback tags deleted, ledger and tasks not yet updated",
+    # integration candidates (T19; .workgang/reviews/T18.md, section 9)
+    "integration.after_build": "integration candidate built in the integration worktree, not yet recorded",
+    "integration.gate.during": "integration check subprocess killed",
+    "integration.after_tags": "rollback tags created for every task in the candidate, not yet recorded",
+    "integration.after_cas": "main moved to the candidate (several tasks), nothing recorded (the key case)",
+    "integration.after_task_finish": "one task of a landed candidate finished, the next not yet",
+    "integration.cleanup.during": "a failed candidate's branch deleted, its logs not yet removed",
     "db.write_fails": "a 'persist after' write fails: the database is behind git",
     "reconcile.after_step": "reconciliation of one open op done, the next not yet started",
 }

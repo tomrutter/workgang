@@ -45,6 +45,7 @@ for this. A database from a newer Workgang is refused.
 | 5 | Unreleased | An `evidence` table: one immutable row per run of a `command` acceptance check by the merge gate, bound to the commit it tested. |
 | 6 | Unreleased | A `grants` table of permission grants (scope, pattern or exact action, expiry, who granted them, uses, revocation). Earlier "always allow" answers and a task's extra permissions move into it as grants. |
 | 7 | Unreleased | Tasks have `produces` and `consumes` columns (their interface contracts, as JSON). |
+| 8 | Unreleased | Integration candidates: `merge_ops` gains `candidate_sha`, `candidate_branch`, `parent_op`, `integration_seq`, `single_only` and `held`; a new `op_tasks` table links an integration operation to its tasks in order; evidence rows get a `stage` (`task` or `integration`). |
 
 ## What Workgang does with older and newer files
 

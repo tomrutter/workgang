@@ -1,5 +1,6 @@
 import json
 import pytest
+import sys
 import time
 
 from conftest import git, run
@@ -1887,3 +1888,27 @@ def test_contract_readiness_and_approved_change_flags_consumers(engine, repo):
     assert report["consumes"][0]["stale"] is True
     assert "Approved a change to the published contract `api/users.md`" in \
         (repo / ".workgang/context/decisions.md").read_text()
+
+
+# ---- integration candidates (T19) ----------------------------------------------------------------
+def test_integration_gate_keeps_a_combined_break_off_main(engine, repo, tmp_path):
+    """End to end with the fake runner: two tasks each pass their own gate, but main + both fails the project-level
+    integration check. The first lands through its candidate; the second is checked on top of it, fails, and goes
+    back for repair (stage ``integration``) until its fix attempts run out. Main never holds the second change."""
+    script = tmp_path / "together.py"
+    script.write_text("import pathlib, sys\n"
+                      "sys.exit(1 if pathlib.Path('x.txt').exists() and pathlib.Path('y.txt').exists() else 0)\n",
+                      newline="\n")
+    engine.config.data["gate"]["integration_commands"] = [f'"{sys.executable}" "{script}"']
+    p = plan_of(engine)
+    a = engine.create_task(p.id, "X", "build", "fake: write x.txt x\nfake: commit add x")
+    b = engine.create_task(p.id, "Y", "build", "fake: write y.txt y\nfake: commit add y")
+    run(engine.wait_idle())
+    files = git(repo, "ls-tree", "-r", "--name-only", "main").splitlines()
+    assert "x.txt" in files and "y.txt" not in files
+    done, broken = sorted([engine.store.task(a.id), engine.store.task(b.id)], key=lambda t: t.status != Status.DONE)
+    assert done.status == Status.DONE and broken.status == Status.ERROR
+    stages = {e["data"]["stage"] for e in engine.store.events(broken.id) if e["type"] == "gate_failed"}
+    assert stages == {"integration"}
+    item = next(i for i in engine.store.inbox() if i.task_id == broken.id)
+    assert item.payload.get("stage") == "integration" and item.payload.get("branch", "").startswith("workgang/int/")
