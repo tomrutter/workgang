@@ -93,3 +93,19 @@ def test_smoke_workflow_runs_the_action_twice_from_the_checkout():
     assert len(uses) == 2
     assert all(u["with"]["runner"] == "fake" and u["with"]["workgang-version"] == "local" for u in uses)
     assert uses[0]["with"]["fresh"] == "true" and "fresh" not in uses[1]["with"]
+
+
+def test_docs_page_is_optional_listed_and_its_commands_exist(capsys):
+    import pytest
+    from workgang.cli import main
+    page = (ROOT / "docs/github-actions.md").read_text(encoding="utf-8")
+    assert "(optional)" in page.splitlines()[0] and "recommended way" in page[:600]
+    assert '"github-actions.md"' in (ROOT / "zensical.toml").read_text(encoding="utf-8")
+    assert "docs/github-actions.md" in (ROOT / "README.md").read_text(encoding="utf-8")
+    used = set(re.findall(r"`(?:WORKGANG_CI=1 )?workgang ([a-z-]+)", page))
+    assert {"run", "state", "github", "doctor", "respond"} <= used
+    for sub in sorted(used):
+        with pytest.raises(SystemExit) as ex:
+            main([sub, "--help"])
+        assert ex.value.code == 0, sub
+    capsys.readouterr()

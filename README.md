@@ -127,6 +127,7 @@ The same pages make up the [website](https://tomrutter.github.io/workgang/), wit
 | [Remote access](https://github.com/tomrutter/workgang/blob/main/docs/remote-access.md) | Checking in from your phone |
 | [Migrating existing work](https://github.com/tomrutter/workgang/blob/main/docs/migrating.md) | Import plans and tasks from Task Master, Backlog.md, spec-kit, TODO.md and more |
 | [Claude Code plugin](https://github.com/tomrutter/workgang/blob/main/docs/claude-code-plugin.md) | Skills and an MCP server that let any Claude Code session read, plan and drive a Workgang project |
+| [GitHub Actions (optional)](https://github.com/tomrutter/workgang/blob/main/docs/github-actions.md) | Scheduled, unattended runs with no machine left on; local runs stay the recommended way |
 | [Compatibility and upgrades](https://github.com/tomrutter/workgang/blob/main/docs/compatibility.md) | Versioned `.workgang/` formats and `workgang upgrade` |
 | [Production readiness](https://github.com/tomrutter/workgang/blob/main/docs/production-readiness.md) | An honest status of crash recovery, sandboxing, secrets, platforms and more, with the tests behind each |
 | [Design decisions](https://github.com/tomrutter/workgang/blob/main/docs/PLAN.md) | Why Workgang is built the way it is |
