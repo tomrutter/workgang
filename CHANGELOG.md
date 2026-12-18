@@ -4,7 +4,13 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- Structured acceptance checks. A task's front matter can list `acceptance:` checks, each with an `id`, `kind` (`command`, `human`, or advisory `review`), `command`, `description` and `required`. They round-trip through task files, `POST`/`PATCH /api/tasks`, the MCP `create_task`/`edit_task` tools and planner proposals. Invalid checks are refused with a message naming the check; a build task without a command check is accepted with a warning (`acceptance_warnings`). Running the checks in the merge gate comes later. See [Concepts](https://tomrutter.github.io/workgang/concepts/#acceptance-checks).
+
 ### Changed
+
+- **`.workgang/` schema 2.** Task files may now carry `acceptance:`, so Workgang writes `schema: 2` (and `schema = 2` in `config.toml`). Run `workgang upgrade` on a 0.2.0 project; only the schema markers change. Workgang 0.2.0 refuses schema 2 files rather than dropping the checks. `state.db` moves to `user_version` 3 (a new `acceptance` column), upgraded automatically when it opens.
 
 - Every task status change is recorded as a structured event in the same database transaction as the change: previous and new status, who caused it (`user`, `scheduler`, `agent`, `backend`, `git`, `ci` or `system`) and a one-line reason, plus the plan, goal and session. Events are append-only; the database refuses to change or delete them.
 - `.workgang/state.db` now has its own version (`user_version` 2), separate from the `.workgang/` file schema. Workgang upgrades an older database in place when it opens it, after backing it up to `.git/workgang-backups/`. Older Workgang releases cannot open an upgraded database. See [Compatibility and upgrades](https://tomrutter.github.io/workgang/compatibility/#the-statedb-version).

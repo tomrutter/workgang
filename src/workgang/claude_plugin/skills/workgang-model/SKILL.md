@@ -23,12 +23,27 @@ A task's spec fields:
 |---|---|
 | `title` | One line |
 | `kind` | `plan`, `build`, `grill`, `review` or `external` (below) |
-| `body` | Markdown spec, including acceptance criteria |
+| `body` | Markdown spec, including the narrative acceptance criteria |
+| `acceptance` | Structured acceptance checks (below); build tasks should have at least one `command` check |
 | `depends_on` | Ids of tasks that must be `done` first (may be in other plans) |
 | `priority` | Higher runs first (default 0) |
 | `estimate` | Relative size, 1 = typical |
 | `scope` | Write scope: globs such as `packages/api/**`; empty = the plan's default, or anywhere |
 | `model`, `effort`, `agent` | Optional per-task model (`haiku`, `opus`, ...), reasoning effort (`low` to `max`) and agent profile from `[agents.<name>]` |
+
+Each acceptance check has an `id` (unique in the task: letters, digits, `.`, `_`, `-`), a `kind`, an
+optional `description`, a `command` (command checks only) and `required` (default `true`, `false` for
+review checks):
+
+| Check kind | What it means |
+|---|---|
+| `command` | A shell command run in the worktree; exit code 0 passes. Only the merge gate's run (after rebase) counts as evidence |
+| `human` | A person confirms it; `description` says what to check |
+| `review` | Advisory: recorded, never satisfies `required`, so it can't be required |
+
+Invalid checks (unknown keys, a duplicate id, a command check without a command, ...) are refused with
+a message naming the check. A build task without a command check is accepted with a warning
+(`acceptance_warnings` on the task in the API).
 
 Runtime fields, kept by Workgang: `status`, `session_id`, `outcome` (summary for dependants), `error`,
 `fix_attempts`, `cost_usd`, `context_tokens`, `handoffs`, `tier` (model escalations), `pr_number`,
@@ -171,6 +186,15 @@ depends_on:
 scope:
 - src/storage/**
 model: haiku
+acceptance:
+- id: tests
+  kind: command
+  command: pytest tests/test_storage.py
+  required: true
+- id: schema-reviewed
+  description: The table layout matches the T2 decision
+  kind: human
+  required: true
 ---
 
 Store items in SQLite at `data/app.db`.

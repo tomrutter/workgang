@@ -24,7 +24,8 @@ A file without `schema` is **schema 0**, the format Workgang 0.1.0 wrote.
 | Schema | Written by | Changes |
 |---|---|---|
 | 0 | 0.1.0 | The first format (no `schema` key). |
-| 1 | 0.2.0 and later | Records `schema` in every file. Task files may carry an optional `deadline`. |
+| 1 | 0.2.0 | Records `schema` in every file. Task files may carry an optional `deadline`. |
+| 2 | Unreleased | Task files may carry an optional `acceptance:` list of structured checks (see [Concepts](concepts.md#acceptance-checks)). Nothing else changes, so the migration from schema 1 only updates the `schema` marker; the bump exists so that Workgang 0.2.0 refuses files that may hold checks rather than silently dropping them when it rewrites a task. |
 
 ### The `state.db` version
 
@@ -39,6 +40,7 @@ for this. A database from a newer Workgang is refused.
 | 0 | 0.1.0, 0.2.0 | The original layout, with columns added ad hoc. |
 | 1 | `workgang upgrade` in 0.2.0 | The same layout; 0.2.0 stored the file schema here. |
 | 2 | Unreleased | Events are structured (previous and new status, actor, reason, plan and goal, session, commit and operation ids) and append-only. Status events written before have `v = 0`, with the previous and new status filled in from their data. |
+| 3 | Unreleased | Tasks have an `acceptance` column (their checks, as JSON). |
 
 ## What Workgang does with older and newer files
 

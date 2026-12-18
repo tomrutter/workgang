@@ -17,7 +17,7 @@ from .specs import SchemaError
 # SCHEMA_VERSION (decision T2/1A): ``Store`` migrates an older database in place when it opens it, after copying
 # it to ``<git dir>/workgang-backups/``. ``user_version`` 0 or 1 is the 0.1/0.2 layout (1 was written by
 # ``workgang upgrade`` for file schema 1), with any subset of the ad-hoc columns below.
-DB_VERSION = 2
+DB_VERSION = 3
 EVENT_V = 1   # the structured event record; ``v = 0`` marks rows written before it
 
 SCHEMA = """
@@ -65,7 +65,7 @@ CREATE INDEX IF NOT EXISTS commits_landed ON commits(landed_at);
 
 TASK_COLS = ["id", "plan_id", "title", "kind", "status", "body", "depends_on", "priority", "estimate",
              "session_id", "outcome", "fix_attempts", "cost_usd", "error", "taken_over",
-             "pending_message", "created_at", "updated_at", "context_tokens", "handoffs", "scope", "model", "effort", "agent", "tier", "pr_number", "pr_url", "deadline"]
+             "pending_message", "created_at", "updated_at", "context_tokens", "handoffs", "scope", "model", "effort", "agent", "tier", "pr_number", "pr_url", "deadline", "acceptance"]
 
 # columns added after the first release: (name, DDL) applied with ALTER TABLE when missing
 MIGRATIONS = [("context_tokens", "INTEGER DEFAULT 0"), ("handoffs", "INTEGER DEFAULT 0"), ("scope", "TEXT DEFAULT '[]'"),
@@ -126,11 +126,17 @@ def _db_migration_2(con: sqlite3.Connection) -> None:
                 "BEGIN SELECT RAISE(ABORT, 'events are append-only'); END")
 
 
+def _db_migration_3(con: sqlite3.Connection) -> None:
+    """2 -> 3: tasks keep their acceptance checks (T14), as a JSON list in canonical form."""
+    _add_missing_columns(con, "tasks", [("acceptance", "TEXT DEFAULT '[]'")])
+
+
 # Entry n takes the database from version n to n + 1. Every step must be safe to re-run on a database that
 # already has its changes: a ``user_version`` of 1 may or may not have had migration 1 applied (see above).
 DB_MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None]]] = [
     ("fold in the columns added ad hoc by 0.1 and 0.2", _db_migration_1),
     ("structured, append-only events (actor, reason, previous and new state, correlation ids)", _db_migration_2),
+    ("tasks keep structured acceptance checks", _db_migration_3),
 ]
 assert len(DB_MIGRATIONS) == DB_VERSION
 
@@ -198,7 +204,7 @@ def _row_to_task(r: sqlite3.Row) -> Task:
         context_tokens=r["context_tokens"] or 0, handoffs=r["handoffs"] or 0,
         scope=json.loads(r["scope"] or "[]"), model=r["model"] or "", effort=r["effort"] or "",
         agent=r["agent"] or "", tier=r["tier"] or 0, pr_number=r["pr_number"] or 0, pr_url=r["pr_url"] or "",
-        deadline=r["deadline"] or "",
+        deadline=r["deadline"] or "", acceptance=json.loads(r["acceptance"] or "[]"),
     )
 
 
@@ -390,6 +396,7 @@ class Store:
         vals = t.to_dict()
         vals["depends_on"] = json.dumps(t.depends_on)
         vals["scope"] = json.dumps(t.scope)
+        vals["acceptance"] = json.dumps(t.acceptance)
         vals["taken_over"] = int(t.taken_over)
         with self.transaction():
             cur = self.db.execute("SELECT status FROM tasks WHERE id=?", (t.id,)).fetchone()
@@ -427,6 +434,8 @@ class Store:
             fields["depends_on"] = json.dumps(fields["depends_on"])
         if "scope" in fields:
             fields["scope"] = json.dumps(list(fields["scope"] or []))
+        if "acceptance" in fields:
+            fields["acceptance"] = json.dumps(list(fields["acceptance"] or []))
         if "kind" in fields:
             fields["kind"] = str(Kind(fields["kind"]))
         if "taken_over" in fields:

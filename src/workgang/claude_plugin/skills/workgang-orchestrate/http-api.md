@@ -40,9 +40,9 @@ curl -s -X POST $WG/api/inbox/4/respond -H 'Content-Type: application/json' -d '
 |---|---|
 | `POST /api/goals` | `{"title", "body", "auto_plan": true}`; `auto_plan` adds a plan and a planning task |
 | `POST /api/plans` | `{"goal_id", "title", "body", "with_planner": true, "scope": ["packages/api/**"]}` |
-| `POST /api/tasks` | `{"plan_id", "title", "kind": "build", "body", "depends_on": ["T1"], "estimate": 1.0, "priority": 0, "scope": [...], "model", "effort", "agent"}` |
+| `POST /api/tasks` | `{"plan_id", "title", "kind": "build", "body", "depends_on": ["T1"], "estimate": 1.0, "priority": 0, "scope": [...], "model", "effort", "agent", "acceptance": [{"id": "tests", "kind": "command", "command": "pytest -q", "required": true}]}`. Invalid checks get a 400 naming the check; the returned task has `acceptance_warnings` (e.g. a build task with no command check) |
 | `PATCH /api/plans/{id}` | Any of `title`, `body`, `priority`, `scope` |
-| `PATCH /api/tasks/{id}` | Any of `title`, `body`, `depends_on`, `estimate`, `priority`, `kind`, `scope`, `model`, `effort`, `agent` (a dependency cycle is refused) |
+| `PATCH /api/tasks/{id}` | Any of `title`, `body`, `depends_on`, `estimate`, `priority`, `kind`, `scope`, `model`, `effort`, `agent`, `acceptance` (the whole list; `[]` clears it). A dependency cycle or an invalid check is refused |
 
 Each creation or edit is committed to main as a spec file.
 

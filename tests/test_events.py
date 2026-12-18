@@ -294,9 +294,9 @@ def test_a_0_1_0_state_db_opens_and_gains_the_new_columns(repo):
     s = Store(path)
 
     assert s.migrated_from == 0
-    assert s.db.execute("PRAGMA user_version").fetchone()[0] == DB_VERSION == 2
+    assert s.db.execute("PRAGMA user_version").fetchone()[0] == DB_VERSION >= 2
     assert {c for c, _ in store_mod.EVENT_COLUMNS} <= columns(s.db, "events")
-    assert {"deadline"} <= columns(s.db, "tasks") and "link_group" in columns(s.db, "inbox")
+    assert {"deadline", "acceptance"} <= columns(s.db, "tasks") and "link_group" in columns(s.db, "inbox")
     # the backup is the untouched 0.1.0 database, in the git directory
     assert s.backup_path is not None and s.backup_path.parent == (repo / ".git" / "workgang-backups").resolve()
     old = sqlite3.connect(s.backup_path)
@@ -352,7 +352,7 @@ def test_newer_database_is_refused(tmp_path):
     con = sqlite3.connect(path)
     con.execute(f"PRAGMA user_version = {DB_VERSION + 1}")
     con.close()
-    with pytest.raises(specs.SchemaError, match="database version 3"):
+    with pytest.raises(specs.SchemaError, match=f"database version {DB_VERSION + 1}"):
         Store(path)
 
 

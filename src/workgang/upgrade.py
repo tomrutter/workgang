@@ -65,9 +65,17 @@ def _v0_to_v1(kind: str, text: str) -> str:
     return text
 
 
+def _v1_to_v2(kind: str, text: str) -> str:
+    # 0.2.0 -> schema 2: task files may now carry an optional `acceptance:` list (T14). Nothing existing changes;
+    # the bump makes Workgang 0.2.0 refuse files that may hold checks instead of silently dropping them.
+    return text
+
+
 MIGRATIONS: list[Migration] = [
     Migration(0, "record the format version (`schema: 1`) in goal, plan and task files and config.toml",
               _v0_to_v1),
+    Migration(1, "task files may carry structured acceptance checks (`acceptance:`); existing content is unchanged",
+              _v1_to_v2),
 ]
 
 

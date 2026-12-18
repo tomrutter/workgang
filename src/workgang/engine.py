@@ -196,7 +196,8 @@ class Engine:
                 self.store.insert_task(t)
             else:
                 changes = {k: getattr(t, k) for k in ("title", "body", "depends_on", "priority", "estimate", "kind",
-                                                      "scope", "model", "effort", "agent", "deadline")
+                                                      "scope", "model", "effort", "agent", "deadline",
+                                                      "acceptance")
                            if getattr(cur, k) != getattr(t, k)}
                 if changes:
                     self.store.update_task(t.id, **changes)
@@ -466,24 +467,24 @@ class Engine:
     def _new_task(self, plan_id: str, title: str, kind: Kind | str, body: str = "",
                   depends_on: list[str] | None = None, estimate: float = 1.0, priority: int = 0,
                   status: Status = Status.BLOCKED, scope: list[str] | None = None, model: str = "",
-                  effort: str = "", agent: str = "", deadline: Any = "") -> Task:
+                  effort: str = "", agent: str = "", deadline: Any = "", acceptance: Any = None) -> Task:
         _check_model_fields({"effort": effort, "agent": agent}, self.config)
         deadline = specs.normalise_deadline(deadline)
         t = Task(id=self.store.next_id("T"), plan_id=plan_id, title=title, kind=Kind(kind), status=status,
                  body=body, depends_on=list(depends_on or []), estimate=estimate, priority=priority,
                  scope=scopes.normalise_patterns(scope), model=model.strip(), effort=effort.strip(),
-                 agent=agent.strip(), deadline=deadline)
+                 agent=agent.strip(), deadline=deadline, acceptance=specs.normalise_acceptance(acceptance))
         dag.validate([*self.store.tasks(), t])
         return self.store.insert_task(t)
 
     def create_task(self, plan_id: str, title: str, kind: Kind | str, body: str = "",
                     depends_on: list[str] | None = None, estimate: float = 1.0, priority: int = 0,
                     scope: list[str] | None = None, model: str = "", effort: str = "", agent: str = "",
-                    deadline: Any = "") -> Task:
+                    deadline: Any = "", acceptance: Any = None) -> Task:
         if self.store.plan(plan_id) is None:
             raise ValueError(f"unknown plan {plan_id}")
         t = self._new_task(plan_id, title, kind, body, depends_on, estimate, priority, scope=scope, model=model,
-                           effort=effort, agent=agent, deadline=deadline)
+                           effort=effort, agent=agent, deadline=deadline, acceptance=acceptance)
         self._commit_main([specs.write_task(self.repo, t)], f"workgang: add task {t.id} {title}")
         self.poke()
         return t
@@ -491,8 +492,10 @@ class Engine:
     def edit_task(self, task_id: str, **fields: Any) -> Task:
         allowed = {k: v for k, v in fields.items()
                    if k in ("title", "body", "depends_on", "estimate", "priority", "kind", "scope", "model",
-                            "effort", "agent", "deadline")}
+                            "effort", "agent", "deadline", "acceptance")}
         _check_model_fields(allowed, self.config)
+        if "acceptance" in allowed:
+            allowed["acceptance"] = specs.normalise_acceptance(allowed["acceptance"])
         if "deadline" in allowed:
             allowed["deadline"] = specs.normalise_deadline(allowed["deadline"])
         if "scope" in allowed:
@@ -1273,6 +1276,7 @@ class Engine:
                             estimate=float(p.get("estimate", 1.0) or 1.0),
                             scope=scopes.normalise_patterns(p.get("scope")),
                             model=str(p.get("model") or "").strip(),
+                            acceptance=_proposed_acceptance(p),
                             effort=str(p.get("effort") or "").strip() if str(p.get("effort") or "").strip() in EFFORTS
                             else ""))
         dag.validate([*existing.values(), *new])
@@ -2161,6 +2165,13 @@ def _scope_files(output: str) -> list[str]:
 
 def dumps(o: Any) -> str:
     return json.dumps(o, default=str)
+
+
+def _proposed_acceptance(p: dict[str, Any]) -> list[dict[str, Any]]:
+    try:
+        return specs.normalise_acceptance(p.get("acceptance"))
+    except ValueError as e:
+        raise ValueError(f"task '{p.get('key')}': {e}") from None
 
 
 def _check_model_fields(fields: dict[str, Any], config: Config) -> None:

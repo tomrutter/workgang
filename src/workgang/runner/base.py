@@ -85,7 +85,11 @@ class Bridge:
         if err:
             return f"Proposal rejected: {err}. Fix it and call propose_tasks again."
         self.proposed = tasks
-        return f"{len(tasks)} draft tasks recorded (replacing any earlier proposal). Now request_review."
+        bare = [str(t.get("key")) for t in tasks if str(t.get("kind", "build")) == "build"
+                and not any(isinstance(c, dict) and c.get("kind") == "command" for c in t.get("acceptance") or [])]
+        warn = (f" Warning: build task(s) {', '.join(bare)} have no command acceptance check; add one under "
+                "'acceptance' (propose again) unless there is truly nothing to run." if bare else "")
+        return f"{len(tasks)} draft tasks recorded (replacing any earlier proposal).{warn} Now request_review."
 
     def complete_task(self, summary: str) -> str:
         self.completed = summary or "(no summary)"

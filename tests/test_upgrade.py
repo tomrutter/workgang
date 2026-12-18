@@ -17,7 +17,7 @@ from workgang.upgrade import Migration, UpgradeError
 
 FIXTURES = Path(__file__).parent / "fixtures" / "schemas"
 # Every prior schema Workgang still reads, as a project written by the release that used it.
-PRIOR = {"0.1.0": 0}
+PRIOR = {"0.1.0": 0, "0.2.0": 1}
 
 
 def snapshot(fdir: Path) -> dict[str, bytes]:
@@ -70,13 +70,18 @@ def test_upgrades_every_prior_schema_and_the_result_loads(repo, release):
     assert upgrade.db_version(repo) == DB_VERSION
     assert upgrade.startup_check(repo) == []
     # only the schema line was added: the rest of each file is untouched
+    now = specs.SCHEMA_VERSION
     t2 = (fdir / "plans/P1/tasks/T2.md").read_text(encoding="utf-8")
-    assert t2 == "---\nschema: 1\n" + (FIXTURES / release / ".workgang/plans/P1/tasks/T2.md").read_text()[4:]
+    original = (FIXTURES / release / ".workgang/plans/P1/tasks/T2.md").read_text()
+    assert t2 == original.replace("---\nschema: 1\n", "---\n", 1).replace("---\n", f"---\nschema: {now}\n", 1)
     config = (fdir / "config.toml").read_text(encoding="utf-8")
     assert config.startswith("# Workgang configuration.")
-    assert "\nschema = 1\n\n[git]\n" in config
+    if PRIOR[release] == 0:
+        assert f"\nschema = {now}\n\n[git]\n" in config
+    else:
+        assert f"\nschema = {now}               # .workgang/" in config
     # one commit on main, with exactly the upgraded files; the tree is clean
-    assert "upgrade .workgang/ files to schema 1" in git(repo, "log", "-1", "--format=%s")
+    assert f"upgrade .workgang/ files to schema {now}" in git(repo, "log", "-1", "--format=%s")
     assert len(git(repo, "show", "--name-only", "--format=", "HEAD").splitlines()) == 6
     assert git(repo, "status", "--porcelain", "-uno") == ""
     # the database still opens and kept its data; an engine starts on the result
@@ -95,8 +100,9 @@ def test_dry_run_changes_nothing_on_disk(repo, capsys):
     head = git(repo, "rev-parse", "HEAD")
     main(["upgrade", "--dry-run", "--repo", str(repo)])
     out = capsys.readouterr().out
-    assert ".workgang/plans/P1/tasks/T2.md  (schema 0 -> 1)" in out
-    assert "+schema: 1" in out and "+schema = 1" in out
+    now = specs.SCHEMA_VERSION
+    assert f".workgang/plans/P1/tasks/T2.md  (schema 0 -> {now})" in out
+    assert f"+schema: {now}" in out and f"+schema = {now}" in out
     assert "Dry run: nothing was written" in out
     assert snapshot(fdir) == before
     assert git(repo, "rev-parse", "HEAD") == head
@@ -171,7 +177,7 @@ def test_newer_files_are_refused(repo, capsys):
         upgrade.upgrade(repo)
     with pytest.raises(SystemExit) as exc:
         main(["status", "--repo", str(repo)])
-    assert "understands schema 1 at most" in str(exc.value)
+    assert f"understands schema {specs.SCHEMA_VERSION} at most" in str(exc.value)
 
 
 def test_newer_database_is_refused(repo):
