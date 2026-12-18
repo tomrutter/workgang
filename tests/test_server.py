@@ -357,3 +357,85 @@ def test_mcp_get_task_includes_acceptance(engine):
     import json
     doc = json.loads(res["content"][0]["text"])
     assert {x["id"]: x["state"] for x in doc["acceptance"]["checks"]}["looks"] == "awaiting_human"
+
+
+# ---- backend capabilities in the API (T42) ----------------------------------------------------------
+def _limited_agents(engine):
+    engine.config.data["agents"] = {
+        "codex": {"type": "cli", "preset": "codex"},
+        "full": {"type": "fake", "capabilities": {"takeover": True}},
+    }
+
+
+def test_agents_endpoint_lists_capabilities_and_gaps(engine):
+    _limited_agents(engine)
+    app = create_app(engine, start_engine=False)
+    with TestClient(app, base_url=LOCAL) as c:
+        out = c.get("/api/agents").json()
+        rows = {a["name"]: a for a in out["agents"]}
+        assert out["default"] == "fake" and rows["fake"]["default"] and rows["fake"]["key"] == ""
+        assert set(rows) == {"fake", "codex", "full"}
+        fake, codex = rows["fake"]["capabilities"], rows["codex"]["capabilities"]
+        assert fake["takeover"] is False and fake["resume"] is True
+        assert [g["capability"] for g in fake["unavailable"]] == ["takeover"]
+        gaps = {g["capability"]: g for g in codex["unavailable"]}
+        assert {"takeover", "live_questions", "summarise", "tool_gating", "efforts"} <= set(gaps)
+        assert "plain shell" in gaps["takeover"]["effect"] and gaps["live_messages"]["value"] == "none"
+        assert "spending is unknown" in gaps["usage"]["effect"]
+        assert rows["full"]["capabilities"]["unavailable"] == []
+        assert "takeover" in out["fields"] and out["fields"]["takeover"]["meaning"]
+        assert out["reviewer"] == {"name": "fake", "on": False, "error": ""}
+
+
+def test_task_detail_and_snapshot_carry_capabilities(engine):
+    _limited_agents(engine)
+    app = create_app(engine, start_engine=False)
+    with TestClient(app, base_url=LOCAL) as c:
+        g = c.post("/api/goals", json={"title": "G", "auto_plan": False}).json()
+        p = c.post("/api/plans", json={"goal_id": g["id"], "title": "P", "with_planner": False}).json()
+        t = c.post("/api/tasks", json={"plan_id": p["id"], "title": "T", "agent": "codex"}).json()
+        d = c.get(f"/api/tasks/{t['id']}").json()
+        assert d["capabilities"]["takeover"] is False and d["capabilities"]["live_messages"] == "none"
+        assert any(x["capability"] == "takeover" for x in d["capabilities"]["unavailable"])
+        snap = c.get("/api/state").json()
+        assert set(snap["agent_capabilities"]) == {"", "codex"}
+        assert snap["agent_capabilities"]["codex"]["reviewer"] is True
+
+
+def test_takeover_terminal_resumes_only_with_the_takeover_capability(engine, monkeypatch):
+    import asyncio
+
+    from workgang import server
+
+    started: list[list[str]] = []
+
+    class Pty:
+        def __init__(self, argv, cwd, cols=120, rows=32, env=None):
+            self.argv, self.queue = argv, asyncio.Queue()
+
+        async def start(self):
+            started.append(self.argv)
+            self.queue.put_nowait(None)
+
+        def write(self, data): ...
+        def resize(self, cols, rows): ...
+        def close(self): ...
+
+    monkeypatch.setattr(server, "PtySession", Pty)
+    _limited_agents(engine)
+    engine.config.data["claude"]["runner"] = "claude"      # a real default backend: only the capability decides
+    plan = engine.create_plan(engine.create_goal("G", auto_plan=False).id, "P", with_planner=False)
+    tasks = {}
+    for agent in ("codex", "full"):
+        t = engine.create_task(plan.id, f"T {agent}", "build", agent=agent)
+        engine.store.update_task(t.id, session_id=f"sess-{agent}")
+        tasks[agent] = t.id
+    app = create_app(engine, start_engine=False, port=8765)
+    with TestClient(app, base_url=LOCAL) as c:
+        for agent, tid in tasks.items():
+            with c.websocket_connect(f"ws://127.0.0.1:8765/ws/term/{tid}", headers={"origin": LOCAL}) as ws:
+                msg = ws.receive_json()
+                assert msg["type"] == "started" and msg["resumed"] is (agent == "full")
+    codex_argv, full_argv = started
+    assert "--resume" not in codex_argv and not any("sess-" in a for a in codex_argv)   # a plain shell
+    assert full_argv[-2:] == ["--resume", "sess-full"]

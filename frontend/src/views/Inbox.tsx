@@ -5,6 +5,7 @@ import type { InboxItem, LintReport } from "../types";
 import { QuestionDeck } from "../components/QuestionDeck";
 import { KindTag, TaskLink, ago } from "../components/bits";
 import { Markdown } from "../components/Markdown";
+import { missingWhy } from "../components/Capabilities";
 
 /** Live questions first, then urgent blockers, then the items holding up the most work, oldest first. */
 function triageOrder(a: InboxItem, b: InboxItem): number {
@@ -351,9 +352,18 @@ function ErrorBox({ it, busy, onSubmit }: { it: InboxItem; busy: boolean; onSubm
         {blocked
           ? <button disabled={busy || !text} onClick={() => onSubmit({ action: "message", text })}>Send reply</button>
           : <button disabled={busy} onClick={() => onSubmit({ action: "retry", text })}>Retry</button>}
-        <a className="button quiet" href={`#/task/${it.task_id}/terminal`}>Take over</a>
+        <TakeOverLink taskId={it.task_id} />
         <button className="danger" disabled={busy} onClick={() => onSubmit({ action: "reject" })}>Reject task</button>
       </div>
     </div>
   );
+}
+
+/** "Take over", or a disabled button saying which capability the task's agent lacks (T42). */
+function TakeOverLink({ taskId }: { taskId: string }) {
+  const snap = live.snapshot;
+  const agent = snap?.tasks.find((t) => t.id === taskId)?.agent ?? "";
+  const why = missingWhy(snap?.agent_capabilities?.[agent], "takeover", agent);
+  if (why) return <button className="quiet" disabled title={why}>Take over</button>;
+  return <a className="button quiet" href={`#/task/${taskId}/terminal`}>Take over</a>;
 }

@@ -120,6 +120,7 @@ export interface Snapshot {
   inbox_count: number;
   handoff_context_tokens: number;
   scoped_gates: ScopedGate[];
+  agent_capabilities?: Record<string, Capabilities | null>;   // by task agent ("" = the default backend; T42)
   caps: { mode: string; max_tasks: number; max_usd: number; used_tasks: number; used_usd: number; reached: string | null } | null;
   config: { gate: string[]; auth: string; auth_label: string; tracks_cost: boolean; daily_budget_usd: number; runner: string;
     land: "merge" | "pr"; reviewer: boolean; agents: string[]; tiers: string[]; notify: boolean };
@@ -192,11 +193,33 @@ export interface TaskDetail {
   queued_mail: string[];
   schedule_reason?: ScheduleReason | null;
   acceptance?: AcceptanceReport | null;
+  capabilities?: Capabilities | null;   // the task's agent backend (T42); null when the agent is unknown
+}
+
+/** A feature a backend lacks or only partly has, with what Workgang does instead (T42). */
+export interface CapabilityGap { capability: string; value: string; meaning: string; effect: string }
+
+/** A backend's declared capabilities (T40 `Capabilities.as_dict`) plus its gaps. */
+export interface Capabilities {
+  resume: boolean; summarise: boolean; live_messages: "tool_boundary" | "turn_end" | "none"; live_questions: boolean;
+  workgang_tools: "native" | "markers"; tool_gating: "per_call" | "none"; transcript: "structured" | "lines" | "final";
+  interrupt: "graceful" | "kill"; usage: string[]; budget_enforcement: "backend" | "host" | "none"; reviewer: boolean;
+  takeover: boolean; efforts: string[]; security_profiles: string[]; session_identity: "at_start" | "at_exit" | "none";
+  model_selection: boolean; worktree: boolean;
+  unavailable: CapabilityGap[];
+}
+
+export interface AgentInfo { name: string; key: string; profile: boolean; default: boolean; capabilities: Capabilities | null; error?: string }
+export interface AgentsReport {
+  default: string;
+  reviewer: { name: string; on: boolean; error: string };
+  agents: AgentInfo[];
+  fields: Record<string, { meaning: string; effect: string }>;
 }
 
 export interface Note { id: number; task_id: string; plan_id: string; kind: string; text: string; ts: number }
 
-export interface DoctorCheck { name: string; status: "ok" | "warn" | "fail"; detail: string; fix: string }
+export interface DoctorCheck { name: string; status: "ok" | "warn" | "fail"; detail: string; fix: string; lines?: string[] }
 
 export interface LiveMessage { type: string; task_id: string | null; data: any; ts: number }
 

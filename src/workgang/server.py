@@ -193,8 +193,52 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         return secrets.compare_digest(supplied, token)
 
     # ---- state ------------------------------------------------------------------------------
+    # ---- agent capabilities (T42: the UI shows unavailable features rather than silently degrading) -----------
+    def caps_view(caps: Any) -> dict[str, Any] | None:
+        """A backend's capabilities for the UI: every field, plus the features it lacks and why that matters."""
+        from .doctor import capability_gaps
+        return None if caps is None else {**caps.as_dict(), "unavailable": capability_gaps(caps)}
+
+    def agent_caps(agent: Any) -> Any:
+        """``engine.capabilities_for`` that never breaks a page: a profile that can't be built counts as unknown."""
+        try:
+            return engine.capabilities_for(agent)
+        except (ValueError, TypeError, KeyError):
+            return None
+
+    def agents_payload() -> dict[str, Any]:
+        """Configured agents (the default backend, each ``[agents.<name>]`` profile, the reviewer) with their
+        capabilities, as the engine resolves them."""
+        from .runner import default_backend_name
+        from .runner.capabilities import FIELDS
+        default = default_backend_name(engine.config)
+        profiles = [n for n, p in (engine.config.get("agents") or {}).items() if isinstance(p, dict)]
+        rows: list[dict[str, Any]] = []
+        if default not in profiles:
+            rows.append({"name": default, "key": "", "profile": False, "default": True,
+                         "capabilities": caps_view(agent_caps(""))})
+        for n in profiles:
+            caps = agent_caps(n)
+            rows.append({"name": n, "key": n, "profile": True, "default": n == default,
+                         "capabilities": caps_view(caps), "error": "" if caps else f"agent '{n}' can't be built"})
+        reviewer: dict[str, Any] = {"name": str(engine.config.get("gate.reviewer_agent") or "").strip() or default,
+                                    "on": bool(engine.config.get("gate.reviewer")), "error": ""}
+        try:
+            engine.reviewer_backend()
+        except (ValueError, TypeError, KeyError) as e:
+            reviewer["error"] = str(e)
+        return {"default": default, "reviewer": reviewer, "agents": rows,
+                "fields": {k: {"meaning": m.replace("**", ""), "effect": e} for k, (m, e) in FIELDS.items()}}
+
     def snapshot() -> dict[str, Any]:
-        return evidence.add_summaries(engine, engine.snapshot())
+        snap = evidence.add_summaries(engine, engine.snapshot())
+        # capabilities of each agent a task names ("" = the default backend), for take-over links outside the task page
+        keys = {""} | {str(t.get("agent") or "") for t in snap.get("tasks", [])}
+        snap["agent_capabilities"] = {k: caps_view(agent_caps(k)) for k in sorted(keys)}
+        return snap
+
+    async def agents(_r: Request) -> Response:
+        return _json(agents_payload())
 
     async def state(_r: Request) -> Response:
         return _json(snapshot())
@@ -209,6 +253,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
             return _err(e, 404)
         t = engine.store.task(r.path_params["id"])
         d["acceptance"] = evidence.task_report(engine, t) if t is not None else None
+        d["capabilities"] = caps_view(agent_caps(t)) if t is not None else None
         return _json(d)
 
     async def evidence_log(r: Request) -> Response:
@@ -531,18 +576,24 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
             await ws.send_text(json.dumps({"type": "error", "text": str(e)}))
             await ws.close()
             return
-        fake = engine.config.get("claude.runner") == "fake"
-        argv = takeover_command(info["session_id"], engine.config.get("claude.cli_path", ""), fake=fake)
+        # `claude --resume` only for a backend with the takeover capability (T40/T42): any other agent's session id
+        # means nothing to Claude Code, so the terminal is a plain shell in the worktree
+        task = engine.store.task(tid)
+        caps = agent_caps(task) if task is not None else None
+        resumable = bool(caps and caps.takeover) and engine.config.get("claude.runner") != "fake"
+        argv = takeover_command(info["session_id"] if resumable else None, engine.config.get("claude.cli_path", ""),
+                                fake=not resumable)
         cols = int(ws.query_params.get("cols", 120))
         rows = int(ws.query_params.get("rows", 32))
-        pty = PtySession(argv, Path(info["cwd"]), cols, rows, env=None if fake else auth.session_env(engine.config))
+        pty = PtySession(argv, Path(info["cwd"]), cols, rows,
+                         env=auth.session_env(engine.config) if resumable else None)
         try:
             await pty.start()
         except Exception as e:
             await ws.send_text(json.dumps({"type": "error", "text": f"could not start terminal: {e}"}))
             await ws.close()
             return
-        await ws.send_text(json.dumps({"type": "started", "argv": argv, "cwd": info["cwd"]}))
+        await ws.send_text(json.dumps({"type": "started", "argv": argv, "cwd": info["cwd"], "resumed": resumable}))
 
         async def pump_out() -> None:
             while True:
@@ -613,6 +664,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         Route("/api/broadcast", broadcast, methods=["POST"]),
         Route("/api/notes", notes),
         Route("/api/doctor", doctor),
+        Route("/api/agents", agents),
         Route("/api/prs/poll", poll_prs, methods=["POST"]),
         Route("/api/tasks/{id}/takeover_end", takeover_end, methods=["POST"]),
         Route("/api/inbox", inbox),

@@ -108,3 +108,19 @@ def test_doctor_pr_mode_needs_a_remote(repo, monkeypatch):
     checks = {c.name: c for c in run_checks(repo)}
     assert checks["Remote"].status == "fail"
     assert "GitHub CLI" in checks
+
+
+def test_doctor_lists_backends_and_capabilities(repo, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    (repo / ".workgang").mkdir()
+    (repo / ".workgang" / "config.toml").write_text(
+        '[gate]\nreviewer = true\nreviewer_agent = "weak"\n'
+        '[agents.codex]\ntype = "cli"\npreset = "codex"\n'
+        '[agents.weak]\ntype = "fake"\ncapabilities = { reviewer = false }\n')
+    checks = {c.name: c for c in run_checks(repo)}
+    claude, codex, weak = checks["Backend 'claude'"], checks["Backend 'codex'"], checks["Backend 'weak'"]
+    assert claude.status == "ok" and "default" in claude.detail and "takeover" in claude.lines[0]
+    assert codex.status == "ok" and any(x.startswith("lacks takeover") for x in codex.lines)
+    assert weak.status == "fail" and "reviewer" in weak.detail and "gate.reviewer_agent" in weak.fix
+    text = render(list(checks.values()))
+    assert "Backend 'codex': type cli" in text and "       lacks live_questions (no):" in text
