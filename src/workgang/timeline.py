@@ -72,6 +72,10 @@ def summary(r: dict[str, Any]) -> str:
             f" ({p['model']})" if p.get("model") else "")
     if typ == "result":
         return f"session turn ended ({p.get('subtype', '')})"
+    if typ == "session":   # backend lifecycle events (T39)
+        ev = str(p.get("event") or "")
+        detail = p.get("signal") or p.get("code") or p.get("by") or ""
+        return f"session {ev}" + (f" ({detail})" if detail else "")
     if typ == "inbox":
         item = p.get("item") or {}
         return f"inbox #{item.get('id', '?')} {item.get('type', '')} {'opened' if item.get('open') else 'closed'}"

@@ -1,4 +1,6 @@
-"""Runner interface shared by the real Claude runner and the fake runner used in tests."""
+"""Shared pieces of the runner package: the ``Bridge`` that records what a session signalled (the engine's
+``Host`` keeps it), the ``Mailbox``, and the pre-protocol ``Runner`` interface (``RunContext``/``RunResult``),
+kept for one release as an adapter over ``protocol.AgentBackend`` (see ``host.run_legacy``)."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -163,6 +165,7 @@ class RunResult:
 
 
 class Runner(Protocol):
+    """Deprecated: implement ``protocol.AgentBackend``. ``host.LegacyRunner`` provides ``run`` for a backend."""
     # False for runners that can't resume a session: the engine then sends a full briefing each run
     supports_resume: bool
 

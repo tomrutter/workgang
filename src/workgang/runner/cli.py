@@ -18,12 +18,13 @@ import re
 import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from ..gitops import Git
-from .base import RunContext, RunResult
+from .host import LegacyRunner
+from .protocol import (USER_QUESTION, Capabilities, Host, SessionRef, SessionSpec, StreamSession, Summary)
 
 BRIEFING = ".workgang-briefing.md"
 MARK = "WORKGANG-RESULT:"
@@ -124,15 +125,41 @@ def _kill(proc: asyncio.subprocess.Process) -> None:
         proc.kill()
 
 
-class CliRunner:
-    def __init__(self, raw: dict[str, Any]):
+class CliBackend(LegacyRunner):
+    """An agent CLI as a backend. It can't take live messages (``send_message`` queues them for the next run),
+    its tool calls can't be gated, and it reports through marker lines at exit."""
+    name = "cli"
+
+    def __init__(self, raw: dict[str, Any], name: str = ""):
         self.profile = profile(raw)
         if not self.profile.get("command"):
             raise ValueError("a cli agent profile needs `command` (or a known `preset`)")
-        self.supports_resume = bool(self.profile.get("resume_command") and self.profile.get("session_pattern"))
+        if name:
+            self.name = name
+        self._resume = bool(self.profile.get("resume_command") and self.profile.get("session_pattern"))
 
-    def _argv(self, ctx: RunContext, prompt: str) -> list[str]:
-        resume = bool(ctx.session_id and self.supports_resume)
+    def capabilities(self) -> Capabilities:
+        return Capabilities(resume=self._resume, summarise=False, live_messages="none")
+
+    async def start(self, spec: SessionSpec, host: Host) -> StreamSession:
+        return StreamSession(lambda s: self._produce(s, spec, host, None, spec.message), backend=self.name,
+                             host=host, live_messages=False)
+
+    async def resume(self, ref: SessionRef, message: str, spec: SessionSpec, host: Host) -> StreamSession:
+        if not self._resume:
+            raise ValueError(f"agent profile {self.name!r} can't resume sessions")
+        return StreamSession(lambda s: self._produce(s, spec, host, ref, message), backend=self.name, host=host,
+                             ref=ref, resumed=True, live_messages=False)
+
+    async def summarise(self, ref: SessionRef, spec: SessionSpec) -> Summary:
+        return Summary("", None)   # no handoff summaries: the engine falls back to the branch's git log
+
+    def takeover_argv(self, ref: SessionRef | None, spec: SessionSpec) -> list[str] | None:
+        return None
+
+    def _argv(self, ctx: Any, prompt: str) -> list[str]:
+        """The command line; ``ctx`` needs ``session_id``, ``model``, ``effort`` and ``cwd``."""
+        resume = bool(ctx.session_id and self._resume)
         template = list(self.profile["resume_command"] if resume else self.profile["command"])
         values = {"prompt": prompt, "session_id": ctx.session_id or "", "model": ctx.model, "effort": ctx.effort,
                   "cwd": str(ctx.cwd)}
@@ -146,15 +173,15 @@ class CliRunner:
             argv[0] = exe
         return argv
 
-    def _write_briefing(self, ctx: RunContext) -> Path:
-        path = ctx.cwd / BRIEFING
-        text = ctx.message + "\n" + (REVIEW_CONTRACT if ctx.role == "reviewer" else CONTRACT)
+    def _write_briefing(self, cwd: Path, message: str, role: str) -> Path:
+        path = cwd / BRIEFING
+        text = message + "\n" + (REVIEW_CONTRACT if role == "reviewer" else CONTRACT)
         path.write_text(text, encoding="utf-8", newline="\n")
         try:
-            g = Git(ctx.cwd)
-            common = Path(g.out("rev-parse", "--git-common-dir", cwd=ctx.cwd))
+            g = Git(cwd)
+            common = Path(g.out("rev-parse", "--git-common-dir", cwd=cwd))
             if not common.is_absolute():
-                common = (ctx.cwd / common).resolve()
+                common = (cwd / common).resolve()
             excl = common / "info" / "exclude"
             excl.parent.mkdir(parents=True, exist_ok=True)
             have = excl.read_text(encoding="utf-8") if excl.exists() else ""
@@ -165,92 +192,81 @@ class CliRunner:
             pass   # not a git checkout (tests); the merge gate would still commit it, which is harmless
         return path
 
-    async def run(self, ctx: RunContext) -> RunResult:
-        cfg = ctx.config
-        res = RunResult(session_id=ctx.session_id)
-        self._write_briefing(ctx)
+    async def _produce(self, s: StreamSession, spec: SessionSpec, host: Host, ref: str | None, message: str) -> None:
+        cwd = spec.cwd
+        self._write_briefing(cwd, message, spec.role)
         mode = str(self.profile.get("prompt_mode") or "file")
         instruction = (f"Read {BRIEFING} in the current directory and do what it says. "
                        "End with the report it asks for.")
-        prompt = ctx.message if mode == "arg" else instruction
-        argv = self._argv(ctx, prompt)
+        prompt = message if mode == "arg" else instruction
+        argv = self._argv(SimpleNamespace(session_id=ref, model=spec.model, effort=spec.effort, cwd=cwd), prompt)
         env = {**os.environ, **{str(k): str(v) for k, v in (self.profile.get("env") or {}).items()}}
-        ctx.emit("run_command", {"argv": [Path(argv[0]).name, *argv[1:]][:40]})
+        shown = [Path(argv[0]).name, *argv[1:]][:40]
         try:
             proc = await asyncio.create_subprocess_exec(
-                *argv, cwd=str(ctx.cwd), env=env,
+                *argv, cwd=str(cwd), env=env,
                 stdin=asyncio.subprocess.PIPE if mode == "stdin" else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         except (FileNotFoundError, PermissionError, OSError) as e:
-            res.is_error, res.error = True, f"could not start {argv[0]}: {e}"
-            return res
+            s.fail("backend_error", f"could not start {argv[0]}: {e}")
+            return
+        s.started(ref or "", model=spec.model, argv=shown)
         if mode == "stdin" and proc.stdin:
-            proc.stdin.write((ctx.message + "\n" + CONTRACT).encode("utf-8"))
+            proc.stdin.write((message + "\n" + CONTRACT).encode("utf-8"))
             await proc.stdin.drain()
             proc.stdin.close()
-        stall = float(cfg.get("limits.stall_timeout_min") or 15) * 60
-        deadline = time.monotonic() + float(cfg.get("limits.task_timeout_min") or 90) * 60
         out: list[str] = []
         chunk: list[str] = []
         assert proc.stdout is not None
         try:
             while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("task timeout reached")
-                try:
-                    raw = await asyncio.wait_for(proc.stdout.readline(), timeout=min(stall, remaining))
-                except asyncio.TimeoutError:
-                    raise TimeoutError(f"no output for {int(stall // 60)} min (stalled)")
+                raw = await proc.stdout.readline()
                 if not raw:
                     break
                 line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
                 out.append(line)
                 chunk.append(line)
                 if len(chunk) >= 40:
-                    ctx.emit("assistant", {"text": "\n".join(chunk)[-6000:]})
+                    s.progress("output", "\n".join(chunk)[-6000:])
                     chunk = []
             await proc.wait()
-        except TimeoutError as e:
-            _kill(proc)
-            res.is_error, res.error = True, str(e)
-        except asyncio.CancelledError:
+        except asyncio.CancelledError:   # interrupted (the engine's watchdog, take-over, cancel)
             _kill(proc)
             raise
         if chunk:
-            ctx.emit("assistant", {"text": "\n".join(chunk)[-6000:]})
+            s.progress("output", "\n".join(chunk)[-6000:])
         text = "\n".join(out)
         if pat := self.profile.get("session_pattern"):
             if m := re.search(str(pat), text):
-                res.session_id = m.group(1)
-                ctx.on_session(res.session_id)
-        ctx.emit("result", {"subtype": "exit", "exit_code": proc.returncode, "text": text[-2000:]})
-        if res.is_error:
-            return res
+                s.set_ref(m.group(1))
+        s.flush_usage(turn={"subtype": "exit", "exit_code": proc.returncode, "text": text[-2000:]})
         parsed = parse_output(text)
         for kind, note in parsed["notes"]:
-            ctx.bridge.share_note(kind, note)
-        if ctx.role == "reviewer":
+            host.signal("note", {"kind": kind, "text": note})
+        if spec.role == "reviewer":
             if parsed["review"]:
-                ctx.bridge.submit_review(*parsed["review"])
+                verdict, comments = parsed["review"]
+                host.signal("verdict", {"verdict": verdict, "comments": comments})
             elif proc.returncode != 0:
-                res.is_error, res.error = True, f"exit code {proc.returncode}: {text[-1500:]}"
-            return res
+                s.fail("backend_error", f"exit code {proc.returncode}: {text[-1500:]}")
+            return
         verb = parsed["result"]
         if verb == "done":
-            ctx.bridge.complete_task(parsed["summary"] or parsed["arg"] or text[-1500:])
+            summary = parsed["summary"] or parsed["arg"] or text[-1500:]
+            host.signal("complete", {"summary": summary})
+            s.complete(summary, "complete")
         elif verb == "blocked":
-            ctx.bridge.report_blocked(parsed["arg"] or parsed["summary"] or "(no reason given)")
+            host.signal("blocked", {"reason": parsed["arg"] or parsed["summary"] or "(no reason given)"})
         elif verb == "question":
-            ctx.bridge.ask_user([{"question": parsed["arg"] or parsed["summary"]}], "")
+            qs = [{"question": parsed["arg"] or parsed["summary"]}]
+            s.emit(USER_QUESTION, questions=qs, context="", source="marker", live=False)
+            host.signal("question", {"questions": qs, "context": ""})
         elif verb == "review":
-            ctx.bridge.request_review(parsed["arg"], parsed["summary"])
+            host.signal("review", {"path": parsed["arg"], "summary": parsed["summary"]})
         elif proc.returncode != 0:
-            res.is_error, res.error = True, f"exit code {proc.returncode}: {text[-1500:]}"
+            s.fail("backend_error", f"exit code {proc.returncode}: {text[-1500:]}")
         else:
-            res.is_error, res.error = True, (f"the agent ended without a `{MARK}` line. Its last output:\n"
-                                             f"{text[-1500:]}")
-        return res
+            s.fail("no_signal", f"the agent ended without a `{MARK}` line. Its last output:\n{text[-1500:]}")
 
-    async def summarise(self, ctx: RunContext) -> tuple[str, float]:
-        return "", 0.0   # no handoff summaries: the engine falls back to the branch's git log
+
+CliRunner = CliBackend

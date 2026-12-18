@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import context as ctxmod
-from . import auth, dag, evidence, ledger, merge, permissions, redact, scopes, specs
+from . import auth, dag, evidence, ledger, merge, permissions, planlint, redact, scopes, specs
 from .config import DEFAULT_TOML, Config
 from .gitops import Git, GitError
 from .models import (ACTIVE, HUMAN_KINDS, TERMINAL, Goal, InboxType, Kind, Mode, Plan, Status, Task)
@@ -18,7 +18,8 @@ from .questions import answer_of, format_answers
 from .github import GitHubCli, GitHubError
 from .models import EFFORTS
 from .notify import Notifier
-from .runner import Bridge, Mailbox, RunContext, Runner, make_runner
+from .runner import (AgentBackend, Bridge, BridgeHost, Session, SessionEvent, SessionSpec, Timeouts,
+                     default_backend_name, drive, make_backend, profile_backend, record, to_result)
 from .store import CANCEL_TAKEOVER, CANCEL_USER, Store
 
 log = logging.getLogger("workgang")
@@ -118,7 +119,7 @@ class Schedule:
 
 
 class Engine:
-    def __init__(self, repo: Path | str, runner: Runner | None = None, config: Config | None = None):
+    def __init__(self, repo: Path | str, runner: AgentBackend | None = None, config: Config | None = None):
         self.repo = Path(repo).resolve()
         self.fdir = self.repo / ".workgang"
         self.fdir.mkdir(parents=True, exist_ok=True)
@@ -127,7 +128,10 @@ class Engine:
         self.git = Git(self.repo, self.config.get("git.main_branch", "main"), Path(wt_root) if wt_root else None)
         self.store = Store(self.fdir / "state.db")
         self.store.redactor = redact.for_config(lambda: self.config)   # secrets redacted on event write (T12)
-        self.runner: Runner = runner or make_runner(self.config.get("claude.runner", "claude"))
+        # the default agent backend (T38 decision 5: agents.default, or the claude.runner alias)
+        self.runner: AgentBackend = runner or make_backend(default_backend_name(self.config), self.config)
+        if not callable(getattr(self.runner, "start", None)):
+            raise TypeError("Engine needs an AgentBackend (runner.protocol); wrap an old Runner in a backend")
         self.running: dict[str, asyncio.Task[Any]] = {}
         # every run coroutine until it fully ends: a run leaves `running` when its session ends, but goes on
         # to review and merge its work, which wait_idle must also wait for
@@ -140,8 +144,9 @@ class Engine:
         self._status_dirty = True
         self._loop_task: asyncio.Task[Any] | None = None
         self.live_waits: dict[int, asyncio.Future[dict[str, Any]]] = {}
-        self.mailboxes: dict[str, Mailbox] = {}       # running sessions' message queues, by task id
-        self._agent_runners: dict[str, Runner] = {}
+        self.sessions: dict[str, Session] = {}        # running backend sessions, by task id
+        self._backends: dict[str, AgentBackend] = {}  # per [agents.<name>] profile
+        self._stop_by: dict[str, str] = {}            # why a run is being stopped: user | takeover
         self.github: Any = None                       # GitHubCli, created on first use (tests inject a fake)
         self._last_pr_poll = 0.0
         self.notifier = Notifier(lambda: self.config, self._task_title,
@@ -257,6 +262,11 @@ class Engine:
     @property
     def max_parallel(self) -> int:
         return int(self.store.get_setting("max_parallel", self.config.get("limits.max_parallel", 2)))
+
+    @property
+    def mailboxes(self) -> dict[str, Session]:
+        """Running sessions that take messages, by task id (the pre-protocol name)."""
+        return self.sessions
 
     def set_max_parallel(self, n: int) -> None:
         self.store.set_setting("max_parallel", max(0, int(n)))
@@ -426,18 +436,18 @@ class Engine:
         if not task.agent:
             return {}
         prof = (self.config.get("agents") or {}).get(task.agent)
-        if prof is None:
+        if not isinstance(prof, dict):
             raise ValueError(f"unknown agent '{task.agent}' (define it under [agents.{task.agent}] in config.toml)")
         return dict(prof)
 
-    def runner_for(self, task: Task) -> Runner:
+    def backend_for(self, task: Task) -> AgentBackend:
+        """The task's agent backend: its ``agent:`` profile's, else the default one."""
         prof = self.agent_profile(task)
-        if str(prof.get("type") or "claude") != "cli":
+        if not prof:
             return self.runner
-        if task.agent not in self._agent_runners:
-            from .runner.cli import CliRunner
-            self._agent_runners[task.agent] = CliRunner(prof)
-        return self._agent_runners[task.agent]
+        if task.agent not in self._backends:
+            self._backends[task.agent] = profile_backend(task.agent, prof, self.config) or self.runner
+        return self._backends[task.agent]
 
     def model_for(self, task: Task) -> tuple[str, str]:
         """(model, effort) for the task's next session: the task's own, else its agent profile's, else the
@@ -704,7 +714,7 @@ class Engine:
         return max(0, min(n, self.max_parallel - 1))
 
     def auth_problem(self) -> str | None:
-        if self.config.get("claude.runner", "claude") != "claude":
+        if default_backend_name(self.config) != "claude":
             return None
         return auth.problem(self.config)
 
@@ -1096,17 +1106,18 @@ class Engine:
         self.store.set_status(t.id, Status.RUNNING, pending_message="", error="", actor="scheduler",
                               reason="started a session" + (f" (handoff: {reason})" if reason else ""))
         try:
-            runner = self.runner_for(t)
+            backend = self.backend_for(t)
             cwd = await asyncio.to_thread(self.git.create_worktree, t.id)
         except Exception as e:
             self._fail(t.id, f"could not start: {e}" if isinstance(e, ValueError) else f"could not create worktree: {e}",
                        actor="system" if isinstance(e, ValueError) else "git")
             return
-        if reason and getattr(runner, "supports_resume", True):
+        can_resume = backend.capabilities().resume
+        if reason and can_resume:
             self.running[t.id] = self._track(asyncio.create_task(self._handoff_then_run(t.id, cwd, pending, reason),
                                                                  name=f"handoff-{t.id}"))
             return
-        resumes = bool(t.session_id) and getattr(runner, "supports_resume", True)
+        resumes = bool(t.session_id) and can_resume
         if pending and not resumes:   # nothing to resume: a full briefing, then what happened
             message = ctxmod.build_prompt(self.repo, self.store, t, self.config, now=pending)
         else:
@@ -1127,11 +1138,12 @@ class Engine:
         assert t is not None
         self.store.emit("handoff", {"state": "start", "reason": reason, "old_session": t.session_id,
                                     "context_tokens": t.context_tokens}, task_id=task_id)
-        ctx = self._context(t, cwd, "")
-        run_id = self.store.start_run(task_id, t.session_id, str(self.mode), "handoff", ctx.budget_usd, handoff=True)
+        spec = self._spec(t, cwd, "", role="handoff")
+        run_id = self.store.start_run(task_id, t.session_id, str(self.mode), "handoff", spec.budget_usd, handoff=True)
+        spec.run_id = run_id
         try:
-            summary, cost = await self.runner_for(t).summarise(ctx)
-            summary = summary.strip()
+            got = await self.backend_for(t).summarise(t.session_id or "", spec)
+            summary, cost = got.text.strip(), float(got.cost_usd or 0.0)
             self.store.add_spend(task_id, cost)
             self.store.end_run(run_id, cost_usd=cost, result="handoff")
         except asyncio.CancelledError:
@@ -1153,38 +1165,59 @@ class Engine:
         self.store.emit("run_start", {"message": message[:4000], "resume": False, "handoff": True}, task_id=task_id)
         await self._run(task_id, cwd, message)
 
-    def _context(self, task: Task, cwd: Path, message: str, role: str = "task") -> RunContext:
-        task_id = task.id
-        bridge = Bridge(validate_proposal=self._validator(task))
-        bridge.on_note = lambda kind, text: self.share_note(task_id, kind, text)
+    def _spec(self, task: Task, cwd: Path, message: str, role: str = "task") -> SessionSpec:
+        """Everything the engine decides about one backend run (``SessionSpec``)."""
         model, effort = self.model_for(task)
         if role == "reviewer":
             model = str(self.config.get("gate.reviewer_model") or "") or model
+        return SessionSpec(task_id=task.id, cwd=cwd, message=message, role=role, model=model, effort=effort,
+                           budget_usd=self.budget_for(task), write_scope=self.effective_scope(task),
+                           scope_always=self.scope_always(), allow=self.allow_for(task),
+                           timeouts=Timeouts.from_config(self.config), task=task)
+
+    def _host(self, task: Task, spec: SessionSpec) -> BridgeHost:
+        """The engine side of a run (``Host``): Workgang's permission decision with the user's grants (T31), the
+        live-question window, and the Workgang verbs, recorded in a ``Bridge`` that the outcome logic reads."""
+        task_id = task.id
+        bridge = Bridge(validate_proposal=self._validator(task))
+        bridge.on_note = lambda kind, text: self.share_note(task_id, kind, text)
 
         async def ask_live(questions: list[dict[str, Any]], context: str, source: str) -> dict[str, Any] | None:
             return await self._ask_live(task_id, bridge, questions, context, source)
 
-        rc = RunContext(
-            task=task, cwd=cwd, message=message, session_id=task.session_id, allow=self.allow_for(task),
-            bridge=bridge, config=self.config,
-            emit=lambda typ, data: self.store.emit(typ, data, task_id=task_id),
-            on_session=lambda sid: self.store.update_task(task_id, session_id=sid),
-            ask_live=ask_live,
-            write_scope=self.effective_scope(task),
-            scope_always=self.scope_always(),
-            budget_usd=self.budget_for(task),
-            model=model, effort=effort, role=role,
-        )
-        rc.authorize = lambda tool, args: self.authorize(task_id, tool, args, cwd=rc.cwd, allow=rc.allow,
-                                                         write_scope=rc.write_scope, always=rc.scope_always)
-        return rc
+        def check(tool: str, args: dict[str, Any]) -> tuple[bool, str]:
+            return self.authorize(task_id, tool, args, cwd=spec.cwd, allow=spec.allow, write_scope=spec.write_scope,
+                                  always=spec.scope_always)
+
+        return BridgeHost(bridge, check=check, cwd=spec.cwd, ask=ask_live, role=spec.role)
+
+    async def _drive(self, task_id: str, session: Session, spec: SessionSpec, *, track_session: bool = True):
+        """Run a session to its terminal event under the engine's watchdog, recording every event (T38
+        decision 2: ``actor = backend``, with the session and run ids)."""
+        def on_event(ev: SessionEvent) -> None:
+            if ev.event == "started" and ev.payload.get("ref") and track_session:
+                self.store.update_task(task_id, session_id=str(ev.payload["ref"]))
+            typ, data = record(ev)
+            self.store.emit(typ, data, task_id=task_id, actor="backend", session_id=session.ref or "",
+                            run_id=spec.run_id)
+
+        return await drive(session, spec.timeouts, on_event)
+
+    def _record_end(self, task_id: str, spec: SessionSpec, session: Session | None, event: str,
+                    **payload: Any) -> None:
+        """A terminal event the session couldn't send itself (cancelled, crashed)."""
+        typ, data = record(SessionEvent(event, payload))
+        self.store.emit(typ, data, task_id=task_id, actor="backend",
+                        session_id=(session.ref if session is not None else "") or "", run_id=spec.run_id)
 
     # ==== messages to running sessions, shared notes ==========================================
-    def _stash_mail(self, task_id: str, mailbox: Mailbox) -> None:
+    def _stash_mail(self, task_id: str, session: Session | None) -> None:
         """Keep messages a run didn't get to; they go with the task's next run."""
-        if self.mailboxes.get(task_id) is mailbox:
-            self.mailboxes.pop(task_id, None)
-        left = mailbox.drain()
+        if session is None:
+            return
+        if self.sessions.get(task_id) is session:
+            self.sessions.pop(task_id, None)
+        left = session.pending_messages()
         if left:
             key = f"mail:{task_id}"
             self.store.set_setting(key, [*self.store.get_setting(key, []), *left])
@@ -1203,9 +1236,8 @@ class Engine:
             raise ValueError(f"{task_id} is {t.status}")
         wrapped = f"Message from {sender}, sent while you were working:\n\n{text}"
         self.store.emit("user_message", {"text": text, "from": sender}, task_id=task_id)
-        box = self.mailboxes.get(task_id)
-        if box is not None and t.status == Status.RUNNING:
-            box.put(wrapped)
+        sess = self.sessions.get(task_id)
+        if sess is not None and t.status == Status.RUNNING and sess.send_message(wrapped) == "live":
             return "live"
         key = f"mail:{task_id}"
         self.store.set_setting(key, [*self.store.get_setting(key, []), wrapped])
@@ -1213,7 +1245,7 @@ class Engine:
 
     def broadcast(self, text: str, task_ids: list[str] | None = None) -> dict[str, str]:
         """Message every running session (or the ones named)."""
-        targets = task_ids or sorted(i for i, b in self.mailboxes.items()
+        targets = task_ids or sorted(i for i, b in self.sessions.items()
                                      if (t := self.store.task(i)) and t.status == Status.RUNNING)
         return {tid: self.send_message(tid, text) for tid in targets}
 
@@ -1225,13 +1257,16 @@ class Engine:
         deliver = str(self.config.get("notes.deliver") or "plan")
         sent = 0
         if deliver != "none":
-            for other_id, box in list(self.mailboxes.items()):
+            for other_id, sess in list(self.sessions.items()):
                 other = self.store.task(other_id)
                 if other_id == task_id or other is None or other.status != Status.RUNNING:
                     continue
                 if deliver == "plan" and other.plan_id != t.plan_id:
                     continue
-                box.put(f"Note from {t.id} ({t.title}), working in parallel [{kind}]: {text}")
+                note = f"Note from {t.id} ({t.title}), working in parallel [{kind}]: {text}"
+                if sess.send_message(note) != "live":    # delivered with that task's next run
+                    key = f"mail:{other_id}"
+                    self.store.set_setting(key, [*self.store.get_setting(key, []), note])
                 sent += 1
         where = "this plan" if deliver == "plan" else "all plans"
         return (f"Shared with {sent} running session(s). Later tasks in {where} get it in their briefing."
@@ -1282,28 +1317,41 @@ class Engine:
     async def _run(self, task_id: str, cwd: Path, message: str) -> None:
         task = self.store.task(task_id)
         assert task is not None
-        ctx = self._context(task, cwd, message)
-        bridge = ctx.bridge
-        self.mailboxes[task_id] = ctx.mailbox
-        run_id = self.store.start_run(task_id, task.session_id, str(self.mode), str(task.kind), ctx.budget_usd,
-                                      model=ctx.model)
-        if ctx.budget_usd is not None:
-            self.store.emit("budget", {"usd": ctx.budget_usd}, task_id=task_id)
+        backend = self.backend_for(task)
+        spec = self._spec(task, cwd, message)
+        host = self._host(task, spec)
+        bridge = host.bridge
+        run_id = self.store.start_run(task_id, task.session_id, str(self.mode), str(task.kind), spec.budget_usd,
+                                      model=spec.model)
+        spec.run_id = run_id
+        if spec.budget_usd is not None:
+            self.store.emit("budget", {"usd": spec.budget_usd}, task_id=task_id)
+        session: Session | None = None
         try:
-            result = await self.runner_for(task).run(ctx)
+            if task.session_id and backend.capabilities().resume:
+                session = await backend.resume(task.session_id, message, spec, host)
+            else:
+                session = await backend.start(spec, host)
+            self.sessions[task_id] = session
+            terminal = await self._drive(task_id, session, spec)
         except asyncio.CancelledError:
+            self._record_end(task_id, spec, session, "interrupted", reason="stopped",
+                             by=self._stop_by.pop(task_id, "shutdown"))
             self.store.end_run(run_id, result="cancelled")
             self.running.pop(task_id, None)
-            self._stash_mail(task_id, ctx.mailbox)
+            self._stash_mail(task_id, session)
             raise
         except Exception as e:
+            self._record_end(task_id, spec, session, "failed", code="crashed", message=f"{type(e).__name__}: {e}",
+                             retry_at=None)
             self.store.end_run(run_id, result="crashed")
             self.running.pop(task_id, None)
-            self._stash_mail(task_id, ctx.mailbox)
+            self._stash_mail(task_id, session)
             self._fail(task_id, f"runner crashed: {type(e).__name__}: {e}", actor="backend")
             return
         self.running.pop(task_id, None)
-        self._stash_mail(task_id, ctx.mailbox)
+        self._stash_mail(task_id, session)
+        result = to_result(terminal, session.usage(), session.ref or task.session_id)
         self.store.end_run(run_id, session_id=result.session_id, cost_usd=result.cost_usd, turns=result.turns,
                            context_tokens=result.context_tokens, result=_run_label(bridge, result))
         self.store.add_spend(task_id, result.cost_usd)
@@ -1352,7 +1400,10 @@ class Engine:
                                      {"questions": bridge.questions, "context": bridge.question_context})
         elif bridge.review:
             self.store.set_status(task_id, Status.NEEDS_INPUT, actor="agent", reason="the agent requested a review")
-            self.store.add_inbox(task_id, InboxType.REVIEW, {**bridge.review, "drafts": self._drafts_of(task_id)})
+            payload = {**bridge.review, "drafts": self._drafts_of(task_id)}
+            if payload["drafts"]:
+                payload["lint"] = self.lint_drafts(task_id)
+            self.store.add_inbox(task_id, InboxType.REVIEW, payload)
         elif bridge.blocked:
             self.store.set_status(task_id, Status.NEEDS_INPUT, actor="agent", reason="the agent reported it is blocked")
             self.store.add_inbox(task_id, InboxType.ERROR, {"kind": "blocked", "reason": bridge.blocked})
@@ -1407,7 +1458,8 @@ class Engine:
                 else:
                     raise ValueError(f"unknown dependency '{d}' in task '{p.get('key')}'")
             new.append(Task(id=key_to_id[str(p["key"])], plan_id=planner.plan_id, title=str(p.get("title", p["key"])),
-                            kind=kind, status=Status.DRAFT, body=str(p.get("description", "")), depends_on=deps,
+                            kind=kind, status=Status.DRAFT, depends_on=deps,
+                            body=planlint.with_body_fields(str(p.get("description", "")), p),
                             estimate=float(p.get("estimate", 1.0) or 1.0),
                             scope=scopes.normalise_patterns(p.get("scope")),
                             model=str(p.get("model") or "").strip(),
@@ -1428,6 +1480,43 @@ class Engine:
         self.store.set_setting(f"drafts:{planner.id}", [t.id for t in new])
         self.store.emit("proposal", {"tasks": [t.id for t in new]}, task_id=planner.id)
         return new
+
+    def lint_limits(self) -> planlint.Limits:
+        return planlint.Limits.from_config(self.config.get)
+
+    def lint_drafts(self, planner_id: str, only: list[str] | None = None) -> dict[str, Any]:
+        """Plan lint (T21) on a planner's drafts (or the ``only`` subset of them), beside every other task."""
+        drafts = set(self._drafts_of(planner_id) if only is None else only)
+        tasks = self.store.tasks()
+        subjects = [t for t in tasks if t.id in drafts and t.status == Status.DRAFT]
+        context = [t for t in tasks if t.id not in drafts and t.status != Status.DRAFT]
+        found = planlint.lint(subjects, context, {p.id: p.scope for p in self.store.plans()}, self.lint_limits())
+        return planlint.report(found)
+
+    def _plan_lint_gate(self, t: Task, response: dict[str, Any], actor: str) -> dict[str, Any] | None:
+        """Before a planner's review is approved: refuse while its drafts have lint errors, unless the response
+        carries ``override: true`` from a person. Returns the overridden report (to be logged), else None."""
+        if t.kind != Kind.PLAN or str(response.get("verdict", "approve")) != "approve" or not self._drafts_of(t.id):
+            return None
+        rep = self.lint_drafts(t.id)
+        if rep["ok"]:
+            return None
+        if not response.get("override"):
+            first = "; ".join(f["message"] for f in rep["findings"] if f["severity"] == planlint.ERROR)
+            raise ValueError(f"the proposed plan has {rep['errors']} lint error(s): {first[:1500]}. Request changes, "
+                             "or approve with an explicit override")
+        self._require_person(actor, "override plan lint errors")
+        return rep
+
+    def _log_lint_override(self, t: Task, rep: dict[str, Any], response: dict[str, Any]) -> str:
+        reason = str(response.get("override_reason") or response.get("text") or "").strip()
+        errs = [f for f in rep["findings"] if f["severity"] == planlint.ERROR]
+        self.store.emit("plan_lint_override", {"reason": reason, "errors": errs, "drafts": self._drafts_of(t.id)},
+                        task_id=t.id, actor="user", reason=f"the user approved the plan despite {len(errs)} lint "
+                        "error(s)" + (f": {reason}" if reason else ""))
+        lines = "\n".join(f"- {f['rule']}: {f['message']}" for f in errs)
+        return (f"Approved with a lint override ({len(errs)} error(s))" + (f": {reason}" if reason else "") +
+                f"\n{lines}")
 
     def _activate_drafts(self, planner_id: str) -> list[Path]:
         files = []
@@ -1487,31 +1576,39 @@ class Engine:
             self.store.set_status(task_id, Status.MERGING, actor=actor,
                                   reason="task completed; a reviewer checks the diff before the merge gate")
         prompt = ctxmod.reviewer_prompt(self.repo, self.store, t, files, self.git.main, self.config)
-        ctx = self._context(t, wt, prompt, role="reviewer")
-        ctx.session_id = None
-        ctx.on_session = lambda _sid: None
+        spec = self._spec(t, wt, prompt, role="reviewer")
         # read-only: the reviewer allowlist plus live project grants for kind "reviewer"; nothing is spent
-        ctx.allow = [*self.config.allow_list("reviewer"), *self.granted_patterns().get("reviewer", [])]
-        ctx.extra_grants = []
-        ctx.authorize = None
-        self.store.emit("reviewer", {"state": "start", "files": files[:200], "model": ctx.model}, task_id=task_id)
-        run_id = self.store.start_run(task_id, None, str(self.mode), "reviewer", ctx.budget_usd, model=ctx.model)
+        spec.allow = [*self.config.allow_list("reviewer"), *self.granted_patterns().get("reviewer", [])]
+        bridge = Bridge()
+        host = BridgeHost(bridge, cwd=wt, role="reviewer",
+                          check=lambda tool, args: permissions.check(tool, args, spec.allow, wt, spec.write_scope,
+                                                                     spec.scope_always))
+        self.store.emit("reviewer", {"state": "start", "files": files[:200], "model": spec.model}, task_id=task_id)
+        run_id = self.store.start_run(task_id, None, str(self.mode), "reviewer", spec.budget_usd, model=spec.model)
+        spec.run_id = run_id
         me = asyncio.current_task()
         if me is not None:
             self.running[task_id] = me    # the reviewer occupies the task's slot
+        session: Session | None = None
         try:
-            result = await self.runner.run(ctx)
+            session = await self.runner.start(spec, host)
+            terminal = await self._drive(task_id, session, spec, track_session=False)
+            result = to_result(terminal, session.usage(), None)
         except asyncio.CancelledError:
+            self._record_end(task_id, spec, session, "interrupted", reason="stopped",
+                             by=self._stop_by.pop(task_id, "shutdown"))
             self.store.end_run(run_id, result="cancelled")
             raise
         except Exception as e:
+            self._record_end(task_id, spec, session, "failed", code="crashed", message=f"{type(e).__name__}: {e}",
+                             retry_at=None)
             self.store.end_run(run_id, result="crashed")
             self._fail(task_id, f"reviewer crashed: {type(e).__name__}: {e}", actor="backend")
             return False
         finally:
             if self.running.get(task_id) is me:
                 self.running.pop(task_id, None)
-        verdict = ctx.bridge.review_verdict
+        verdict = bridge.review_verdict
         self.store.end_run(run_id, cost_usd=result.cost_usd, turns=result.turns,
                            result=f"review_{verdict['verdict']}" if verdict else "error")
         self.store.add_spend(task_id, result.cost_usd)
@@ -1807,12 +1904,14 @@ class Engine:
             self.store.emit("user_answer", {"text": text, "live": True}, task_id=t.id)
             return
         plan = self._permission_plan(t, item, response, actor) if item.type == InboxType.PERMISSION else None
+        overridden = self._plan_lint_gate(t, response, actor) if item.type == InboxType.REVIEW else None
         self.store.resolve_inbox(item_id, response)
         typ = item.type
         if typ == InboxType.QUESTION:
             await self._answer_questions(t, item.payload, response)
         elif typ == InboxType.REVIEW:
-            await self._review_verdict(t, item.payload, response)
+            override = self._log_lint_override(t, overridden, response) if overridden else ""
+            await self._review_verdict(t, item.payload, response, override)
         elif typ == InboxType.PERMISSION:
             assert plan is not None
             self._permission_decision(t, item, plan)
@@ -1936,7 +2035,8 @@ class Engine:
         self.store.set_status(t.id, Status.READY, pending_message=f"The user answered:\n\n{text}", actor="user",
                               reason="the user answered the agent's questions")
 
-    async def _review_verdict(self, t: Task, payload: dict[str, Any], response: dict[str, Any]) -> None:
+    async def _review_verdict(self, t: Task, payload: dict[str, Any], response: dict[str, Any],
+                              override: str = "") -> None:
         verdict = str(response.get("verdict", "approve"))
         comments = self.store.comments(t.id, open_only=True)
         general = str(response.get("text", "")).strip()
@@ -1948,6 +2048,8 @@ class Engine:
             summary = (payload.get("summary") or f"Approved {payload.get('path', '')}").strip()
             if notes:
                 summary += f"\n\nReviewer notes:\n{notes}"
+            if override:
+                summary += f"\n\n{override}"
             await self._main_commit_async(
                 [ctxmod.append_decision(self.repo, t, f"Approved `{payload.get('path', '')}`. {summary}")],
                 f"workgang: {t.id} approved")
@@ -2126,11 +2228,13 @@ class Engine:
             self.store.emit("warning", {"text": f"{d} depends on {task_id}, which was rejected; re-plan or edit its dependencies"},
                             task_id=d)
 
-    async def _stop_run(self, task_id: str) -> None:
+    async def _stop_run(self, task_id: str, by: str = "user") -> None:
         run = self.running.pop(task_id, None)
         if run:
+            self._stop_by[task_id] = by     # recorded as the session's interrupted event
             run.cancel()
             await asyncio.gather(run, return_exceptions=True)
+            self._stop_by.pop(task_id, None)
 
     # ==== take over ============================================================================
     async def takeover_start(self, task_id: str) -> dict[str, Any]:
@@ -2141,7 +2245,7 @@ class Engine:
             raise ValueError("task is finished")
         if t.status == Status.MERGING:   # a merge in flight stops at its next step boundary, before the swap
             self.merger.request_cancel(task_id, CANCEL_TAKEOVER)
-        await self._stop_run(task_id)
+        await self._stop_run(task_id, by="takeover")
         t = self.store.task(task_id)
         assert t is not None
         cwd = await asyncio.to_thread(self.git.create_worktree, task_id)
@@ -2229,9 +2333,9 @@ class Engine:
             "config": {"gate": self.config.get("gate.commands"), "auth": self.config.get("claude.auth"),
                        "auth_label": auth.describe(self.config), "tracks_cost": auth.tracks_cost(self.config),
                        "daily_budget_usd": self.config.get("limits.daily_budget_usd"),
-                       "runner": self.config.get("claude.runner"), "land": self.land_mode(),
+                       "runner": default_backend_name(self.config), "land": self.land_mode(),
                        "reviewer": bool(self.config.get("gate.reviewer")),
-                       "agents": sorted((self.config.get("agents") or {}).keys()),
+                       "agents": sorted(k for k, v in (self.config.get("agents") or {}).items() if isinstance(v, dict)),
                        "tiers": list(self.config.get("models.tiers") or []),
                        "notify": self.notifier.enabled()},
         }
@@ -2285,6 +2389,7 @@ class Engine:
                 "comments": self.store.comments(task_id),
                 "worktree": str(self.git.worktree_path(task_id)) if self.git.worktree_exists(task_id) else None,
                 "drafts": self._drafts_of(task_id),
+                "lint": self.lint_drafts(task_id) if self._drafts_of(task_id) else None,
                 "runs": self.store.runs(limit=100, task_id=task_id),
                 "commits": self.store.commits(limit=200, task_id=task_id),
                 "grants": [g.pattern for g in self.store.grants_for(t) if not g.once and g.scope == "task"],
@@ -2356,5 +2461,5 @@ def _check_model_fields(fields: dict[str, Any], config: Config) -> None:
     if effort and effort not in EFFORTS:
         raise ValueError(f"effort must be one of {', '.join(EFFORTS)}")
     agent = str(fields.get("agent") or "").strip()
-    if agent and agent not in (config.get("agents") or {}):
+    if agent and not isinstance((config.get("agents") or {}).get(agent), dict):
         raise ValueError(f"unknown agent '{agent}' (define it under [agents.{agent}] in config.toml)")

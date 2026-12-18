@@ -17,7 +17,9 @@ directives (ask, review, permission) end the run; the next run (resume) continue
     fake: mail out.txt         # write the messages received so far to out.txt
     fake: reviewer changes Add a test for x   # what a reviewer session says, in order (default approve)
 
-Each run records the model and effort it was given in ``runner.calls``.
+Each run records the model and effort it was given in ``runner.calls``. ``FakeBackend`` implements the whole
+agent backend protocol (``protocol.AgentBackend``); ``FakeRunner`` is the same class, with the old
+``Runner.run`` adapter.
 
 Without directives the task writes ``fake/<id>.txt``, commits it and completes.
 """
@@ -29,31 +31,63 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from .. import permissions
+from ..models import Task
 from ..questions import format_answers, normalise
-from .base import RunContext, RunResult
+from .host import LegacyRunner
+from .protocol import (PERMISSION_REQUIRED, TOOL_REQUESTED, USER_QUESTION, Capabilities, Host, SessionRef,
+                       SessionSpec, StreamSession, Summary)
+
 
 def _git(cwd: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False)
 
 
-class FakeRunner:
-    supports_resume = True
+class FakeBackend(LegacyRunner):
+    name = "fake"
 
     def __init__(self) -> None:
         self._cursor: dict[str, int] = {}
         self.calls: list[dict[str, Any]] = []
         self.mail: dict[str, list[str]] = {}
+        self.summaries = 0
 
-    def _take_mail(self, ctx: RunContext) -> None:
-        if ctx.mailbox:
-            got = ctx.mailbox.drain()
-            self.mail.setdefault(ctx.task.id, []).extend(got)
-            ctx.emit("mail_delivered", {"text": "\n\n".join(got), "via": "tool"})
+    def capabilities(self) -> Capabilities:
+        return Capabilities(resume=True, summarise=True, live_messages="tool_boundary")
 
-    async def _review(self, ctx: RunContext) -> RunResult:
-        t = ctx.task
-        res = RunResult(session_id=f"fake-review-{t.id}", cost_usd=0.001)
+    async def start(self, spec: SessionSpec, host: Host) -> StreamSession:
+        return self._session(spec, host, "", spec.message)
+
+    async def resume(self, ref: SessionRef, message: str, spec: SessionSpec, host: Host) -> StreamSession:
+        return self._session(spec, host, ref, message)
+
+    def _session(self, spec: SessionSpec, host: Host, ref: str, message: str) -> StreamSession:
+        t = spec.task or Task(id=spec.task_id, plan_id="", title=spec.task_id)
+        self.calls.append({"task": t.id, "model": spec.model, "effort": spec.effort, "role": spec.role,
+                           "message": message})
+        if spec.role == "reviewer":
+            return StreamSession(lambda s: self._review(s, t, host), backend=self.name, host=host)
+        sid = ref or f"fake-{t.id}-{t.handoffs}"
+        return StreamSession(lambda s: self._work(s, spec, t, host, sid, message), backend=self.name, host=host,
+                             ref=ref, resumed=bool(ref))
+
+    async def summarise(self, ref: SessionRef, spec: SessionSpec) -> Summary:
+        self.summaries += 1
+        return Summary(f"Fake handoff for {spec.task_id}: earlier work is committed; continue from the next step.",
+                       0.001)
+
+    def takeover_argv(self, ref: SessionRef | None, spec: SessionSpec) -> list[str] | None:
+        return None   # a plain shell in the worktree
+
+    # ---- the scripts ----
+    def _take_mail(self, s: StreamSession, t: Task) -> None:
+        if s.mailbox:
+            got = s.mailbox.drain()
+            self.mail.setdefault(t.id, []).extend(got)
+            s.progress("message_delivered", "\n\n".join(got), via="tool")
+
+    async def _review(self, s: StreamSession, t: Task, host: Host) -> None:
+        s.started(f"fake-review-{t.id}")
+        s.add_usage(cost_usd=0.001, cost_source="backend")
         lines = [ln.strip()[5:].strip()[8:].strip() for ln in t.body.splitlines()
                  if ln.strip().startswith("fake:") and ln.strip()[5:].strip().startswith("reviewer")]
         key = f"{t.id}:review"
@@ -61,119 +95,114 @@ class FakeRunner:
         self._cursor[key] = i + 1
         verdict, _, comments = (lines[i] if i < len(lines) else "approve").partition(" ")
         if verdict == "fail":
-            res.is_error, res.error = True, comments or "reviewer failed"
-            return res
-        ctx.bridge.submit_review(verdict, comments)
-        return res
+            s.fail("backend_error", comments or "reviewer failed")
+            return
+        host.signal("verdict", {"verdict": verdict, "comments": comments})
 
-    async def run(self, ctx: RunContext) -> RunResult:
-        t = ctx.task
-        self.calls.append({"task": t.id, "model": ctx.model, "effort": ctx.effort, "role": ctx.role,
-                           "message": ctx.message})
-        if ctx.role == "reviewer":
-            return await self._review(ctx)
-        sid = ctx.session_id or f"fake-{t.id}-{t.handoffs}"
-        ctx.on_session(sid)
-        res = RunResult(session_id=sid, cost_usd=0.001)
+    async def _work(self, s: StreamSession, spec: SessionSpec, t: Task, host: Host, sid: str, message: str) -> None:
+        cwd = spec.cwd
+        s.started(sid, model=spec.model)
+        s.add_usage(cost_usd=0.001, cost_source="backend")
         lines = [ln.strip()[5:].strip() for ln in t.body.splitlines() if ln.strip().startswith("fake:")
                  and not ln.strip()[5:].strip().startswith("reviewer")]
         if not lines:
             lines = [f"write fake/{t.id}.txt done by {t.id}", "commit"]
         start = self._cursor.get(t.id, 0)
-        first = ctx.message.strip().splitlines()[0][:100] if ctx.message.strip() else ""
-        ctx.emit("assistant", {"text": f"Fake runner, step {start + 1}. Got: “{first}”"})
+        first = message.strip().splitlines()[0][:100] if message.strip() else ""
+        s.progress("text", f"Fake runner, step {start + 1}. Got: \u201c{first}\u201d")
         for i in range(start, len(lines)):
             self._cursor[t.id] = i + 1
             verb, _, rest = lines[i].partition(" ")
-            self._take_mail(ctx)
+            self._take_mail(s, t)
             if verb == "write":
                 path, _, content = rest.partition(" ")
-                p = ctx.cwd / path
+                p = cwd / path
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(content + "\n", encoding="utf-8")
-                ctx.emit("tool_use", {"name": "Write", "summary": f"Write({path})"})
+                s.emit(TOOL_REQUESTED, id="", tool="Write", native="Write", category="write",
+                       summary=f"Write({path})", input={}, decision="n/a")
             elif verb == "commit":
-                _git(ctx.cwd, "add", "-A")
-                _git(ctx.cwd, "commit", "-m", rest or f"fake work for {t.id}")
+                _git(cwd, "add", "-A")
+                _git(cwd, "commit", "-m", rest or f"fake work for {t.id}")
             elif verb in ("ask", "askuq"):
                 # "ask" behaves like Workgang's ask_user, "askuq" like Claude Code's AskUserQuestion;
                 # rest is a question, or a JSON list of questions
                 raw = json.loads(rest) if rest.startswith("[") else [{"question": rest}]
                 qs = normalise(raw)
-                answer = await ctx.ask_live(qs, "", "AskUserQuestion" if verb == "askuq" else "ask_user")
+                source = "AskUserQuestion" if verb == "askuq" else "ask_user"
+                s.emit(USER_QUESTION, questions=qs, context="", source=source)
+                answer = await host.ask(qs, "", source)
                 if answer is not None:
-                    ctx.emit("tool_result", {"text": "The user answered:\n" + format_answers(qs, answer)})
+                    s.progress("tool_result", "The user answered:\n" + format_answers(qs, answer))
                     continue
-                ctx.bridge.ask_user(qs, "", ctx.bridge.question_item)
-                return res
+                return
             elif verb == "context":
-                res.context_tokens = int(rest)
+                s.set_usage(context_tokens=int(rest))
             elif verb == "cost":
-                res.cost_usd += float(rest)
-                if ctx.budget_usd is not None and res.cost_usd > ctx.budget_usd:
-                    res.cost_usd = ctx.budget_usd
-                    res.is_error, res.budget_exceeded = True, True
-                    res.error = f"Reached maximum budget (${ctx.budget_usd:.2f})"
-                    return res
+                u = s.add_usage(cost_usd=float(rest))
+                if spec.budget_usd is not None and (u.cost_usd or 0) > spec.budget_usd:
+                    s.set_usage(cost_usd=spec.budget_usd)
+                    s.fail("budget_exceeded", f"Reached maximum budget (${spec.budget_usd:.2f})")
+                    return
             elif verb == "review":
-                p = ctx.cwd / rest
+                p = cwd / rest
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(f"# Review for {t.id}\n\nPlease approve.\n", encoding="utf-8")
-                _git(ctx.cwd, "add", "-A")
-                _git(ctx.cwd, "commit", "-m", f"review doc for {t.id}")
-                ctx.bridge.request_review(rest, "fake review")
-                return res
+                _git(cwd, "add", "-A")
+                _git(cwd, "commit", "-m", f"review doc for {t.id}")
+                host.signal("review", {"path": rest, "summary": "fake review"})
+                return
             elif verb in ("permission", "edit"):
                 # permission: a Bash command; edit <path> <content>: an Edit-tool write (scope-checked)
                 if verb == "permission":
                     tool, args = "Bash", {"command": rest}
                 else:
                     path, _, content = rest.partition(" ")
-                    tool, args = "Write", {"file_path": str(ctx.cwd / path), "content": content}
-                ok, reason = ctx.check(tool, args)
-                if not ok:
-                    ctx.bridge.permission = permissions.request_payload(tool, args, reason, ctx.cwd)
+                    tool, args = "Write", {"file_path": str(cwd / path), "content": content}
+                decision = host.check_tool(tool, args)
+                if not decision.allowed:
+                    if decision.request is not None:
+                        s.emit(PERMISSION_REQUIRED, **decision.request)
                     self._cursor[t.id] = i   # retry this step after the grant
-                    return res
+                    return
                 if verb == "edit":
-                    p = ctx.cwd / path
+                    p = cwd / path
                     p.parent.mkdir(parents=True, exist_ok=True)
                     p.write_text(content + "\n", encoding="utf-8")
-                ctx.emit("tool_use", {"name": "Bash", "summary": f"Bash({rest})"})
+                s.emit(TOOL_REQUESTED, id="", tool="Bash", native="Bash", category="exec",
+                       summary=f"Bash({rest})", input={}, decision="allowed")
             elif verb == "propose":
-                msg = ctx.bridge.propose_tasks(json.loads(rest))
-                ctx.emit("tool_result", {"text": msg})
+                s.progress("tool_result", host.signal("propose", {"tasks": json.loads(rest)}))
             elif verb == "fail":
-                res.is_error, res.error = True, rest or "fake failure"
-                return res
+                s.fail("backend_error", rest or "fake failure")
+                return
             elif verb == "limit":
-                res.is_error, res.error, res.rate_limited_until = True, "usage limit reached", 0.0
                 self._cursor[t.id] = i + 1
-                return res
+                s.fail("rate_limited", "usage limit reached", retry_at=None)
+                return
             elif verb == "block":
-                ctx.bridge.report_blocked(rest)
-                return res
+                host.signal("blocked", {"reason": rest})
+                return
             elif verb == "sleep":
                 await asyncio.sleep(float(rest or 0.1))
             elif verb == "noop":
-                return res
+                return
             elif verb == "note":
                 kind, _, text = rest.partition(" ")
-                ctx.emit("tool_result", {"text": ctx.bridge.share_note(kind, text)})
+                s.progress("tool_result", host.signal("note", {"kind": kind, "text": text}))
             elif verb == "wait_mail":
                 end = asyncio.get_running_loop().time() + float(rest or 2)
-                while not ctx.mailbox and asyncio.get_running_loop().time() < end:
+                while not s.mailbox and asyncio.get_running_loop().time() < end:
                     await asyncio.sleep(0.02)
-                self._take_mail(ctx)
+                self._take_mail(s, t)
             elif verb == "mail":
-                p = ctx.cwd / rest
+                p = cwd / rest
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text("\n---\n".join(self.mail.get(t.id, [])) + "\n", encoding="utf-8")
-        _git(ctx.cwd, "add", "-A")
-        _git(ctx.cwd, "commit", "-m", f"fake work for {t.id}")
-        ctx.bridge.complete_task(f"Fake outcome of {t.id}")
-        return res
+        _git(cwd, "add", "-A")
+        _git(cwd, "commit", "-m", f"fake work for {t.id}")
+        host.signal("complete", {"summary": f"Fake outcome of {t.id}"})
+        s.complete(f"Fake outcome of {t.id}")
 
-    async def summarise(self, ctx: RunContext) -> tuple[str, float]:
-        self.summaries = getattr(self, "summaries", 0) + 1
-        return f"Fake handoff for {ctx.task.id}: earlier work is committed; continue from the next step.", 0.001
+
+FakeRunner = FakeBackend

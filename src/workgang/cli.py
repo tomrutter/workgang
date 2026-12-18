@@ -196,6 +196,52 @@ def cmd_waive(args: argparse.Namespace) -> None:
     print(f"waived {args.task}:{args.check}")
 
 
+def cmd_lint(args: argparse.Namespace) -> None:
+    """Check plans for problems before approval (T21): every plan, a plan, a goal, a task, or a planner's drafts."""
+    from . import planlint
+    from .config import Config
+    from .specs import load_all
+    from .store import Store
+
+    repo = Path(args.repo).resolve()
+    _check_schema(repo)
+    try:
+        _goals, plans, tasks = load_all(repo)
+    except ValueError as ex:
+        sys.exit(f"error: {ex}")
+    target = args.target.strip()
+    db = repo / ".workgang" / "state.db"
+    limits = planlint.Limits.from_config(Config.load(repo).get) if (repo / ".workgang").is_dir() else None
+    store = Store(db) if db.exists() else None   # read side only: statuses and drafts; safe beside `serve`
+    if store is not None:
+        known = {t.id: t for t in store.tasks()}
+        for t in tasks:
+            if t.id in known:
+                t.status = known[t.id].status
+        drafts = list(store.get_setting(f"drafts:{target}", [])) if target else []
+        if drafts:   # a planning task: lint its proposal beside everything else
+            subjects = [known[d] for d in drafts if d in known]
+            others = [t for t in tasks if t.id not in drafts]
+            found = planlint.lint(subjects, others, {p.id: list(p.scope) for p in plans}, limits)
+            _print_lint(found, args.json, args.errors_only)
+            return
+    try:
+        found = planlint.for_target(tasks, target, plans, limits)
+    except KeyError:
+        sys.exit(f"error: no plan, goal or task {target}")
+    _print_lint(found, args.json, args.errors_only)
+
+
+def _print_lint(found: list, as_json: bool, errors_only: bool = False) -> None:
+    from . import planlint
+
+    if errors_only:
+        found = planlint.errors(found)
+    print(json.dumps(planlint.report(found), indent=2) if as_json else planlint.render(found))
+    if planlint.errors(found):
+        sys.exit(1)
+
+
 def cmd_mode(args: argparse.Namespace) -> None:
     _engine(args).set_mode(Mode(args.mode))
     print(f"mode set to {args.mode}")
@@ -397,6 +443,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("check")
     p.add_argument("--reason", required=True, help="why the check is waived (goes to decisions.md)")
     p.add_argument("--by", default="", help="who waives it (default: git user.name)")
+    p = add("lint", cmd_lint, "check plans for problems before approval (errors exit 1)")
+    p.add_argument("target", nargs="?", default="",
+                   help="a plan (P3), goal (G1: all its plans), task, or planning task (its drafts); default: all")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--errors-only", action="store_true", help="leave warnings out")
     p = add("mode", cmd_mode, "set attended / unattended / paused")
     p.add_argument("mode", choices=[m.value for m in Mode])
     p = add("run", cmd_run, "headless: run until idle")

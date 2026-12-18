@@ -335,7 +335,8 @@ def test_migrated_tasks_run_and_planner_proposes(engine, repo):
     git(repo, "commit", "-m", "notes")
     res = migrate.apply(engine, migrate.inventory(repo))
     planner = engine.store.task(res.planners[0])
-    proposal = [{"key": "search", "title": "Add search", "kind": "build", "depends_on": [res.tasks[0]]}]
+    proposal = [{"key": "search", "title": "Add search", "kind": "build", "depends_on": [res.tasks[0]],
+                 "scope_reason": "touches the whole app", "description": "Acceptance criteria:\n- search works"}]
     engine.store.update_task(planner.id, body=planner.body + f"\nfake: propose {json.dumps(proposal)}\n"
                                                              "fake: review .workgang/reviews/plan.md")
 

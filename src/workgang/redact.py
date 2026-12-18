@@ -163,6 +163,7 @@ PROMPT_FIELDS: dict[str, tuple[str, ...]] = {
     "assistant": ("text",), "thinking": ("text",), "user_message": ("text",), "user_answer": ("text",),
     "tool_use": ("input",), "tool_result": ("text",), "mail_delivered": ("text",), "nudge": ("text",),
     "result": ("text",), "run_start": ("message",), "handoff": ("summary",),
+    "session": ("summary", "message", "text"),   # backend lifecycle events (T39): the model's last words
 }
 PROMPT_KEYS = {"pending_message", "briefing", "prompt"}   # prompt bodies wherever they appear
 

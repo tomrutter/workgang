@@ -84,7 +84,10 @@ build task that sets up a test harness, because merges are gated on tests.
 Give each build task a `scope`: glob patterns of the paths it may change (e.g. `packages/api/**`,
 `docs/api/*.md`). Tasks whose scopes don't overlap run in parallel without merge conflicts, and the
 merge gate rejects changes outside a task's scope, so in a monorepo keep each task to one package
-where you can. Leave scope out only for genuinely cross-cutting tasks.
+where you can. Leave scope out only for genuinely cross-cutting tasks, and then give a `scope_reason`.
+Give each external task an `owner` and a `done_when` (the signal that it is complete). Workgang lints the
+proposal (missing acceptance criteria or scope, overlapping scopes of tasks that can run at the same time,
+large estimates over 2); errors block approval, so fix them before you request the review.
 Optionally give a task a `model` ('haiku' for small mechanical work, 'opus' for hard design or debugging)
 and an `effort`; leave them out for the default.
 Steps: 1) read the context and the code; 2) if crucial information is missing, ask_user first;

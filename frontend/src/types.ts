@@ -89,6 +89,18 @@ export interface Snapshot {
 }
 
 
+/** One plan-lint finding (T21): errors block plan approval unless overridden. */
+export interface LintFinding {
+  rule: string;
+  severity: "error" | "warning";
+  message: string;
+  task: string;
+  related: string[];
+  hint: string;
+}
+
+export interface LintReport { ok: boolean; errors: number; warnings: number; findings: LintFinding[] }
+
 export interface InboxItem {
   id: number;
   task_id: string;
