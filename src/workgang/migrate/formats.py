@@ -488,6 +488,16 @@ def claude_plans(repo: Path) -> list[Source]:
     return [s for s in (src if src.plans else None, fuzzy if fuzzy.paths else None) if s]
 
 
+def file_id(f: Path) -> tuple[int, int] | str:
+    """Identity of a file that also holds on case-insensitive file systems (macOS, Windows), where
+    ``TODO.md`` and ``todo.md`` are one file and ``Path.resolve()`` keeps the spelling it was given."""
+    try:
+        st = f.stat()
+    except OSError:
+        return str(f.resolve())
+    return (st.st_dev, st.st_ino) if st.st_ino else str(f.resolve()).casefold()
+
+
 # ---- checklists: TODO.md and friends -------------------------------------------------------------
 CHECKLIST_FILES = ("TODO.md", "TODO", "todo.md", "TASKS.md", "tasks.md", "tasks/todo.md", "BACKLOG.md",
                    "docs/TODO.md", "docs/tasks.md")
@@ -499,12 +509,12 @@ def checklists(repo: Path) -> list[Source]:
     ticked items and items under a "Done" heading are skipped. A TODO.md made of ``##`` sections
     without checkboxes (one prompt per section) becomes one task per section."""
     out = []
-    seen: set[Path] = set()
+    seen: set[object] = set()
     for name in CHECKLIST_FILES:
         f = repo / name
-        if not f.is_file() or f.resolve() in seen:
+        if not f.is_file() or file_id(f) in seen:
             continue
-        seen.add(f.resolve())
+        seen.add(file_id(f))
         text = read(f)
         r = rel(repo, f)
         src = Source("checklist", f"Checklist in {r}", [r])
@@ -563,11 +573,11 @@ PROSE_FILES = ("ROADMAP.md", "docs/ROADMAP.md", "docs/roadmap.md", "PLAN.md", "d
 def prose(repo: Path) -> list[Source]:
     """Free-form planning documents that need judgement: Claude reads them in a planning task."""
     paths = []
-    seen: set[Path] = set()
+    seen: set[object] = set()
     for name in PROSE_FILES:
         f = repo / name
-        if f.is_file() and f.resolve() not in seen and read(f).strip():
-            seen.add(f.resolve())
+        if f.is_file() and file_id(f) not in seen and read(f).strip():
+            seen.add(file_id(f))
             paths.append(rel(repo, f))
     prds = repo / ".claude" / "prds"
     if prds.is_dir():

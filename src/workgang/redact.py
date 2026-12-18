@@ -72,7 +72,8 @@ def _env_secrets(environ: Mapping[str, str], extra_names: Iterable[str] = ()) ->
         value = (value or "").strip()
         if len(value) < MIN_SECRET_LEN or _is_sha(value) or value.lower() in ("true", "false"):
             continue
-        if os.path.isabs(value) or value.isdigit():   # SSH_AUTH_SOCK, GIT_ASKPASS ...: paths, not secrets
+        # Python 3.13+ on Windows no longer counts a rooted path without a drive as absolute.
+        if os.path.isabs(value) or value.startswith(("/", "\\")) or value.isdigit():   # SSH_AUTH_SOCK, GIT_ASKPASS ...: paths, not secrets
             continue
         out[name] = value
     return out

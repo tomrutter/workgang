@@ -124,3 +124,13 @@ def test_doctor_lists_backends_and_capabilities(repo, monkeypatch):
     assert weak.status == "fail" and "reviewer" in weak.detail and "gate.reviewer_agent" in weak.fix
     text = render(list(checks.values()))
     assert "Backend 'codex': type cli" in text and "       lacks live_questions (no):" in text
+
+
+def test_gh_timeout_is_reported_not_raised(repo, monkeypatch):
+    import subprocess as sp
+    from workgang.github import GitHubCli
+
+    def slow(*a, **k):
+        raise sp.TimeoutExpired(a[0], k.get("timeout"))
+    monkeypatch.setattr(sp, "run", slow)
+    assert "timed out" in GitHubCli(repo).available()

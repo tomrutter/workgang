@@ -437,3 +437,19 @@ def test_cli_skips_prose_when_no_agent_can_start(engine, repo, capsys, monkeypat
     main(["migrate", "--repo", str(repo)])
     out = capsys.readouterr().out
     assert "3 new task(s)" in out and "skipped: no agent session can start" in out
+
+
+
+def test_same_file_in_two_spellings_is_listed_once(tmp_path):
+    # On macOS and Windows TODO.md and todo.md are one file; a hard link reproduces that anywhere.
+    write(tmp_path, "TODO.md", "- [ ] One\n")
+    write(tmp_path, "ROADMAP.md", "# Roadmap\n\nQ1: search.\n")
+    try:
+        (tmp_path / "todo.md").hardlink_to(tmp_path / "TODO.md")
+        (tmp_path / "docs").mkdir()
+        (tmp_path / "docs" / "ROADMAP.md").hardlink_to(tmp_path / "ROADMAP.md")
+    except (OSError, FileExistsError):
+        pytest.skip("hard links unsupported, or the file system ignores case")
+    inv = migrate.inventory(tmp_path)
+    assert by_format(inv, "checklist").paths == ["TODO.md"]
+    assert by_format(inv, "prose").paths == ["ROADMAP.md"]
