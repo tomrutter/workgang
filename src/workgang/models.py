@@ -39,6 +39,11 @@ HUMAN_KINDS = {Kind.GRILL, Kind.REVIEW, Kind.EXTERNAL}
 TERMINAL = {Status.DONE, Status.REJECTED, Status.CANCELLED}
 ACTIVE = {Status.RUNNING, Status.MERGING}
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
+# Who caused an event (the ``actor`` column of ``events``): the user, the scheduler, the agent in a session, the
+# agent backend (SDK/CLI: crashes, caps, rate limits), git (rebase, scope, landing), CI or a local check, or
+# Workgang itself (startup, reconcile, upgrade).
+ACTORS = ("user", "scheduler", "agent", "backend", "git", "ci", "system")
+REASON_MAX = 300   # an event's ``reason`` is one short sentence
 
 # Allowed status transitions. Anything not listed is a bug and raises.
 TRANSITIONS: dict[Status, set[Status]] = {

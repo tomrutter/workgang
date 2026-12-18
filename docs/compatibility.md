@@ -26,7 +26,19 @@ A file without `schema` is **schema 0**, the format Workgang 0.1.0 wrote.
 | 0 | 0.1.0 | The first format (no `schema` key). |
 | 1 | 0.2.0 and later | Records `schema` in every file. Task files may carry an optional `deadline`. |
 
-The runtime database, `.workgang/state.db`, is gitignored and records its level in SQLite's `user_version`.
+### The `state.db` version
+
+The runtime database, `.workgang/state.db`, is gitignored and has its own version, separate from the file schema,
+recorded in SQLite's `user_version` (`DB_VERSION` in `src/workgang/store.py`). Workgang upgrades an older database
+in place when it opens it: it first copies it to `.git/workgang-backups/state-v<old>-<time>.db`, then applies the
+steps in one transaction, so a failure leaves the database as it was. `workgang upgrade` does not need to be run
+for this. A database from a newer Workgang is refused.
+
+| `user_version` | Written by | What it holds |
+|---|---|---|
+| 0 | 0.1.0, 0.2.0 | The original layout, with columns added ad hoc. |
+| 1 | `workgang upgrade` in 0.2.0 | The same layout; 0.2.0 stored the file schema here. |
+| 2 | Unreleased | Events are structured (previous and new status, actor, reason, plan and goal, session, commit and operation ids) and append-only. Status events written before have `v = 0`, with the previous and new status filled in from their data. |
 
 ## What Workgang does with older and newer files
 
@@ -69,7 +81,7 @@ From 1.0, format changes will need a major release.
 
 When a change to Workgang changes what goes in a goal, plan or task file or in `config.toml`:
 
-1. Write a pure function `(kind, text) -> text` in `src/workgang/upgrade.py`. `kind` is `"goal"`, `"plan"`, `"task"` or `"config"`; the function gets a file at schema *N* and returns its content in the schema *N+1* format. It must not touch the disk; the upgrader records the new schema number itself. If `state.db` needs changing as well, add a `db` function that takes an open `sqlite3.Connection` (it runs inside a transaction).
+1. Write a pure function `(kind, text) -> text` in `src/workgang/upgrade.py`. `kind` is `"goal"`, `"plan"`, `"task"` or `"config"`; the function gets a file at schema *N* and returns its content in the schema *N+1* format. It must not touch the disk; the upgrader records the new schema number itself. A change to `state.db` is not a file migration: append a step to `DB_MIGRATIONS` in `src/workgang/store.py`, bump `DB_VERSION`, and add a row to the `state.db` table above.
 2. Append `Migration(N, "<what changes>", your_function)` to `MIGRATIONS`. Entries run in order, each from schema *N* to *N+1*.
 3. Bump `SCHEMA_VERSION` in `src/workgang/specs.py` and the `schema = ` line of `DEFAULT_TOML` in `src/workgang/config.py`, and make the writers in `specs.py` produce the new format.
 4. Add a fixture under `tests/fixtures/schemas/<release>/` with a project as the previous release wrote it, and list it in `PRIOR` in `tests/test_upgrade.py`. The tests migrate every fixture and check the result loads.

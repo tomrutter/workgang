@@ -4,6 +4,11 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Changed
+
+- Every task status change is recorded as a structured event in the same database transaction as the change: previous and new status, who caused it (`user`, `scheduler`, `agent`, `backend`, `git`, `ci` or `system`) and a one-line reason, plus the plan, goal and session. Events are append-only; the database refuses to change or delete them.
+- `.workgang/state.db` now has its own version (`user_version` 2), separate from the `.workgang/` file schema. Workgang upgrades an older database in place when it opens it, after backing it up to `.git/workgang-backups/`. Older Workgang releases cannot open an upgraded database. See [Compatibility and upgrades](https://tomrutter.github.io/workgang/compatibility/#the-statedb-version).
+
 ### Security
 
 - The web server refuses requests a web page in your browser could forge. Without a token, any page could send state-changing requests to `127.0.0.1:8765`: the server parsed bodies as JSON whatever their content type, so a `text/plain` POST, which needs no CORS preflight, went through. Now every request other than `GET`/`HEAD`/`OPTIONS`, and every WebSocket connection, is refused with a 403 when its `Origin` is another site, and requests with a body must send `Content-Type: application/json`. The `Host` header must be `localhost`, an IP address, the bind host or a name in the new `server.allowed_hosts`, which blocks DNS rebinding. **If you reach Workgang by a host name (for example a Tailscale MagicDNS name), add it to `server.allowed_hosts`.** See [Configuration](https://tomrutter.github.io/workgang/configuration/#the-web-server).

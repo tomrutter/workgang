@@ -709,3 +709,26 @@ def test_wait_idle_waits_for_merges_of_finished_sessions(engine):
 
     statuses = run(go())
     assert statuses[a.id] == Status.DONE and statuses[b.id] == Status.DONE, statuses
+
+
+def test_every_status_change_records_one_event_with_actor_and_reason(engine):
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Walk", "build", "fake: write src/w.txt walk\nfake: commit add w")
+    heard = []
+    engine.store.listeners.append(lambda typ, payload: heard.append(payload) if typ == "status" else None)
+    assert engine.store.task(t.id).status == Status.BLOCKED
+
+    run(engine.wait_idle())
+
+    assert engine.store.task(t.id).status == Status.DONE
+    status = [e for e in engine.store.events(t.id) if e["type"] == "status"]
+    assert [(e["prev_state"], e["new_state"]) for e in status] == [
+        ("blocked", "ready"), ("ready", "running"), ("running", "merging"), ("merging", "done")]
+    assert [e["actor"] for e in status] == ["scheduler", "scheduler", "agent", "git"]
+    for e in status:
+        assert e["v"] == 1 and e["reason"] and e["reason"] != "no reason given"
+        assert (e["data"]["from"], e["data"]["to"]) == (e["prev_state"], e["new_state"])
+        assert e["plan_id"] == p.id and e["goal_id"] == p.goal_id
+    assert "landed on main" in status[-1]["reason"]
+    # listeners heard exactly the recorded changes, with the same ids
+    assert [h["id"] for h in heard if h["task_id"] == t.id] == [e["id"] for e in status]

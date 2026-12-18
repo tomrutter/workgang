@@ -216,7 +216,8 @@ class Engine:
                        if t.status == Status.RUNNING else
                        "Workgang restarted during the merge. Make sure everything is committed, then call complete_task again.")
                 self.store.set_status(t.id, Status.READY, pending_message=msg if t.session_id else "",
-                                      taken_over=False)
+                                      taken_over=False, actor="system", code="restart",
+                                      reason=f"Workgang restarted while the task was {t.status}")
             elif t.taken_over:
                 self.store.update_task(t.id, taken_over=False)
         live = {t.id for t in self.store.tasks() if t.status not in TERMINAL}
@@ -524,12 +525,14 @@ class Engine:
                 continue
             ok = dag.deps_satisfied(t, by_id)
             if t.status == Status.BLOCKED and ok:
-                self.store.set_status(t.id, Status.READY)
+                self.store.set_status(t.id, Status.READY, actor="scheduler", reason="all dependencies are done")
             elif t.status == Status.READY and not ok:
-                self.store.set_status(t.id, Status.BLOCKED)
+                self.store.set_status(t.id, Status.BLOCKED, actor="scheduler",
+                                      reason="a dependency is no longer done")
         for t in self.store.tasks():
             if t.status == Status.READY and t.kind == Kind.EXTERNAL:
-                self.store.set_status(t.id, Status.WAITING_EXTERNAL)
+                self.store.set_status(t.id, Status.WAITING_EXTERNAL, actor="scheduler",
+                                      reason="external task is waiting for outside data")
                 self.store.add_inbox(t.id, InboxType.EXTERNAL, {"title": t.title, "body": t.body})
 
     def candidates(self) -> list[Task]:
@@ -954,12 +957,14 @@ class Engine:
             self.store.set_setting(f"mail:{t.id}", [])
             pending = "\n\n".join([*([pending] if pending else []), *queued])
         reason = self.handoff_reason(t)
-        self.store.set_status(t.id, Status.RUNNING, pending_message="", error="")
+        self.store.set_status(t.id, Status.RUNNING, pending_message="", error="", actor="scheduler",
+                              reason="started a session" + (f" (handoff: {reason})" if reason else ""))
         try:
             runner = self.runner_for(t)
             cwd = await asyncio.to_thread(self.git.create_worktree, t.id)
         except Exception as e:
-            self._fail(t.id, f"could not start: {e}" if isinstance(e, ValueError) else f"could not create worktree: {e}")
+            self._fail(t.id, f"could not start: {e}" if isinstance(e, ValueError) else f"could not create worktree: {e}",
+                       actor="system" if isinstance(e, ValueError) else "git")
             return
         if reason and getattr(runner, "supports_resume", True):
             self.running[t.id] = self._track(asyncio.create_task(self._handoff_then_run(t.id, cwd, pending, reason),
@@ -1157,7 +1162,7 @@ class Engine:
             self.store.end_run(run_id, result="crashed")
             self.running.pop(task_id, None)
             self._stash_mail(task_id, ctx.mailbox)
-            self._fail(task_id, f"runner crashed: {type(e).__name__}: {e}")
+            self._fail(task_id, f"runner crashed: {type(e).__name__}: {e}", actor="backend")
             return
         self.running.pop(task_id, None)
         self._stash_mail(task_id, ctx.mailbox)
@@ -1172,7 +1177,7 @@ class Engine:
             await self._handle_result(task_id, bridge, result)
         except Exception as e:
             log.exception("handling result failed")
-            self._fail(task_id, f"internal error handling result: {e}")
+            self._fail(task_id, f"internal error handling result: {e}", actor="system")
         self.poke()
 
     async def _handle_result(self, task_id: str, bridge: Bridge, result: Any) -> None:
@@ -1186,20 +1191,21 @@ class Engine:
             cap = f"${result.cost_usd:.2f}"
             self._fail(task_id, f"The session reached its spending cap ({cap}) and was stopped. Raise or reset the "
                                 "caps on the Ledger page, then retry; the session resumes where it stopped.",
-                       extra={"kind": "budget", "cost_usd": result.cost_usd})
+                       extra={"kind": "budget", "cost_usd": result.cost_usd}, actor="backend")
             return
         if result.rate_limited_until is not None and not bridge.signalled:
             until = result.rate_limited_until or (time.time() + 60 * float(self.config.get("limits.usage_limit_backoff_min", 30)))
             self.store.set_setting("paused_until", until)
             self.store.set_status(task_id, Status.READY, pending_message="Continue where you left off.",
-                                  error=result.error)
+                                  error=result.error, actor="backend", code="rate_limit",
+                                  reason="the backend hit a usage limit; paused until it resets")
             self.store.emit("rate_limit", {"until": until, "error": result.error}, task_id=task_id)
             return
         if bridge.permission:
-            self.store.set_status(task_id, Status.NEEDS_INPUT)
+            self.store.set_status(task_id, Status.NEEDS_INPUT, actor="agent", reason="the agent asked for a permission")
             self.store.add_inbox(task_id, InboxType.PERMISSION, bridge.permission)
         elif bridge.questions:
-            self.store.set_status(task_id, Status.NEEDS_INPUT)
+            self.store.set_status(task_id, Status.NEEDS_INPUT, actor="agent", reason="the agent asked the user a question")
             item = self.store.inbox_item(bridge.question_item) if bridge.question_item else None
             if item and item.open:
                 self.store.update_inbox_payload(item.id, live=False)
@@ -1207,24 +1213,27 @@ class Engine:
                 self.store.add_inbox(task_id, InboxType.QUESTION,
                                      {"questions": bridge.questions, "context": bridge.question_context})
         elif bridge.review:
-            self.store.set_status(task_id, Status.NEEDS_INPUT)
+            self.store.set_status(task_id, Status.NEEDS_INPUT, actor="agent", reason="the agent requested a review")
             self.store.add_inbox(task_id, InboxType.REVIEW, {**bridge.review, "drafts": self._drafts_of(task_id)})
         elif bridge.blocked:
-            self.store.set_status(task_id, Status.NEEDS_INPUT)
+            self.store.set_status(task_id, Status.NEEDS_INPUT, actor="agent", reason="the agent reported it is blocked")
             self.store.add_inbox(task_id, InboxType.ERROR, {"kind": "blocked", "reason": bridge.blocked})
         elif bridge.completed is not None:
             await self.complete(task_id, bridge.completed)
         elif result.is_error:
-            self._fail(task_id, result.error or "session failed")
+            self._fail(task_id, result.error or "session failed", actor="backend")
         else:
-            self._fail(task_id, "session ended without calling complete_task / ask_user / request_review")
+            self._fail(task_id, "session ended without calling complete_task / ask_user / request_review",
+                       actor="agent")
 
-    def _fail(self, task_id: str, error: str, extra: dict[str, Any] | None = None) -> None:
+    def _fail(self, task_id: str, error: str, extra: dict[str, Any] | None = None, actor: str = "system") -> None:
         t = self.store.task(task_id)
         if t is None:
             return
         if t.status != Status.ERROR:
-            self.store.set_status(task_id, Status.ERROR, error=error[:20_000])
+            first = next((line for line in error.splitlines() if line.strip()), "failed")
+            self.store.set_status(task_id, Status.ERROR, error=error[:20_000], actor=actor, code="error",
+                                  reason=first)
         self.store.close_inbox_for(task_id)
         self.store.add_inbox(task_id, InboxType.ERROR, {"kind": "error", "reason": error[:20_000], **(extra or {})})
         self.store.emit("error", {"error": error[:2000]}, task_id=task_id)
@@ -1287,7 +1296,8 @@ class Engine:
         for tid in self._drafts_of(planner_id):
             t = self.store.task(tid)
             if t and t.status == Status.DRAFT:
-                t = self.store.set_status(tid, Status.BLOCKED)
+                t = self.store.set_status(tid, Status.BLOCKED, actor="user",
+                                          reason=f"proposal from {planner_id} was approved")
                 files.append(specs.write_task(self.repo, t))
                 plan_dir = specs.task_path(self.repo, t.plan_id, tid).parent
         if plan_dir:  # deleted drafts from earlier proposals
@@ -1299,11 +1309,12 @@ class Engine:
         for tid in self._drafts_of(planner_id):
             t = self.store.task(tid)
             if t and t.status == Status.DRAFT:
-                self.store.set_status(tid, Status.REJECTED)
+                self.store.set_status(tid, Status.REJECTED, actor="user",
+                                      reason=f"proposal from {planner_id} was rejected")
         self.store.set_setting(f"drafts:{planner_id}", [])
 
     # ==== completion & merge gate ==============================================================
-    async def complete(self, task_id: str, summary: str) -> None:
+    async def complete(self, task_id: str, summary: str, actor: str = "agent") -> None:
         t = self.store.task(task_id)
         assert t is not None
         self.store.close_inbox_for(task_id, "completed")
@@ -1312,17 +1323,17 @@ class Engine:
             await self._main_commit_async([ctxmod.append_decision(self.repo, t, summary)],
                                           f"workgang: decisions from {t.id}")
         if self.git.worktree_exists(task_id):
-            if not await self._review_gate(task_id):
+            if not await self._review_gate(task_id, actor):
                 return
-            await self._merge(task_id)
+            await self._merge(task_id, actor)
         else:
-            await self._finish(task_id)
+            await self._finish(task_id, actor, "completed with no worktree to merge")
 
     # ==== reviewer ==============================================================================
     def reviewer_applies(self, t: Task) -> bool:
         return bool(self.config.get("gate.reviewer")) and str(t.kind) in (self.config.get("gate.reviewer_kinds") or [])
 
-    async def _review_gate(self, task_id: str) -> bool:
+    async def _review_gate(self, task_id: str, actor: str = "agent") -> bool:
         """Run a read-only reviewer session on the task's diff. True = go on to the merge gate."""
         t = self.store.task(task_id)
         assert t is not None
@@ -1334,7 +1345,8 @@ class Engine:
         if not files:
             return True
         if t.status != Status.MERGING:
-            self.store.set_status(task_id, Status.MERGING)
+            self.store.set_status(task_id, Status.MERGING, actor=actor,
+                                  reason="task completed; a reviewer checks the diff before the merge gate")
         prompt = ctxmod.reviewer_prompt(self.repo, self.store, t, files, self.git.main, self.config)
         ctx = self._context(t, wt, prompt, role="reviewer")
         ctx.session_id = None
@@ -1353,7 +1365,7 @@ class Engine:
             raise
         except Exception as e:
             self.store.end_run(run_id, result="crashed")
-            self._fail(task_id, f"reviewer crashed: {type(e).__name__}: {e}")
+            self._fail(task_id, f"reviewer crashed: {type(e).__name__}: {e}", actor="backend")
             return False
         finally:
             if self.running.get(task_id) is me:
@@ -1364,7 +1376,8 @@ class Engine:
         self.store.add_spend(task_id, result.cost_usd)
         if verdict is None:
             self._fail(task_id, "The reviewer session ended without a verdict"
-                                + (f": {result.error}" if result.error else ".") + " Retry to review again.")
+                                + (f": {result.error}" if result.error else ".") + " Retry to review again.",
+                       actor="agent")
             return False
         self.store.emit("reviewer", {"state": "done", **verdict}, task_id=task_id)
         if verdict["verdict"] == "changes":
@@ -1372,11 +1385,11 @@ class Engine:
             return False
         return True
 
-    async def _merge(self, task_id: str) -> None:
+    async def _merge(self, task_id: str, actor: str = "agent") -> None:
         t = self.store.task(task_id)
         assert t is not None
         if t.status != Status.MERGING:
-            self.store.set_status(task_id, Status.MERGING)
+            self.store.set_status(task_id, Status.MERGING, actor=actor, reason="task completed; running the merge gate")
         gate_cmds = list(self.config.get("gate.commands") or [])
         skip_docs = bool(self.config.get("gate.skip_for_docs_only", True))
         timeout = int(self.config.get("gate.timeout_s") or 1800)
@@ -1425,7 +1438,7 @@ class Engine:
             try:
                 res, files = await asyncio.to_thread(do_merge)
             except Exception as e:
-                self._fail(task_id, f"merge error: {e}")
+                self._fail(task_id, f"merge error: {e}", actor="git")
                 return
             if res is not None and not res.ok:
                 self.store.emit("gate_failed", {"stage": res.stage, "output": res.output[-8000:]}, task_id=task_id)
@@ -1438,7 +1451,8 @@ class Engine:
                 self.store.emit("merged", {"files": files[:200]}, task_id=task_id)
                 if self.config.get("git.push_after_merge"):
                     await asyncio.to_thread(self.git.push, self.config.get("git.remote", "origin"))
-        await self._finish(task_id)
+        await self._finish(task_id, "git", "merge gate passed and the branch landed on main" if res is not None
+                           else "no changes to merge")
 
     # ==== pull requests (git.land = "pr") ======================================================
     def land_mode(self) -> str:
@@ -1462,9 +1476,10 @@ class Engine:
                     self._gh().create_pr, self.git.branch(task_id), self.git.main, f"{t.id}: {t.title}", body,
                     bool(self.config.get("pr.draft")))
         except (GitHubError, OSError) as e:
-            self._fail(task_id, f"could not open a pull request: {e}")
+            self._fail(task_id, f"could not open a pull request: {e}", actor="git")
             return
-        self.store.set_status(task_id, Status.PR_OPEN, pr_number=number, pr_url=url)
+        self.store.set_status(task_id, Status.PR_OPEN, pr_number=number, pr_url=url, actor="git",
+                              reason=f"merge gate passed; pull request #{number} is open")
         self.store.set_setting(f"pr_seen_sha:{task_id}", "")
         self.store.emit("pr", {"state": "opened" if not t.pr_number else "updated", "url": url, "number": number},
                         task_id=task_id)
@@ -1497,7 +1512,7 @@ class Engine:
         if st.state == "CLOSED":
             if t.status != Status.ERROR:
                 self._fail(t.id, f"Pull request #{t.pr_number} was closed without merging. Reopen it on GitHub, "
-                                 "or reject the task.", extra={"kind": "pr_closed", "url": t.pr_url})
+                                 "or reject the task.", extra={"kind": "pr_closed", "url": t.pr_url}, actor="user")
             return
         if t.status != Status.PR_OPEN:
             return
@@ -1530,7 +1545,7 @@ class Engine:
                 await self._gate_failed(t.id, "ci", text, enforce_limit=False)
             else:
                 self._fail(t.id, f"CI is failing on pull request #{t.pr_number} after {tries} fix attempt(s):\n\n"
-                                 f"{text[-6000:]}", extra={"kind": "pr_ci", "url": t.pr_url})
+                                 f"{text[-6000:]}", extra={"kind": "pr_ci", "url": t.pr_url}, actor="ci")
 
     async def _pr_merged(self, t: Task) -> None:
         remote = str(self.config.get("git.remote", "origin"))
@@ -1547,18 +1562,20 @@ class Engine:
         self.store.close_inbox_for(t.id, "pr merged")
         self.store.emit("pr", {"state": "merged", "url": t.pr_url}, task_id=t.id)
         self.store.emit("merged", {"pr": t.pr_url}, task_id=t.id)
-        await self._finish(t.id)
+        await self._finish(t.id, "git", f"pull request #{t.pr_number} was merged")
 
     async def _gate_failed(self, task_id: str, stage: str, output: str, enforce_limit: bool = True) -> None:
         t = self.store.task(task_id)
         assert t is not None
         max_fix = int(self.config.get("gate.max_fix_attempts", 2))
+        actor = _GATE_ACTORS.get(stage, "git")
         if stage == "merge" and "not on" in output:
-            self._fail(task_id, f"cannot merge: {output}")
+            self._fail(task_id, f"cannot merge: {output}", actor="git")
             return
         if (enforce_limit and t.fix_attempts >= max_fix) or not t.session_id:
             self._fail(task_id, f"merge gate failed at {stage} after {t.fix_attempts} fix attempts:\n{output[-6000:]}",
-                       extra={"stage": stage, "files": _scope_files(output)} if stage == "scope" else None)
+                       extra={"stage": stage, "files": _scope_files(output)} if stage == "scope" else None,
+                       actor=actor)
             return
         how = {
             "rebase": ("Rebasing your branch onto main hit conflicts (the rebase was aborted). Run `git rebase main`, "
@@ -1579,9 +1596,11 @@ class Engine:
         msg = (f"Workgang's merge gate failed at stage '{stage}'. {how}, commit, then call complete_task again.\n\n"
                f"{label}:\n```\n{output[-6000:]}\n```")
         tier = self._maybe_escalate(t)
-        self.store.set_status(task_id, Status.READY, fix_attempts=t.fix_attempts + 1, pending_message=msg, tier=tier)
+        self.store.set_status(task_id, Status.READY, fix_attempts=t.fix_attempts + 1, pending_message=msg, tier=tier,
+                              actor=actor, code="gate_failed",
+                              reason=f"merge gate failed at stage '{stage}'; fix attempt {t.fix_attempts + 1}")
 
-    async def _finish(self, task_id: str) -> None:
+    async def _finish(self, task_id: str, actor: str, reason: str) -> None:
         t = self.store.task(task_id)
         assert t is not None
         files: list[Path] = []
@@ -1591,7 +1610,7 @@ class Engine:
             shared = "\n".join(f"- [{n['kind']}] {n['text']}" for n in notes)
             if "Notes shared with other tasks:" not in t.outcome:
                 self.store.update_task(task_id, outcome=f"{t.outcome.strip()}\n\nNotes shared with other tasks:\n{shared}")
-        self.store.set_status(task_id, Status.DONE)
+        self.store.set_status(task_id, Status.DONE, actor=actor, reason=reason)
         t = self.store.task(task_id)
         assert t is not None
         files.append(specs.write_task(self.repo, t))
@@ -1725,7 +1744,7 @@ class Engine:
         elif typ == InboxType.EXTERNAL:
             note = str(response.get("note", "")).strip() or "Resolved by user."
             self.store.update_task(t.id, outcome=note)
-            await self._finish(t.id)
+            await self._finish(t.id, "user", "the user resolved the external task")
         elif typ == InboxType.ERROR:
             await self.task_action(t.id, str(response.get("action", "retry")), str(response.get("text", "")))
         self.poke()
@@ -1733,7 +1752,8 @@ class Engine:
     async def _answer_questions(self, t: Task, payload: dict[str, Any], response: dict[str, Any]) -> None:
         text = format_answers(payload.get("questions", []), response)
         await self._main_commit_async([ctxmod.append_decision(self.repo, t, text)], f"workgang: answers for {t.id}")
-        self.store.set_status(t.id, Status.READY, pending_message=f"The user answered:\n\n{text}")
+        self.store.set_status(t.id, Status.READY, pending_message=f"The user answered:\n\n{text}", actor="user",
+                              reason="the user answered the agent's questions")
 
     async def _review_verdict(self, t: Task, payload: dict[str, Any], response: dict[str, Any]) -> None:
         verdict = str(response.get("verdict", "approve"))
@@ -1750,15 +1770,16 @@ class Engine:
             await self._main_commit_async(
                 [ctxmod.append_decision(self.repo, t, f"Approved `{payload.get('path', '')}`. {summary}")],
                 f"workgang: {t.id} approved")
-            self.store.set_status(t.id, Status.MERGING, outcome=summary)
+            self.store.set_status(t.id, Status.MERGING, outcome=summary, actor="user",
+                                  reason="the user approved the review")
             if self.git.worktree_exists(t.id):
-                await self._merge(t.id)
+                await self._merge(t.id, "user")
             else:
-                await self._finish(t.id)
+                await self._finish(t.id, "user", "the user approved the review")
         elif verdict == "reject":
             await self.task_action(t.id, "reject")
         else:
-            self.store.set_status(t.id, Status.READY, pending_message=(
+            self.store.set_status(t.id, Status.READY, actor="user", reason="the user requested changes", pending_message=(
                 f"The user requested changes to `{payload.get('path', '')}`:\n\n{notes or '(no specific comments)'}\n\n"
                 "Revise, then call request_review again."))
 
@@ -1774,12 +1795,13 @@ class Engine:
                 key = f"scope_extra:{t.id}"
                 self.store.set_setting(key, sorted({*self.store.get_setting(key, []), path}))
                 granted = f"you may write `{path}`"
-            self.store.set_status(t.id, Status.READY, pending_message=(
+            self.store.set_status(t.id, Status.READY, actor="user", reason="the user approved a write outside the scope",
+                                  pending_message=(
                 f"The user approved a write outside your scope: {granted}. Retry it and continue."))
             return
         pattern = str(response.get("pattern") or payload.get("suggest") or payload.get("describe"))
         if decision == "deny":
-            self.store.set_status(t.id, Status.READY, pending_message=(
+            self.store.set_status(t.id, Status.READY, actor="user", reason="the user denied a permission", pending_message=(
                 f"The user denied permission for `{payload.get('describe')}`. Find another way, or call report_blocked."))
             return
         if decision == "always":
@@ -1787,7 +1809,8 @@ class Engine:
             self.store.set_setting(key, sorted({*self.store.get_setting(key, []), pattern}))
         grants = {*self.store.get_setting(f"grants:{t.id}", []), pattern, str(payload.get("describe", ""))}
         self.store.set_setting(f"grants:{t.id}", sorted(g for g in grants if g))
-        self.store.set_status(t.id, Status.READY, pending_message=(
+        self.store.set_status(t.id, Status.READY, actor="user", reason=f"the user granted a permission ({decision})",
+                              pending_message=(
             f"Permission granted for `{payload.get('describe')}` (pattern `{pattern}`). Retry it and continue."))
 
     # ==== manual task actions ==================================================================
@@ -1801,18 +1824,20 @@ class Engine:
             msg = (f"The previous attempt failed with: {t.error[-3000:]}\n\n{text}\n\nContinue the task." if t.session_id
                    else "")
             self.store.close_inbox_for(task_id, "retry")
-            self.store.set_status(task_id, Status.READY, pending_message=msg.strip(), error="")
+            self.store.set_status(task_id, Status.READY, pending_message=msg.strip(), error="", actor="user",
+                                  reason="the user retried the task")
         elif action == "restart":   # fresh session, keep the worktree
             self.store.close_inbox_for(task_id, "restart")
             self.store.set_status(task_id, Status.READY, session_id=None, pending_message="", error="", fix_attempts=0,
-                                  tier=0)
+                                  tier=0, actor="user", reason="the user restarted the task with a fresh session")
         elif action in ("reject", "cancel"):
             await self._stop_run(task_id)
             self.store.close_inbox_for(task_id, action)
             if t.kind == Kind.PLAN:
                 self._reject_drafts(task_id)
             self.store.set_status(task_id, Status.REJECTED if action == "reject" else Status.CANCELLED,
-                                  taken_over=False)
+                                  taken_over=False, actor="user", reason=f"the user chose {action}"
+                                  + (f": {text}" if text else ""))
             if self.git.worktree_exists(task_id):
                 await asyncio.to_thread(self.git.remove_worktree, task_id)
             self._flag_dependants(task_id)
@@ -1828,22 +1853,24 @@ class Engine:
             if t.status not in (Status.NEEDS_INPUT, Status.ERROR, Status.READY):
                 raise ValueError(f"cannot message a task that is {t.status}")
             self.store.emit("user_message", {"text": text}, task_id=task_id)
-            self.store.set_status(task_id, Status.READY, pending_message=text, error="")
+            self.store.set_status(task_id, Status.READY, pending_message=text, error="", actor="user",
+                                  reason="the user sent a message")
         elif action == "resolve":   # external data arrived
             if t.status != Status.WAITING_EXTERNAL:
                 raise ValueError("task is not waiting for external data")
             self.store.close_inbox_for(task_id, "resolved")
             self.store.update_task(task_id, outcome=text or "Resolved by user.")
-            await self._finish(task_id)
+            await self._finish(task_id, "user", "the user resolved the external task")
         elif action == "widen":   # add patterns (text, newline/comma separated) to the write scope
             self.widen_scope(task_id, scopes.normalise_patterns(text))
             if t.status == Status.ERROR and self.git.worktree_exists(task_id):
                 self.store.close_inbox_for(task_id, "scope widened")
-                self.store.set_status(task_id, Status.MERGING, error="")
-                await self._merge(task_id)
+                self.store.set_status(task_id, Status.MERGING, error="", actor="user",
+                                      reason="the user widened the write scope; retrying the merge")
+                await self._merge(task_id, "user")
         elif action == "reopen":
             self.store.set_status(task_id, Status.READY, session_id=None, outcome="", fix_attempts=0, tier=0,
-                                  pr_number=0, pr_url="")
+                                  pr_number=0, pr_url="", actor="user", reason="the user reopened the task")
         else:
             raise ValueError(f"unknown action {action}")
         self.poke()
@@ -1876,7 +1903,8 @@ class Engine:
         cwd = await asyncio.to_thread(self.git.create_worktree, task_id)
         if t.status in (Status.RUNNING, Status.READY, Status.BLOCKED):
             new = Status.NEEDS_INPUT if t.status == Status.RUNNING else t.status
-            self.store.set_status(task_id, new, taken_over=True)
+            self.store.set_status(task_id, new, taken_over=True, actor="user",
+                                  reason="the user took over the session")
         else:
             self.store.update_task(task_id, taken_over=True)
         self.store.emit("takeover", {"state": "start"}, task_id=task_id)
@@ -1891,16 +1919,18 @@ class Engine:
         if action == "done":
             self.store.close_inbox_for(task_id, "done interactively")
             if t.status != Status.RUNNING:
-                self.store.set_status(task_id, Status.RUNNING)
-            await self.complete(task_id, text or "Completed interactively by the user.")
+                self.store.set_status(task_id, Status.RUNNING, actor="user",
+                                      reason="the user finished the task interactively")
+            await self.complete(task_id, text or "Completed interactively by the user.", actor="user")
         elif action == "error":
-            self._fail(task_id, text or "Marked as error after take-over.")
+            self._fail(task_id, text or "Marked as error after take-over.", actor="user")
         else:
             self.store.close_inbox_for(task_id, "resumed")
             msg = ("The user worked in this session interactively. Review the current state of the worktree "
                    "and continue the task." + (f"\n\nNote from the user: {text}" if text else ""))
             if t.status not in (Status.READY,):
-                self.store.set_status(task_id, Status.READY, pending_message=msg)
+                self.store.set_status(task_id, Status.READY, pending_message=msg, actor="user",
+                                      reason="the user handed the session back")
             else:
                 self.store.update_task(task_id, pending_message=msg)
         self.poke()
@@ -1929,7 +1959,8 @@ class Engine:
         for tid in reopen:
             t = self.store.task(tid)
             if t and t.status == Status.DONE:
-                self.store.set_status(tid, Status.READY, session_id=None, outcome="", fix_attempts=0, tier=0)
+                self.store.set_status(tid, Status.READY, session_id=None, outcome="", fix_attempts=0, tier=0,
+                                      actor="user", code="rollback", reason=f"reopened by the rollback of {task_id}")
         self.store.emit("rollback", {"to_before": task_id, "reopened": reopen})
         self.sync_from_files()
         self.poke()
@@ -2071,6 +2102,11 @@ def _run_label(bridge: Bridge, result: Any) -> str:
     if result.rate_limited_until is not None:
         return "rate_limited"
     return "error" if result.is_error else "no_signal"
+
+
+# Who a merge-gate failure is attributed to, by GateResult.stage
+_GATE_ACTORS = {"rebase": "git", "scope": "git", "merge": "git", "push": "git", "gate": "ci", "ci": "ci",
+                "review": "agent", "pr_review": "user"}
 
 
 def _scope_files(output: str) -> list[str]:

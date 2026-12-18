@@ -12,7 +12,7 @@ from workgang.config import DEFAULT_TOML, Config
 from workgang.engine import Engine
 from workgang.models import Goal, Kind, Plan, Task
 from workgang.runner.fake import FakeRunner
-from workgang.store import Store
+from workgang.store import DB_VERSION, Store
 from workgang.upgrade import Migration, UpgradeError
 
 FIXTURES = Path(__file__).parent / "fixtures" / "schemas"
@@ -67,7 +67,7 @@ def test_upgrades_every_prior_schema_and_the_result_loads(repo, release):
     assert specs.load_all(repo) == (before_goals, before_plans, before_tasks)
     cfg = Config.load(repo)
     assert cfg.get("git.main_branch") == "main" and cfg.get("gate.commands") == ["pytest -q"]
-    assert upgrade.db_version(repo) == specs.SCHEMA_VERSION
+    assert upgrade.db_version(repo) == DB_VERSION
     assert upgrade.startup_check(repo) == []
     # only the schema line was added: the rest of each file is untouched
     t2 = (fdir / "plans/P1/tasks/T2.md").read_text(encoding="utf-8")
@@ -177,7 +177,7 @@ def test_newer_files_are_refused(repo, capsys):
 def test_newer_database_is_refused(repo):
     make_project(repo, "0.1.0")
     con = sqlite3.connect(repo / ".workgang" / "state.db")
-    con.execute(f"PRAGMA user_version = {specs.SCHEMA_VERSION + 1}")
+    con.execute(f"PRAGMA user_version = {DB_VERSION + 1}")
     con.close()
     with pytest.raises(specs.SchemaError, match="state.db"):
         upgrade.startup_check(repo)
