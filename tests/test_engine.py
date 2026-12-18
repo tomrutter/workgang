@@ -954,3 +954,190 @@ def test_cancel_after_the_swap_is_too_late(engine, repo, monkeypatch):
     (op,) = engine.store.merge_ops(t.id)
     assert op["state"] == "COMPLETED"
     assert any(e["data"].get("code") == "cancel_too_late" for e in engine.store.merge_op_events(op["id"]))
+
+
+# ---- acceptance-check evidence (T15) ---------------------------------------------------------------
+def _py(code):
+    import sys
+    return f'"{sys.executable}" -c "{code}"'
+
+
+def test_gate_runs_command_checks_and_stores_evidence_bound_to_the_candidate(engine, repo):
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f",
+                           acceptance=[
+                               {"id": "tests", "command": _py("print('all 3 tests passed')")},
+                               {"id": "lint", "command": _py("import sys; print('E501'); sys.exit(3)"),
+                                "required": False},
+                               {"id": "sign-off", "kind": "human", "description": "Tom likes it"},
+                           ])
+    run(engine.wait_idle())
+
+    assert engine.store.task(t.id).status == Status.DONE   # a failing check is recorded, not enforced (T16)
+    (op,) = engine.store.merge_ops(t.id)
+    rows = engine.store.evidence(t.id)
+    assert [r["check_id"] for r in rows] == ["tests", "lint"]          # command checks only
+    tests, lint = rows
+    from workgang.specs import check_version
+    task = engine.store.task(t.id)
+    for row, check in zip(rows, task.acceptance):
+        assert row["sha"] == op["validated_sha"] == op["landed_sha"]   # the candidate the gate tested
+        assert row["op_id"] == op["id"] and row["kind"] == "command" and row["command"] == check["command"]
+        assert row["check_version"] == check_version(check)
+        assert row["started_at"] <= row["finished_at"] and row["created_at"]
+        log = repo / row["log_path"]
+        assert row["log_path"].startswith(f".workgang/evidence/{t.id}/") and log.exists()
+        assert log.read_bytes().decode().strip() == row["output"].strip()
+    assert (tests["status"], tests["exit_code"], tests["required"]) == ("passed", 0, True)
+    assert "all 3 tests passed" in tests["output"]
+    assert (lint["status"], lint["exit_code"], lint["required"]) == ("failed", 3, False) and "E501" in lint["output"]
+    # the logs are gitignored, the checkout stays clean
+    assert git(repo, "status", "--porcelain") == ""
+    assert git(repo, "check-ignore", tests["log_path"]) == tests["log_path"]
+    assert ".workgang/evidence/" in (repo / ".gitignore").read_text()
+    # each row has its event, correlated with the op and the tested commit
+    evs = [e for e in engine.store.events(t.id) if e["type"] == "evidence"]
+    assert [(e["data"]["evidence_id"], e["commit_sha"], e["op_id"]) for e in evs] == [
+        (r["id"], r["sha"], op["id"]) for r in rows]
+    gate = next(e for e in engine.store.merge_op_events(op["id"]) if e["type"] == "merge_step"
+                and e["data"]["step"] == "VALIDATING" and e["data"]["phase"] == "observed")
+    assert gate["data"]["checks"] == {"tests": "passed", "lint": "failed"} and "lint" in gate["reason"]
+    states = {s["id"]: s["state"] for s in engine.acceptance_status(t.id)}
+    assert states == {"tests": "passed", "lint": "failed", "sign-off": "none"}
+
+
+def test_amending_the_branch_makes_evidence_stale(engine, repo, tmp_path):
+    from workgang import evidence
+    from workgang.github import PrStatus
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+    git(repo, "remote", "add", "origin", str(origin))
+    git(repo, "push", "-u", "origin", "main")
+    engine.config.data["git"]["land"] = "pr"
+    engine.github = gh = FakeGitHub()
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write feat.txt v1\nfake: commit feat",
+                           acceptance=[{"id": "tests", "command": _py("print('ok')")}])
+
+    async def go():
+        await engine.wait_idle()
+        assert engine.store.task(t.id).status == Status.PR_OPEN
+        (first,) = engine.store.evidence(t.id)
+        head = engine.git.worktree_head(t.id)
+        assert first["sha"] == head and first["status"] == "passed"
+        assert engine.acceptance_status(t.id)[0]["state"] == "passed"
+
+        # amend the branch: same check, new commit -> the evidence no longer speaks for it
+        wt = engine.git.worktree_path(t.id)
+        git(wt, "commit", "--amend", "-m", "feat (amended)")
+        amended = engine.git.worktree_head(t.id)
+        assert amended != head and evidence.is_stale(first, amended)
+        st = engine.acceptance_status(t.id)[0]
+        assert st["state"] == "stale" and st["evidence_id"] is None and st["stale_ids"] == [first["id"]]
+
+        # CI fails, the session commits a fix and the gate runs again: new evidence for the new SHA
+        gh.statuses.append(PrStatus(state="OPEN", head_sha="abc",
+                                    failed_checks=[{"name": "tests", "url": "https://x/actions/runs/1/job/2"}]))
+        await engine.poll_prs(force=True)
+        await engine.wait_idle()
+        assert engine.store.task(t.id).status == Status.PR_OPEN
+        old, new = engine.store.evidence(t.id)
+        assert old == first                                   # never updated in place
+        assert new["sha"] == engine.git.worktree_head(t.id) != first["sha"]
+        st = engine.acceptance_status(t.id)[0]
+        assert st["state"] == "passed" and st["evidence_id"] == new["id"] and st["stale_ids"] == [first["id"]]
+
+    run(go())
+
+
+def test_editing_a_check_makes_its_evidence_stale(engine, repo):
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f",
+                           acceptance=[{"id": "tests", "command": _py("print(1)"), "description": "v1"}])
+    run(engine.wait_idle())
+    assert engine.acceptance_status(t.id)[0]["state"] == "passed"
+    engine.store.update_task(t.id, acceptance=[{"id": "tests", "description": "reworded", "kind": "command",
+                                                "command": _py("print(1)"), "required": True}])
+    assert engine.acceptance_status(t.id)[0]["state"] == "passed"     # the description is not part of the version
+    engine.store.update_task(t.id, acceptance=[{"id": "tests", "description": "", "kind": "command",
+                                                "command": _py("print(2)"), "required": True}])
+    assert engine.acceptance_status(t.id)[0]["state"] == "stale"
+
+
+def test_evidence_rows_are_never_updated_in_place(engine, repo, tmp_path):
+    import sqlite3
+
+    import pytest
+
+    from workgang import evidence
+    counter = tmp_path / "runs"
+    script = tmp_path / "check.py"
+    script.write_text("import pathlib, sys\n"
+                      f"p = pathlib.Path({str(counter)!r})\n"
+                      "n = int(p.read_text()) if p.exists() else 0\n"
+                      "p.write_text(str(n + 1))\n"
+                      "sys.stdout.write('x' * 30000 + '\\nEND\\n')\n"
+                      "sys.exit(0 if n else 1)\n", newline="\n")
+    import sys
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f",
+                           acceptance=[{"id": "flaky", "command": f'"{sys.executable}" "{script}"'}])
+    run(engine.wait_idle())
+    (row,) = engine.store.evidence(t.id)
+    assert row["status"] == "failed" and row["log_bytes"] > evidence.INLINE_MAX
+    assert row["output_truncated"] and row["output"].rstrip().endswith("END")
+    assert len(row["output"].encode()) < evidence.INLINE_MAX + 100            # the tail, plus a marker line
+    assert len((repo / row["log_path"]).read_bytes()) == row["log_bytes"]     # the full log, under 1 MB
+
+    with pytest.raises(sqlite3.DatabaseError, match="immutable"):
+        engine.store.db.execute("UPDATE evidence SET status='passed' WHERE id=?", (row["id"],))
+    with pytest.raises(sqlite3.DatabaseError, match="immutable"):
+        engine.store.db.execute("DELETE FROM evidence WHERE id=?", (row["id"],))
+
+    # running the checks again on the same SHA: a failure from another op is re-run and gets its own row;
+    # within one op (a resumed gate) a recorded result is reused, and so is a pass for any later op
+    task, wt, sha = engine.store.task(t.id), repo, row["sha"]
+    again = evidence.run_checks(engine.store, engine.fdir, task, wt, sha, op_id="M900", timeout_s=60)
+    assert again[0]["status"] == "passed" and again[0]["id"] != row["id"]
+    assert evidence.run_checks(engine.store, engine.fdir, task, wt, sha, op_id="M900", timeout_s=60) == again
+    assert evidence.run_checks(engine.store, engine.fdir, task, wt, sha, op_id="M901", timeout_s=60) == again
+    assert counter.read_text() == "2"
+    assert engine.store.evidence(t.id) == [row, again[0]]
+    with pytest.raises(sqlite3.IntegrityError):   # one pass per (task, check, version, SHA)
+        engine.store.insert_evidence({k: v for k, v in again[0].items() if k not in ("id", "created_at")}
+                                     | {"op_id": "M902"})
+
+
+def test_check_that_times_out_is_recorded(engine, repo):
+    from workgang import evidence
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Slow", "build", acceptance=[
+        {"id": "slow", "command": _py("import time; print('starting', flush=True); time.sleep(30)")}])
+    row = evidence.run_checks(engine.store, engine.fdir, engine.store.task(t.id), repo, "a" * 40, op_id="M1",
+                              timeout_s=1)[0]
+    assert row["status"] == "timed_out" and row["exit_code"] is None and "timed out after 1s" in row["output"]
+
+
+def test_resumed_gate_reuses_evidence_for_the_same_candidate(engine, repo, tmp_path):
+    """T7 re-runs the gate of an op left in VALIDATING on the same candidate: the evidence is not duplicated."""
+    import sys
+
+    from test_merge_ops import FEATURE, crash_at, recover_and_run
+    counter = tmp_path / "check_runs"
+    script = tmp_path / "check.py"
+    script.write_text("import pathlib\n"
+                      f"p = pathlib.Path({str(counter)!r})\n"
+                      "p.write_text(str(int(p.read_text()) + 1 if p.exists() else 1))\n", newline="\n")
+    t = engine.create_task(plan_of(engine).id, "Feature", "build", FEATURE,
+                           acceptance=[{"id": "tests", "command": f'"{sys.executable}" "{script}"'}])
+    with crash_at(point="gate.after"):              # checks ran and were stored; the verdict was not recorded
+        run(engine.wait_idle())
+    op = engine.store.open_merge_op(t.id)
+    (row,) = engine.store.evidence(t.id)
+    assert op["state"] == "VALIDATING" and row["sha"] == op["rebased_sha"] and counter.read_text() == "1"
+
+    e2 = recover_and_run(engine)
+    assert e2.store.task(t.id).status == Status.DONE
+    assert e2.store.evidence(t.id) == [row] and counter.read_text() == "1"
+    assert e2.store.merge_ops(t.id)[-1]["landed_sha"] == row["sha"]
+    assert e2.acceptance_status(t.id)[0]["state"] == "passed"

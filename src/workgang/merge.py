@@ -24,7 +24,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import scopes
+from . import evidence, scopes
 from .github import GitHubError
 from .gitops import TAG_PREFIX, GateResult, LandResult
 from .models import InboxType, Status
@@ -399,21 +399,36 @@ class MergeOps:
                     cmds = c["gate_cmds"] + [cmd for grp in groups for cmd in grp["commands"]]
                     if groups:
                         self.store.emit("gate_groups", {"groups": [grp["name"] for grp in groups]}, task_id=task_id)
+                t = self.store.task(task_id)
+                checks = [ck for ck in (t.acceptance if t else []) if ck.get("kind") == "command"]
                 op = self.step(op, S.VALIDATING, guard=True, expected_old=expected_old,
-                               gate_digest=gate_digest(cmds), data={"candidate": rebased, "commands": len(cmds)},
+                               gate_digest=gate_digest(cmds),
+                               data={"candidate": rebased, "commands": len(cmds), "checks": len(checks)},
                                reason=f"validating {rebased[:12]} against {g.main} at {expected_old[:12]}")
                 tail = ""
-                if cmds:
+                if cmds or checks:
                     _fault("gate.before")
+                if cmds:
                     r = g.run_gate(task_id, cmds, c["timeout"])
                     if not r.ok:
                         return Outcome(S.FAILED_CHECKS, r.stage, r.output, files)
                     tail = r.output[-2000:]
+                results: dict[str, str] = {}
+                if checks and t is not None:   # acceptance evidence on the candidate (T15); enforcement is T16
+                    _fault("checks.before")
+                    rows = evidence.run_checks(self.store, self.e.fdir, t, g.worktree_path(task_id), rebased,
+                                               op_id=op["id"], timeout_s=c["timeout"])
+                    results = {row["check_id"]: row["status"] for row in rows}
                 validated = g.worktree_head(task_id)
                 _fault("gate.after")
-                op = self.observe(op, validated_sha=validated, data={"verdict": "passed", "tail": tail}
-                                  if cmds else {"verdict": "skipped"},
-                                  reason=f"gate passed on {validated[:12]}" if cmds else "no gate commands to run")
+                ran = bool(cmds or checks)
+                data: dict[str, Any] = {"verdict": "passed", "tail": tail} if ran else {"verdict": "skipped"}
+                if results:
+                    data["checks"] = results
+                bad = [k for k, v in results.items() if v != evidence.PASSED]
+                op = self.observe(op, validated_sha=validated, data=data,
+                                  reason=(f"gate passed on {validated[:12]}" if ran else "no gate commands to run")
+                                  + (f"; acceptance check(s) not passing: {', '.join(bad)}" if bad else ""))
             if validated != rebased:
                 res: GateResult = GateResult(False, "branch_moved",
                                              f"the branch moved from {rebased} to {validated} during the gate")

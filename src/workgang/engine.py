@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import context as ctxmod
-from . import auth, dag, ledger, merge, redact, scopes, specs
+from . import auth, dag, evidence, ledger, merge, redact, scopes, specs
 from .config import DEFAULT_TOML, Config
 from .gitops import Git, GitError
 from .models import (ACTIVE, HUMAN_KINDS, TERMINAL, Goal, InboxType, Kind, Mode, Plan, Status, Task)
@@ -23,7 +23,8 @@ from .store import CANCEL_TAKEOVER, CANCEL_USER, Store
 
 log = logging.getLogger("workgang")
 
-GITIGNORE_LINES = [".workgang/state.db", ".workgang/state.db-*", ".workgang/STATUS.md", ".workgang/uploads/"]
+GITIGNORE_LINES = [".workgang/state.db", ".workgang/state.db-*", ".workgang/STATUS.md", ".workgang/uploads/",
+                   ".workgang/evidence/"]
 UNATTENDED_KINDS = {Kind.BUILD, Kind.PLAN}
 URGENT_DOWNSTREAM_DEFAULT = 3     # notify.urgent_downstream: tasks waiting behind an inbox item to call it urgent
 DUPLICATE_SIMILARITY = 0.5        # word overlap (Jaccard) above which two open items are suggested as duplicates
@@ -396,6 +397,24 @@ class Engine:
         self.store.emit("escalate", {"from": before or "(default)", "to": after_model, "tier": t.tier + 1},
                         task_id=t.id)
         return t.tier + 1
+
+    # ==== acceptance evidence (T15) ============================================================
+    def evidence_head(self, task_id: str) -> str:
+        """The commit a task's evidence must match: its branch tip while the worktree exists, else the candidate
+        the candidate its last landed merge operation validated."""
+        if self.git.worktree_exists(task_id):
+            return self.git.worktree_head(task_id)
+        for op in reversed(self.store.merge_ops(task_id)):
+            if op["landed_sha"] or op["pr_merge_sha"]:
+                return op["validated_sha"] or op["landed_sha"]
+        return ""
+
+    def acceptance_status(self, task_id: str) -> list[dict[str, Any]]:
+        """Each acceptance check with its current or stale evidence (``evidence.status``)."""
+        t = self.store.task(task_id)
+        if t is None:
+            raise ValueError(f"unknown task {task_id}")
+        return evidence.status(self.store, t, self.evidence_head(task_id))
 
     # ==== write scopes =========================================================================
     def scope_always(self) -> list[str]:
