@@ -7,6 +7,7 @@ from conftest import git, run
 
 from workgang import migrate
 from workgang.cli import main
+from workgang.config import Config
 from workgang.models import Kind, Status
 
 
@@ -374,3 +375,65 @@ def test_cli_apply_refuses_while_serving(engine, repo, monkeypatch):
         main(["migrate", "--repo", str(repo), "--apply"])
     assert "workgang serve" in str(exc.value)
     assert not (repo / ".workgang" / "migrated.json").exists()
+
+
+# ---- without Claude ------------------------------------------------------------------------------
+def test_agent_problem(monkeypatch):
+    assert migrate.agent_problem(Config({"claude": {"runner": "fake"}})) is None
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    assert migrate.agent_problem(Config({"claude": {"runner": "claude", "auth": "api_key"}}))
+    monkeypatch.setattr(migrate.importlib.util, "find_spec", lambda _name: object())
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    assert migrate.agent_problem(Config({"claude": {"runner": "claude", "auth": "api_key"}})) is None
+    missing = Config({"agents": {"default": "other", "other": {"type": "cli", "command": ["no-such-agent-xyz"]}}})
+    assert "no-such-agent-xyz" in migrate.agent_problem(missing)
+    assert "no [agents.ghost]" in migrate.agent_problem(Config({"agents": {"default": "ghost"}}))
+    assert migrate.prose_skip_reason(Config({"claude": {"runner": "fake"}})) == ""
+    assert migrate.prose_skip_reason(Config({"claude": {"runner": "fake"}}), no_claude=True) == migrate.NO_CLAUDE
+    assert "no agent session" in migrate.prose_skip_reason(missing)
+
+
+def test_apply_without_claude_skips_prose_then_hands_it_off_later(engine, repo):
+    seed_repo(repo)
+    inv = migrate.inventory(repo)
+    inv.skip_prose = migrate.NO_CLAUDE
+    assert "1 file(s) skipped: --no-claude" in migrate.render(inv)
+    res = migrate.apply(engine, inv)
+    assert len(res.tasks) == 3 and len(res.plans) == 1 and not res.planners
+    assert len(res.notes) == 1 and "`ROADMAP.md`" in res.notes[0] and "--no-claude" in res.notes[0]
+    assert not any(t.kind == Kind.PLAN for t in engine.store.tasks())
+    assert json.loads((repo / ".workgang" / "migrated.json").read_text())["prose"] == {}
+    assert git(repo, "status", "--porcelain") == ""
+    # still skipped: nothing to do, but say why
+    again = migrate.inventory(repo)
+    again.skip_prose = migrate.NO_CLAUDE
+    notes = migrate.apply(engine, again).notes
+    assert notes[0] == "nothing new to import" and "ROADMAP.md" in notes[1]
+    # once an agent is available, the prose is handed off
+    res2 = migrate.apply(engine, migrate.inventory(repo))
+    assert not res2.tasks and len(res2.planners) == 1
+
+
+def test_cli_no_claude(engine, repo, capsys):
+    seed_repo(repo)
+    main(["migrate", "--repo", str(repo), "--no-claude"])
+    out = capsys.readouterr().out
+    assert "3 new task(s)" in out and "skipped: --no-claude was given" in out
+    main(["migrate", "--repo", str(repo), "--no-claude", "--json"])
+    assert json.loads(capsys.readouterr().out)["skip_prose"] == migrate.NO_CLAUDE
+    main(["migrate", "--repo", str(repo), "--apply", "--no-claude"])
+    out = capsys.readouterr().out
+    assert "3 task(s), 0 planning task(s)" in out and "Note: 1 prose file(s) not handed off" in out
+    assert not any(t.kind == Kind.PLAN for t in engine.store.tasks())
+
+
+def test_cli_skips_prose_when_no_agent_can_start(engine, repo, capsys, monkeypatch):
+    """No --no-claude, but Claude isn't usable (here: no API key): structured work is still listed and prose
+    is reported as skipped rather than queued for a session that would fail."""
+    seed_repo(repo)
+    cfg = repo / ".workgang" / "config.toml"
+    cfg.write_text(cfg.read_text().replace('runner = "fake"', 'runner = "claude"\nauth = "api_key"'))
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    main(["migrate", "--repo", str(repo)])
+    out = capsys.readouterr().out
+    assert "3 new task(s)" in out and "skipped: no agent session can start" in out

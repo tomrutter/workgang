@@ -45,6 +45,9 @@ tasks.
 5. **Prose sources** each get a `Plan: migrate ...` planning task. Its session reads the listed files,
    skips work that is already done, avoids duplicating the imported tasks, and proposes drafts for the
    user to approve in the inbox. Nothing is built from prose until the user approves.
+   If the user has no Claude login or API key for Workgang's sessions (or wants only the structured
+   parts), use `--no-claude` (`no_claude` with the MCP tools): prose is listed as skipped and left for a
+   later run. Workgang also skips it by itself when it can tell no session could start, and says why.
 
 ## What it understands
 
