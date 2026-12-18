@@ -1,0 +1,214 @@
+name: Workgang run
+description: >-
+  An optional way to run Workgang from GitHub Actions: continue a project's plans unattended, land work as pull
+  requests and post questions as issues. Local runs (workgang serve) stay the recommended way to use Workgang.
+author: Tom Rutter
+branding:
+  icon: users
+  color: gray-dark
+
+inputs:
+  workgang-version:
+    description: >-
+      Workgang release to install from PyPI. Defaults to the release this action is tagged with. "local" installs
+      the action's own checkout (for testing Workgang itself).
+    default: "0.2.0"
+  mode:
+    description: unattended (default) or attended
+    default: unattended
+  max-tasks:
+    description: Cap on tasks for this mode. CI mode refuses an unattended run without one.
+    default: "3"
+  max-usd:
+    description: Spending cap in USD for this mode. CI mode refuses an unattended run without one.
+    default: "5"
+  max-minutes:
+    description: Stop at this deadline; interrupted tasks carry on next run. Keep it below the job's timeout-minutes.
+    default: "50"
+  fresh:
+    description: >-
+      "true" only for the very first run. Without it, a run with no saved state stops instead of running every
+      finished task again.
+    default: "false"
+  state-key:
+    description: >-
+      Passphrase that encrypts the saved state (pass a secret, e.g. secrets.WORKGANG_STATE_KEY). Required on
+      public repositories.
+    default: ""
+  github-token:
+    description: >-
+      Token for pushing branches, opening pull requests and issues. A GitHub App token or fine-grained PAT lets
+      CI run on Workgang's pull requests; with the default token, those CI runs wait for someone to approve them.
+    default: ${{ github.token }}
+  pr:
+    description: Follow up only this pull request number (for workflows triggered by PR events).
+    default: ""
+  respond:
+    description: '"true" to take answers from issue comments before the run (for issue_comment workflows).'
+    default: "false"
+  sync-inbox:
+    description: '"true" (default) to post items that need you as issues after the run.'
+    default: "true"
+  runner:
+    description: claude (default) or fake (a scripted runner that spends nothing, for testing).
+    default: claude
+  python-version:
+    description: Python for Workgang.
+    default: "3.12"
+  working-directory:
+    description: The Workgang project (a git checkout with .workgang/).
+    default: "."
+
+outputs:
+  exit-code:
+    description: 0 nothing left to do, 2 waiting on a person or a pull request, 1 error or cap reached.
+    value: ${{ steps.run.outputs.code }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install Workgang
+      shell: bash
+      env:
+        VERSION: ${{ inputs.workgang-version }}
+      run: |
+        if [ "$VERSION" = "local" ]; then
+          python -m pip install --quiet "$GITHUB_ACTION_PATH"
+        else
+          python -m pip install --quiet "workgang==$VERSION"
+        fi
+        workgang --version
+
+    - name: Install Claude Code
+      if: inputs.runner != 'fake'
+      shell: bash
+      run: npm install --global --silent @anthropic-ai/claude-code
+
+    - name: Git identity
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        git config user.name >/dev/null || git config user.name "workgang[bot]"
+        git config user.email >/dev/null || git config user.email "workgang-bot@users.noreply.github.com"
+
+    - name: Restore state
+      id: cache
+      uses: actions/cache/restore@v5
+      with:
+        path: ${{ runner.temp }}/workgang-state
+        key: workgang-state-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: workgang-state-
+
+    - name: Unpack state
+      id: unpack
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        WORKGANG_STATE_KEY: ${{ inputs.state-key }}
+        PRIVATE_REPO: ${{ github.event.repository.private }}
+        STATE: ${{ runner.temp }}/workgang-state
+      run: |
+        if [ "$PRIVATE_REPO" = "false" ] && [ -z "$WORKGANG_STATE_KEY" ]; then
+          echo "::error title=Workgang::This repository is public: set state-key (a secret) so saved state is encrypted."
+          exit 1
+        fi
+        if [ -f "$STATE/state.tar.enc" ]; then
+          [ -n "$WORKGANG_STATE_KEY" ] || { echo "::error title=Workgang::Saved state is encrypted: set state-key."; exit 1; }
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:WORKGANG_STATE_KEY \
+            -in "$STATE/state.tar.enc" -out "$STATE/state.tar"
+        fi
+        if [ -f "$STATE/state.tar" ]; then
+          mkdir -p "$STATE/snap" && tar -xf "$STATE/state.tar" -C "$STATE/snap"
+          workgang state restore "$STATE/snap"
+          echo "restored=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "No saved state found."
+          echo "restored=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Take answers from issue comments
+      if: inputs.respond == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: workgang github respond
+
+    - name: Run
+      id: run
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        WORKGANG_CI: "1"
+        MODE: ${{ inputs.mode }}
+        MAX_TASKS: ${{ inputs.max-tasks }}
+        MAX_USD: ${{ inputs.max-usd }}
+        MAX_MINUTES: ${{ inputs.max-minutes }}
+        FRESH: ${{ inputs.fresh }}
+        PR: ${{ inputs.pr }}
+        RUNNER: ${{ inputs.runner }}
+      run: |
+        args=(run --ci --mode "$MODE" --max-tasks "$MAX_TASKS" --max-usd "$MAX_USD" --max-minutes "$MAX_MINUTES")
+        [ "$FRESH" = "true" ] && args+=(--fresh)
+        [ -n "$PR" ] && args+=(--pr "$PR")
+        [ "$RUNNER" = "fake" ] && args+=(--fake)
+        set +e
+        workgang "${args[@]}"
+        code=$?
+        set -e
+        echo "code=$code" >> "$GITHUB_OUTPUT"
+
+    - name: Post items that need you as issues
+      if: always() && inputs.sync-inbox == 'true' && steps.run.outputs.code != ''
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: workgang github sync-inbox
+
+    - name: Pack state
+      id: pack
+      # only runs on the default branch save: caches saved elsewhere (pull request refs) aren't visible to the next run
+      if: >-
+        always() && steps.unpack.outcome == 'success' &&
+        github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        WORKGANG_STATE_KEY: ${{ inputs.state-key }}
+        STATE: ${{ runner.temp }}/workgang-state
+      run: |
+        [ -f .workgang/state.db ] || { echo "No state to save."; exit 0; }
+        rm -rf "$STATE" && mkdir -p "$STATE/snap"
+        workgang state save "$STATE/snap"
+        tar -cf "$STATE/state.tar" -C "$STATE/snap" .
+        rm -rf "$STATE/snap"
+        if [ -n "$WORKGANG_STATE_KEY" ]; then
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:WORKGANG_STATE_KEY \
+            -in "$STATE/state.tar" -out "$STATE/state.tar.enc"
+          rm "$STATE/state.tar"
+        fi
+        echo "saved=true" >> "$GITHUB_OUTPUT"
+
+    - name: Save state
+      if: always() && steps.pack.outputs.saved == 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ runner.temp }}/workgang-state
+        key: workgang-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+    - name: Result
+      shell: bash
+      env:
+        CODE: ${{ steps.run.outputs.code }}
+      run: |
+        case "$CODE" in
+          0) echo "Workgang: nothing left to do." ;;
+          2) echo "Workgang: waiting on you or on open pull requests (see the job summary)." ;;
+          *) echo "::error title=Workgang::the run stopped on an error or a cap (exit $CODE)"; exit 1 ;;
+        esac

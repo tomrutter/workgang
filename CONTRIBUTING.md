@@ -75,7 +75,7 @@ By contributing, you agree that your contributions are licensed under the projec
 
 ## Releasing (maintainers)
 
-1. Move the "Unreleased" entries in `CHANGELOG.md` under a new version heading, and set the same version in `pyproject.toml`, `src/workgang/__init__.py` and the Claude Code plugin's `src/workgang/claude_plugin/.claude-plugin/plugin.json` and `.mcp.json` (plugin users only get updates when it changes; tests check they match).
+1. Move the "Unreleased" entries in `CHANGELOG.md` under a new version heading, and set the same version in `pyproject.toml`, `src/workgang/__init__.py` and the Claude Code plugin's `src/workgang/claude_plugin/.claude-plugin/plugin.json` and `.mcp.json` (plugin users only get updates when it changes; tests check they match), plus the optional GitHub Action's default `workgang-version` in `action.yml` and the `uses: tomrutter/workgang@v…` line in `docs/examples/workgang-workflow.yml` (also tested).
 2. Commit, then tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
 3. The [release workflow](.github/workflows/release.yml) checks that the tag matches the package version, runs the tests, builds the wheel with the UI included, publishes a GitHub release with the changelog section as its notes, and uploads the wheel to [PyPI](https://pypi.org/project/workgang/).
 
