@@ -18,7 +18,7 @@ from .questions import answer_of, format_answers
 from .github import GitHubCli, GitHubError
 from .models import EFFORTS
 from .notify import Notifier
-from .runner import (AgentBackend, Bridge, BridgeHost, Session, SessionEvent, SessionSpec, Timeouts,
+from .runner import (AgentBackend, Bridge, BridgeHost, Capabilities, Session, SessionEvent, SessionSpec, Timeouts,
                      default_backend_name, drive, make_backend, profile_backend, record, to_result)
 from .store import CANCEL_TAKEOVER, CANCEL_USER, Store
 
@@ -53,6 +53,7 @@ REASON_RULES: dict[str, str] = {
     "paused": "Paused",                        # the scheduler is in paused mode
     "usage_limit": "Usage limit",              # waiting out a provider usage limit
     "auth": "Sign-in problem",                 # the runner has no usable credentials / model
+    "backend_unsupported": "Agent can't run",  # the task's agent lacks a capability this mode needs (T40)
     "not_on_main": "Checkout off main",        # the primary checkout is not on the main branch
     "taken_over": "Taken over",                # the user is driving the task in a terminal
     "merging": "Merging",                      # in the merge gate
@@ -147,6 +148,8 @@ class Engine:
         self.sessions: dict[str, Session] = {}        # running backend sessions, by task id
         self._backends: dict[str, AgentBackend] = {}  # per [agents.<name>] profile
         self._stop_by: dict[str, str] = {}            # why a run is being stopped: user | takeover
+        if self.config.get("gate.reviewer") or self.config.get("gate.reviewer_agent"):
+            self.reviewer_backend()                   # T38 decision 4: refuse a reviewer that can't review
         self.github: Any = None                       # GitHubCli, created on first use (tests inject a fake)
         self._last_pr_poll = 0.0
         self.notifier = Notifier(lambda: self.config, self._task_title,
@@ -442,12 +445,42 @@ class Engine:
 
     def backend_for(self, task: Task) -> AgentBackend:
         """The task's agent backend: its ``agent:`` profile's, else the default one."""
-        prof = self.agent_profile(task)
-        if not prof:
+        return self._agent_backend(task.agent)
+
+    def _agent_backend(self, agent: str) -> AgentBackend:
+        if not agent:
             return self.runner
-        if task.agent not in self._backends:
-            self._backends[task.agent] = profile_backend(task.agent, prof, self.config) or self.runner
-        return self._backends[task.agent]
+        if agent not in self._backends:
+            prof = (self.config.get("agents") or {}).get(agent)
+            if not isinstance(prof, dict):
+                raise ValueError(f"unknown agent '{agent}' (define it under [agents.{agent}] in config.toml)")
+            self._backends[agent] = profile_backend(agent, dict(prof), self.config) or self.runner
+        return self._backends[agent]
+
+    def capabilities_for(self, task: Task | str) -> Capabilities | None:
+        """The capabilities (T40) of a task's backend, or of an agent by name; None when the agent is unknown
+        (starting it fails clearly)."""
+        try:
+            return self._agent_backend(task if isinstance(task, str) else task.agent).capabilities()
+        except ValueError:
+            return None
+
+    def reviewer_backend(self) -> AgentBackend:
+        """The backend that reviews diffs: ``gate.reviewer_agent`` (an ``[agents.<name>]`` profile or a backend
+        name), else the default backend (T38 decision 4). Raises ValueError if it lacks the ``reviewer``
+        capability."""
+        name = str(self.config.get("gate.reviewer_agent") or "").strip()
+        if not name or name == default_backend_name(self.config):
+            backend = self.runner
+        elif isinstance((self.config.get("agents") or {}).get(name), dict):
+            backend = self._agent_backend(name)
+        else:
+            backend = self._backends.get(name) or make_backend(name, self.config)
+            self._backends[name] = backend
+        if not backend.capabilities().reviewer:
+            raise ValueError(f"gate.reviewer_agent: agent '{name or default_backend_name(self.config)}' can't "
+                             "review (it lacks the reviewer capability); pick another agent")
+        return backend
 
     def model_for(self, task: Task) -> tuple[str, str]:
         """(model, effort) for the task's next session: the task's own, else its agent profile's, else the
@@ -597,6 +630,7 @@ class Engine:
                   status: Status = Status.BLOCKED, scope: list[str] | None = None, model: str = "",
                   effort: str = "", agent: str = "", deadline: Any = "", acceptance: Any = None) -> Task:
         _check_model_fields({"effort": effort, "agent": agent}, self.config)
+        self._check_effort(agent.strip(), effort.strip())
         deadline = specs.normalise_deadline(deadline)
         t = Task(id=self.store.next_id("T"), plan_id=plan_id, title=title, kind=Kind(kind), status=status,
                  body=body, depends_on=list(depends_on or []), estimate=estimate, priority=priority,
@@ -604,6 +638,16 @@ class Engine:
                  agent=agent.strip(), deadline=deadline, acceptance=specs.normalise_acceptance(acceptance))
         dag.validate([*self.store.tasks(), t])
         return self.store.insert_task(t)
+
+    def _check_effort(self, agent: str, effort: str) -> None:
+        """Refuse an effort the task's backend doesn't accept (capability ``efforts``; T40)."""
+        if not effort:
+            return
+        caps = self.capabilities_for(agent)
+        if caps is not None and effort not in caps.efforts:
+            who = f"agent '{agent or default_backend_name(self.config)}'"
+            raise ValueError(f"{who} ignores effort" if not caps.efforts
+                             else f"{who} accepts effort {', '.join(caps.efforts)}")
 
     def create_task(self, plan_id: str, title: str, kind: Kind | str, body: str = "",
                     depends_on: list[str] | None = None, estimate: float = 1.0, priority: int = 0,
@@ -622,6 +666,8 @@ class Engine:
                    if k in ("title", "body", "depends_on", "estimate", "priority", "kind", "scope", "model",
                             "effort", "agent", "deadline", "acceptance")}
         _check_model_fields(allowed, self.config)
+        if str(allowed.get("effort") or "").strip() and (cur := self.store.task(task_id)) is not None:
+            self._check_effort(str(allowed.get("agent", cur.agent) or "").strip(), str(allowed["effort"]).strip())
         if "acceptance" in allowed:
             allowed["acceptance"] = specs.normalise_acceptance(allowed["acceptance"])
         if "deadline" in allowed:
@@ -843,6 +889,13 @@ class Engine:
             if budget is not None and budget < 0.01:
                 return sched_reason("budget_reached", "no spending budget left for its next session",
                                     budget_usd=budget, queue_position=pos)
+            caps = self.capabilities_for(t)
+            if mode == Mode.UNATTENDED and budget is not None and caps is not None and not caps.reports_cost:
+                agent = t.agent or default_backend_name(self.config)
+                return sched_reason(   # T38 decision 3: spending no cap can see
+                    "backend_unsupported", f"agent '{agent}' reports no cost and a dollar cap is set; unattended "
+                    "mode doesn't start it (remove the cap or run it attended)", capability="usage.cost",
+                    agent=agent, queue_position=pos)
             mine = self.effective_scope(t)
             clash = [i for i, other in busy if mine and other and scopes.overlap(mine, other)] if avoid else []
             if clash:
@@ -1090,7 +1143,8 @@ class Engine:
         if after and t.fix_attempts >= after and t.fix_attempts > last:
             return f"fix attempt {t.fix_attempts}"
         limit = int(self.config.get("context.handoff_context_tokens", 0) or 0)
-        if limit and t.context_tokens >= limit:
+        caps = self.capabilities_for(t)
+        if limit and t.context_tokens >= limit and (caps is None or "context" in caps.usage):
             return f"context reached {t.context_tokens:,} tokens"
         return None
 
@@ -1112,7 +1166,9 @@ class Engine:
             self._fail(t.id, f"could not start: {e}" if isinstance(e, ValueError) else f"could not create worktree: {e}",
                        actor="system" if isinstance(e, ValueError) else "git")
             return
-        can_resume = backend.capabilities().resume
+        caps = backend.capabilities()
+        can_resume = caps.resume
+        self._warn_unknown_cost(t, caps)
         if reason and can_resume:
             self.running[t.id] = self._track(asyncio.create_task(self._handoff_then_run(t.id, cwd, pending, reason),
                                                                  name=f"handoff-{t.id}"))
@@ -1127,6 +1183,19 @@ class Engine:
                                       "effort": effort, "agent": t.agent}, task_id=t.id)
         self.running[t.id] = self._track(asyncio.create_task(self._run(t.id, cwd, message), name=f"run-{t.id}"))
 
+    def _warn_unknown_cost(self, t: Task, caps: Capabilities) -> None:
+        """T38 decision 3, attended side: say once per agent that dollar caps can't see what it spends."""
+        if caps.reports_cost or self.budget_for(t) is None:
+            return
+        agent = t.agent or default_backend_name(self.config)
+        key = f"unknown_cost_warned:{agent}"
+        if self.store.get_setting(key, False):
+            return
+        self.store.set_setting(key, True)
+        self.store.emit("warning", {"text": f"agent '{agent}' reports no cost: its runs are recorded as unknown "
+                                            "spending and dollar caps can't stop them", "agent": agent},
+                        task_id=t.id)
+
     def _track(self, task: asyncio.Task[Any]) -> asyncio.Task[Any]:
         self.inflight.add(task)
         task.add_done_callback(self.inflight.discard)
@@ -1138,22 +1207,26 @@ class Engine:
         assert t is not None
         self.store.emit("handoff", {"state": "start", "reason": reason, "old_session": t.session_id,
                                     "context_tokens": t.context_tokens}, task_id=task_id)
-        spec = self._spec(t, cwd, "", role="handoff")
-        run_id = self.store.start_run(task_id, t.session_id, str(self.mode), "handoff", spec.budget_usd, handoff=True)
-        spec.run_id = run_id
-        try:
-            got = await self.backend_for(t).summarise(t.session_id or "", spec)
-            summary, cost = got.text.strip(), float(got.cost_usd or 0.0)
-            self.store.add_spend(task_id, cost)
-            self.store.end_run(run_id, cost_usd=cost, result="handoff")
-        except asyncio.CancelledError:
-            self.store.end_run(run_id, result="cancelled")
-            self.running.pop(task_id, None)
-            raise
-        except Exception as e:
-            summary = ""
-            self.store.end_run(run_id, result="error")
-            self.store.emit("warning", {"text": f"handoff summary failed: {e}"}, task_id=task_id)
+        summary = ""
+        backend = self.backend_for(t)
+        if backend.capabilities().handoff_summaries:   # T40: else no summary run, straight to the git log below
+            spec = self._spec(t, cwd, "", role="handoff")
+            run_id = self.store.start_run(task_id, t.session_id, str(self.mode), "handoff", spec.budget_usd,
+                                          handoff=True)
+            spec.run_id = run_id
+            try:
+                got = await backend.summarise(t.session_id or "", spec)
+                summary, cost = got.text.strip(), float(got.cost_usd or 0.0)
+                self.store.add_spend(task_id, cost)
+                self.store.end_run(run_id, cost_usd=cost, result="handoff")
+            except asyncio.CancelledError:
+                self.store.end_run(run_id, result="cancelled")
+                self.running.pop(task_id, None)
+                raise
+            except Exception as e:
+                summary = ""
+                self.store.end_run(run_id, result="error")
+                self.store.emit("warning", {"text": f"handoff summary failed: {e}"}, task_id=task_id)
         if not summary:
             log_ = await asyncio.to_thread(self.git.run, "log", "--oneline", f"{self.git.main}..HEAD", cwd=cwd, check=False)
             summary = ("The previous session couldn't write a handoff. Its commits on this branch:\n\n"
@@ -1170,6 +1243,10 @@ class Engine:
         model, effort = self.model_for(task)
         if role == "reviewer":
             model = str(self.config.get("gate.reviewer_model") or "") or model
+        caps = self.capabilities_for(task)
+        if caps is not None:      # T40: never pass a backend a value it can't use
+            model = model if caps.model_selection else ""
+            effort = effort if effort in caps.efforts else ""
         return SessionSpec(task_id=task.id, cwd=cwd, message=message, role=role, model=model, effort=effort,
                            budget_usd=self.budget_for(task), write_scope=self.effective_scope(task),
                            scope_always=self.scope_always(), allow=self.allow_for(task),
@@ -1189,7 +1266,9 @@ class Engine:
             return self.authorize(task_id, tool, args, cwd=spec.cwd, allow=spec.allow, write_scope=spec.write_scope,
                                   always=spec.scope_always)
 
-        return BridgeHost(bridge, check=check, cwd=spec.cwd, ask=ask_live, role=spec.role)
+        caps = self.capabilities_for(task)
+        return BridgeHost(bridge, check=check, cwd=spec.cwd, ask=ask_live, role=spec.role,
+                          live=caps is None or caps.live_questions)
 
     async def _drive(self, task_id: str, session: Session, spec: SessionSpec, *, track_session: bool = True):
         """Run a session to its terminal event under the engine's watchdog, recording every event (T38
@@ -1591,7 +1670,7 @@ class Engine:
             self.running[task_id] = me    # the reviewer occupies the task's slot
         session: Session | None = None
         try:
-            session = await self.runner.start(spec, host)
+            session = await self.reviewer_backend().start(spec, host)
             terminal = await self._drive(task_id, session, spec, track_session=False)
             result = to_result(terminal, session.usage(), None)
         except asyncio.CancelledError:

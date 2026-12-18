@@ -23,8 +23,10 @@ from types import SimpleNamespace
 from typing import Any
 
 from ..gitops import Git
+from ..models import EFFORTS
 from .host import LegacyRunner
-from .protocol import (USER_QUESTION, Capabilities, Host, SessionRef, SessionSpec, StreamSession, Summary)
+from .protocol import (USER_QUESTION, Capabilities, Host, SessionRef, SessionSpec, StreamSession, Summary,
+                       unsupported)
 
 BRIEFING = ".workgang-briefing.md"
 MARK = "WORKGANG-RESULT:"
@@ -125,6 +127,33 @@ def _kill(proc: asyncio.subprocess.Process) -> None:
         proc.kill()
 
 
+def cli_capabilities(raw: dict[str, Any]) -> Capabilities:
+    """What an agent CLI can do, derived from its profile (preset filled in): resume needs `resume_command` and
+    `session_pattern`, model selection `model_args`, effort `effort_args`. A profile may override any field in a
+    ``capabilities`` table (to declare less, say), but can't claim live messages, live questions, tool gating,
+    summaries or take-over, which the CLI backend can't provide."""
+    prof = profile(raw)
+    resume = bool(prof.get("resume_command") and prof.get("session_pattern"))
+    caps = Capabilities(
+        resume=resume, summarise=False, live_messages="none", live_questions=False, workgang_tools="markers",
+        tool_gating="none", transcript="lines", interrupt="kill", usage=frozenset(), budget_enforcement="none",
+        reviewer=True, takeover=False, efforts=EFFORTS if prof.get("effort_args") else (),
+        security_profiles=frozenset({"trusted-local"}),
+        session_identity="at_exit" if prof.get("session_pattern") else "none",
+        model_selection=bool(prof.get("model_args")), worktree=True)
+    over = prof.get("capabilities")
+    if isinstance(over, dict) and over:
+        caps = Capabilities.from_dict(over, caps)
+        claimed = [k for k in ("summarise", "live_questions", "takeover") if getattr(caps, k)]
+        claimed += [k for k, none in (("live_messages", "none"), ("tool_gating", "none"),
+                                      ("workgang_tools", "markers")) if getattr(caps, k) != none]
+        if caps.resume and not resume:
+            claimed.append("resume")
+        if claimed:
+            raise ValueError(f"a cli agent profile can't declare {', '.join(claimed)}")
+    return caps
+
+
 class CliBackend(LegacyRunner):
     """An agent CLI as a backend. It can't take live messages (``send_message`` queues them for the next run),
     its tool calls can't be gated, and it reports through marker lines at exit."""
@@ -136,10 +165,11 @@ class CliBackend(LegacyRunner):
             raise ValueError("a cli agent profile needs `command` (or a known `preset`)")
         if name:
             self.name = name
-        self._resume = bool(self.profile.get("resume_command") and self.profile.get("session_pattern"))
+        self._caps = cli_capabilities(self.profile)    # raises on a bad `capabilities` table
+        self._resume = self._caps.resume
 
     def capabilities(self) -> Capabilities:
-        return Capabilities(resume=self._resume, summarise=False, live_messages="none")
+        return self._caps
 
     async def start(self, spec: SessionSpec, host: Host) -> StreamSession:
         return StreamSession(lambda s: self._produce(s, spec, host, None, spec.message), backend=self.name,
@@ -147,12 +177,14 @@ class CliBackend(LegacyRunner):
 
     async def resume(self, ref: SessionRef, message: str, spec: SessionSpec, host: Host) -> StreamSession:
         if not self._resume:
-            raise ValueError(f"agent profile {self.name!r} can't resume sessions")
+            raise unsupported(self.name, "resuming a session (the profile needs `resume_command` and "
+                                         "`session_pattern`)", "resume")
         return StreamSession(lambda s: self._produce(s, spec, host, ref, message), backend=self.name, host=host,
                              ref=ref, resumed=True, live_messages=False)
 
     async def summarise(self, ref: SessionRef, spec: SessionSpec) -> Summary:
-        return Summary("", None)   # no handoff summaries: the engine falls back to the branch's git log
+        # no handoff summaries: the engine uses the branch's git log without asking (capability `summarise`)
+        raise unsupported(self.name, "handoff summaries", "summarise")
 
     def takeover_argv(self, ref: SessionRef | None, spec: SessionSpec) -> list[str] | None:
         return None

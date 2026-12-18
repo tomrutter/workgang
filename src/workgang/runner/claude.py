@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import auth, permissions
-from ..models import ACCEPTANCE_SCHEMA
+from ..models import ACCEPTANCE_SCHEMA, EFFORTS
 from ..questions import ask_user_question_result, format_answers, normalise
 from .base import NOTE_KINDS, AskLive, Bridge, Mailbox, RunContext, _never, format_mail
 from .host import BridgeHost, LegacyRunner
@@ -162,7 +162,7 @@ class ClaudeBackend:
         self.config = config
 
     def capabilities(self) -> Capabilities:
-        return Capabilities(resume=True, summarise=True, live_messages="tool_boundary")
+        return claude_capabilities(self.config)
 
     async def start(self, spec: SessionSpec, host: Host) -> StreamSession:
         return StreamSession(lambda s: self._produce(s, spec, host, None, spec.message), backend=self.name,
@@ -433,11 +433,25 @@ class ClaudeBackend:
         return Summary("\n".join(t for t in texts if t.strip()), cost if auth.tracks_cost(cfg) else None)
 
 
+def claude_capabilities(config: Any = None) -> Capabilities:
+    """Claude Code through the SDK. Token counts arrive with T43; cost is known unless ``claude.auth = "local"``
+    (Claude Code prices local models at Anthropic's rates, which means nothing). ``restricted`` and ``sandboxed``
+    arrive with T33. Cancelling closes the SDK client (T39 decision 6), so ``interrupt`` is ``kill``."""
+    cost = config is None or auth.tracks_cost(config)
+    return Capabilities(
+        resume=True, summarise=True, live_messages="tool_boundary", live_questions=True, workgang_tools="native",
+        tool_gating="per_call", transcript="structured", interrupt="kill",
+        usage=frozenset({"context", "turns", *(("cost",) if cost else ())}),
+        budget_enforcement="backend" if cost else "none", reviewer=True, takeover=True, efforts=EFFORTS,
+        security_profiles=frozenset({"trusted-local"}), session_identity="at_start", model_selection=True,
+        worktree=True)
+
+
 class ClaudeRunner(LegacyRunner):
     """The pre-protocol ``Runner`` interface over ``ClaudeBackend`` (kept for one release)."""
 
     def capabilities(self) -> Capabilities:
-        return Capabilities(resume=True, summarise=True, live_messages="tool_boundary")
+        return claude_capabilities()
 
     def backend_for_context(self, ctx: RunContext) -> ClaudeBackend:
         return ClaudeBackend(ctx.config)

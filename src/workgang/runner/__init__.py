@@ -6,8 +6,9 @@ from typing import Any
 
 from .base import Bridge, Mailbox, RunContext, Runner, RunResult
 from .host import BridgeHost, to_result
-from .protocol import (AgentBackend, Capabilities, Host, Session, SessionEvent, SessionRef, SessionSpec,
-                       StreamSession, Summary, Timeouts, ToolDecision, Usage, drive, record)
+from .protocol import (AgentBackend, BackendError, Capabilities, Host, Session, SessionEvent, SessionRef,
+                       SessionSpec, StreamSession, Summary, Timeouts, ToolDecision, UnsupportedOperation, Usage,
+                       drive, record, unsupported)
 
 
 def default_backend_name(config: Any) -> str:
@@ -39,10 +40,16 @@ def make_backend(name: str, config: Any = None) -> AgentBackend:
 
 def profile_backend(name: str, prof: dict[str, Any], config: Any = None) -> AgentBackend | None:
     """The backend for an ``[agents.<name>]`` profile, or None when the profile means the default backend
-    (type ``claude``, the default)."""
-    if str(prof.get("type") or "claude") == "cli":
+    (type ``claude``, the default). Type ``fake`` (tests and demos) takes a ``capabilities`` table that declares
+    less than the full set."""
+    kind = str(prof.get("type") or "claude")
+    if kind == "cli":
         from .cli import CliBackend
         return CliBackend(prof, name)
+    if kind == "fake":
+        from .fake import FAKE_CAPABILITIES, FakeBackend
+        caps = Capabilities.from_dict(dict(prof.get("capabilities") or {}), FAKE_CAPABILITIES)
+        return FakeBackend(caps, name)
     return None
 
 
@@ -55,7 +62,7 @@ def make_runner(name: str) -> Runner:
     return ClaudeRunner()
 
 
-__all__ = ["AgentBackend", "Bridge", "BridgeHost", "Capabilities", "Host", "Mailbox", "RunContext", "RunResult",
-           "Runner", "Session", "SessionEvent", "SessionRef", "SessionSpec", "StreamSession", "Summary", "Timeouts",
-           "ToolDecision", "Usage", "default_backend_name", "drive", "make_backend", "make_runner",
-           "profile_backend", "record", "to_result"]
+__all__ = ["AgentBackend", "BackendError", "Bridge", "BridgeHost", "Capabilities", "Host", "Mailbox", "RunContext",
+           "RunResult", "Runner", "Session", "SessionEvent", "SessionRef", "SessionSpec", "StreamSession", "Summary",
+           "Timeouts", "ToolDecision", "UnsupportedOperation", "Usage", "default_backend_name", "drive",
+           "make_backend", "make_runner", "profile_backend", "record", "to_result", "unsupported"]

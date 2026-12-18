@@ -15,12 +15,13 @@ The engine talks to every coding agent through these types and nothing else:
 emits events, and ``drive`` is the supervision loop (stall and task timeouts, T38 "supervision moves to
 the engine") that both the engine and the ``Runner.run`` adapter use.
 
-Later tasks hang off the hooks left here: T40 widens ``Capabilities``, T41 adds the conformance suite and
-the "no backend branching" lint, T43 turns ``Usage`` into ledger columns.
+``Capabilities`` (T40) are what the engine decides from instead of the backend's type. Later tasks: T41 adds
+the conformance suite and the "no backend branching" lint, T43 turns ``Usage`` into ledger columns.
 """
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -109,12 +110,95 @@ class Summary:
     cost_usd: float | None = None
 
 
-# ---- capabilities (T40 adds the rest of section 4) ----------------------------------------------------
+# ---- capabilities (T38 section 4, T40) ----------------------------------------------------------------
+USAGE_FIELDS = ("tokens", "cost", "context", "turns")
+SECURITY_PROFILES = ("trusted-local", "restricted", "sandboxed")
+_CHOICES: dict[str, tuple[str, ...]] = {
+    "live_messages": ("tool_boundary", "turn_end", "none"),
+    "workgang_tools": ("native", "markers"),
+    "tool_gating": ("per_call", "none"),
+    "transcript": ("structured", "lines", "final"),
+    "interrupt": ("graceful", "kill"),
+    "budget_enforcement": ("backend", "host", "none"),
+    "session_identity": ("at_start", "at_exit", "none"),
+}
+
+
 @dataclass(frozen=True)
 class Capabilities:
-    resume: bool = True              # start() vs resume(); a backend without it gets a full briefing each run
-    summarise: bool = True           # handoff summaries
-    live_messages: Literal["tool_boundary", "turn_end", "none"] = "tool_boundary"
+    """What a backend can do, declared statically per agent profile. The engine decides from these, never from
+    the backend's type: each field replaces one branch on backend type (T38 section 5; see
+    ``docs/models-and-agents.md`` for the rule each one drives). The defaults describe a full-featured backend."""
+    resume: bool = True              # resume(): continue a session; else every run is a fresh, fully briefed start
+    summarise: bool = True           # summarise(): handoff summaries; else handoffs use the branch's git log
+    live_messages: Literal["tool_boundary", "turn_end", "none"] = "tool_boundary"   # none: queued for the next run
+    live_questions: bool = True      # can wait on Host.ask mid-run; else a question ends the run (parked)
+    workgang_tools: Literal["native", "markers"] = "native"    # MCP tools, or WORKGANG-RESULT lines at exit
+    tool_gating: Literal["per_call", "none"] = "per_call"      # Host.check_tool before each call (permissions)
+    transcript: Literal["structured", "lines", "final"] = "structured"   # event streaming granularity
+    interrupt: Literal["graceful", "kill"] = "kill"            # how a run is cancelled
+    usage: frozenset[str] = frozenset({"cost", "context", "turns"})      # subset of USAGE_FIELDS it reports
+    budget_enforcement: Literal["backend", "host", "none"] = "backend"   # who stops a run at its USD budget
+    reviewer: bool = True            # can run read-only and submit a review verdict (gate.reviewer_agent)
+    takeover: bool = True            # takeover_argv() gives an interactive resume command
+    efforts: tuple[str, ...] = ()    # effort values it accepts; () = it ignores effort
+    security_profiles: frozenset[str] = frozenset({"trusted-local"})     # T33 profiles it can run under
+    session_identity: Literal["at_start", "at_exit", "none"] = "at_start"   # when its session id is known
+    model_selection: bool = True     # honours SessionSpec.model; else the agent's own default model
+    worktree: bool = True            # runs in any directory (a per-task git worktree)
+
+    def __post_init__(self) -> None:
+        for name, allowed in _CHOICES.items():
+            if getattr(self, name) not in allowed:
+                raise ValueError(f"capability {name} must be one of {', '.join(allowed)}, not {getattr(self, name)!r}")
+        object.__setattr__(self, "usage", frozenset(self.usage))
+        object.__setattr__(self, "security_profiles", frozenset(self.security_profiles))
+        object.__setattr__(self, "efforts", tuple(self.efforts))
+        if not self.usage <= set(USAGE_FIELDS):
+            raise ValueError(f"capability usage must be a subset of {', '.join(USAGE_FIELDS)}")
+        if not self.security_profiles <= set(SECURITY_PROFILES):
+            raise ValueError(f"capability security_profiles must be a subset of {', '.join(SECURITY_PROFILES)}")
+
+    @property
+    def handoff_summaries(self) -> bool:
+        """Handoffs ask the old session for a summary only when it can be resumed and summarised (T38 section 4)."""
+        return self.resume and self.summarise
+
+    @property
+    def reports_cost(self) -> bool:
+        return "cost" in self.usage
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in asdict(self).items():
+            out[k] = sorted(v) if isinstance(v, (set, frozenset)) else list(v) if isinstance(v, tuple) else v
+        return out
+
+    def replace(self, **changes: Any) -> "Capabilities":
+        """A copy with some fields changed (profile overrides, limited test backends)."""
+        return dataclasses.replace(self, **changes)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any], base: "Capabilities | None" = None) -> "Capabilities":
+        """Capabilities from a TOML/JSON table, over ``base``; unknown keys are refused."""
+        known = {f.name for f in dataclasses.fields(cls)}
+        bad = sorted(set(raw) - known)
+        if bad:
+            raise ValueError(f"unknown capability {', '.join(bad)}")
+        return dataclasses.replace(base or cls(), **raw)
+
+
+class BackendError(RuntimeError):
+    pass
+
+
+class UnsupportedOperation(BackendError, ValueError):
+    """An operation the backend's ``Capabilities`` don't declare (``resume`` on a backend without ``resume``...)."""
+
+
+def unsupported(backend: str, operation: str, capability: str) -> UnsupportedOperation:
+    return UnsupportedOperation(f"agent backend {backend!r} does not support {operation} (capability "
+                                f"`{capability}` is off); Workgang should not have asked for it")
 
 
 # ---- what the engine decides about a run --------------------------------------------------------------
@@ -209,10 +293,6 @@ class AgentBackend(Protocol):
     async def resume(self, ref: SessionRef, message: str, spec: SessionSpec, host: Host) -> Session: ...
     async def summarise(self, ref: SessionRef, spec: SessionSpec) -> Summary: ...
     def takeover_argv(self, ref: SessionRef | None, spec: SessionSpec) -> list[str] | None: ...
-
-
-class BackendError(RuntimeError):
-    pass
 
 
 # ---- the shared Session implementation ----------------------------------------------------------------
