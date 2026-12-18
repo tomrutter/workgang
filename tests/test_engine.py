@@ -470,10 +470,18 @@ def test_message_and_broadcast_reach_running_sessions(engine, repo):
 # ---- shared notes --------------------------------------------------------------------------------
 def test_notes_reach_parallel_sessions_and_later_briefings(engine, repo):
     p = plan_of(engine)
-    a = engine.create_task(p.id, "API", "build", "fake: sleep 0.2\nfake: note interface POST /users returns {id}")
-    b = engine.create_task(p.id, "UI", "build", "fake: wait_mail 3\nfake: mail b.txt")
+    # A shares its note only once B's session is live: notes go to sessions running at that moment, and
+    # on slow runners (Windows CI) B could otherwise register after a fixed sleep in A had already elapsed.
+    a = engine.create_task(p.id, "API", "build", "fake: wait_mail 10\nfake: note interface POST /users returns {id}")
+    b = engine.create_task(p.id, "UI", "build", "fake: wait_mail 10\nfake: mail b.txt")
     c = engine.create_task(p.id, "Docs", "build", depends_on=[a.id])
-    run(engine.wait_idle())
+
+    async def go():
+        await _until_running(engine, a.id, b.id, timeout=30)
+        assert engine.send_message(a.id, "go ahead") == "live"
+        await engine.wait_idle()
+
+    run(go())
     assert "POST /users returns {id}" in (repo / "b.txt").read_text()
     brief = next(x for x in engine.runner.calls if x["task"] == c.id)["message"]
     assert "Notes shared by other tasks" in brief and "POST /users" in brief
