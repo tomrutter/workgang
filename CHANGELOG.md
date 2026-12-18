@@ -7,6 +7,7 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 ### Added
 
 - Structured acceptance checks. A task's front matter can list `acceptance:` checks, each with an `id`, `kind` (`command`, `human`, or advisory `review`), `command`, `description` and `required`. They round-trip through task files, `POST`/`PATCH /api/tasks`, the MCP `create_task`/`edit_task` tools and planner proposals. Invalid checks are refused with a message naming the check; a build task without a command check is accepted with a warning (`acceptance_warnings`). Running the checks in the merge gate comes later. See [Concepts](https://tomrutter.github.io/workgang/concepts/#acceptance-checks).
+- A task timeline built from the event log: a **Timeline** tab on the task page, `GET /api/tasks/<id>/timeline` and `workgang events [--task T] [--all] [--limit N]`. `workgang events --json` and `?export=1` export the events as JSON with secrets and prompt bodies redacted (`--include-prompts` / `include_prompts=1` keeps prompt bodies). See [Concepts](https://tomrutter.github.io/workgang/concepts/#timeline-and-event-export).
 
 ### Changed
 
@@ -21,6 +22,7 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 
 ### Security
 
+- Secrets are redacted from events when they are written (best effort) and again on export: values of secret-looking environment variables and of `[redact] env` names, secret config values, known key and token formats, `Authorization` headers, URL passwords and `token=` query values become `[redacted:<kind>]`. Commit SHAs and file paths are kept.
 - The web server refuses requests a web page in your browser could forge. Without a token, any page could send state-changing requests to `127.0.0.1:8765`: the server parsed bodies as JSON whatever their content type, so a `text/plain` POST, which needs no CORS preflight, went through. Now every request other than `GET`/`HEAD`/`OPTIONS`, and every WebSocket connection, is refused with a 403 when its `Origin` is another site, and requests with a body must send `Content-Type: application/json`. The `Host` header must be `localhost`, an IP address, the bind host or a name in the new `server.allowed_hosts`, which blocks DNS rebinding. **If you reach Workgang by a host name (for example a Tailscale MagicDNS name), add it to `server.allowed_hosts`.** See [Configuration](https://tomrutter.github.io/workgang/configuration/#the-web-server).
 - `GET /api/settings` no longer returns secrets: `server.token`, webhook URLs, keys, the values of agent `env` tables and passwords in URLs come back as `***`, and a new `token_set` says whether a token is set. `PUT /api/settings` never writes config, so the redacted values can't replace the real ones.
 - The docs browser (`GET /api/docs/file`) and review documents (`GET /api/tasks/<id>/review`) compared paths as strings, so a sibling directory whose name starts with the repository's (`/repo-other/...`) was readable. They now check that the resolved path is inside the repository or worktree.

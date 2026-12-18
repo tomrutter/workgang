@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import context as ctxmod
-from . import auth, dag, ledger, merge, scopes, specs
+from . import auth, dag, ledger, merge, redact, scopes, specs
 from .config import DEFAULT_TOML, Config
 from .gitops import Git, GitError
 from .models import (ACTIVE, HUMAN_KINDS, TERMINAL, Goal, InboxType, Kind, Mode, Plan, Status, Task)
@@ -125,6 +125,7 @@ class Engine:
         wt_root = self.config.get("git.worktree_root") or None
         self.git = Git(self.repo, self.config.get("git.main_branch", "main"), Path(wt_root) if wt_root else None)
         self.store = Store(self.fdir / "state.db")
+        self.store.redactor = redact.for_config(lambda: self.config)   # secrets redacted on event write (T12)
         self.runner: Runner = runner or make_runner(self.config.get("claude.runner", "claude"))
         self.running: dict[str, asyncio.Task[Any]] = {}
         # every run coroutine until it fully ends: a run leaves `running` when its session ends, but goes on

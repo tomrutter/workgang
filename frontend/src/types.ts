@@ -120,6 +120,13 @@ export interface InboxTriage {
 
 export interface TaskEvent { id: number; type: string; data: any; ts: number }
 
+// One record of GET /api/tasks/<id>/timeline (the event log, review T2 section 7)
+export interface TimelineEvent {
+  id: number; v: number; ts: string; type: string; goal_id: string; plan_id: string; task_id: string | null;
+  session_id: string; run_id: number; prev_state: string; new_state: string; actor: string; reason: string;
+  op_id: string; commit_sha: string; payload: any; summary: string;
+}
+
 export interface Comment { id: number; quote: string; body: string; ts: number; resolved: boolean }
 
 export interface TaskDetail {

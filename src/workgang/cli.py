@@ -147,6 +147,30 @@ def cmd_inbox(args: argparse.Namespace) -> None:
         print(f"#{i.id} {i.task_id} {i.type}: {json.dumps(i.payload, default=str)[:200]}")
 
 
+def cmd_events(args: argparse.Namespace) -> None:
+    """Print the event log as a timeline, or export it as redacted JSON (--json)."""
+    from .config import Config
+    from .redact import Redactor
+    from .store import Store
+    from .timeline import export, render, timeline
+
+    repo = Path(args.repo).resolve()
+    db = repo / ".workgang" / "state.db"
+    if not db.exists():
+        sys.exit(f"error: no Workgang state in {repo} (run `workgang init` first)")
+    _check_schema(repo)
+    store = Store(db)   # read side only; safe beside a running `workgang serve` (WAL)
+    if args.task and store.task(args.task) is None:
+        sys.exit(f"error: no task {args.task}")
+    if args.json:
+        doc = export(store, args.task or None, prompts=args.include_prompts, limit=args.limit,
+                     redactor=Redactor.from_env(cfg=Config.load(repo)))
+        print(json.dumps(doc, indent=2, default=str))
+        return
+    records = timeline(store, args.task or None, transcript=args.all, limit=args.limit)
+    print(render(records) if records else "No events yet.")
+
+
 def cmd_respond(args: argparse.Namespace) -> None:
     e = _engine(args)
     asyncio.run(e.respond(args.item, json.loads(args.response)))
@@ -339,6 +363,13 @@ def main(argv: list[str] | None = None) -> None:
     p = add("status", cmd_status, "print plans and tasks")
     p.add_argument("--json", action="store_true")
     add("inbox", cmd_inbox, "list items waiting on you")
+    p = add("events", cmd_events, "show the event timeline, or export it as redacted JSON")
+    p.add_argument("--task", default="", help="only this task's events")
+    p.add_argument("--json", action="store_true",
+                   help="export JSON: every event, secrets and prompt bodies redacted")
+    p.add_argument("--include-prompts", action="store_true", help="with --json: keep prompt bodies (secrets still redacted)")
+    p.add_argument("--all", action="store_true", help="include the session transcript (assistant text, tool calls)")
+    p.add_argument("--limit", type=int, default=0, help="only the newest N events (default: all)")
     p = add("respond", cmd_respond, "respond to an inbox item with JSON")
     p.add_argument("item", type=int)
     p.add_argument("response", help='e.g. \'{"answers": {"q1": "yes"}}\' or \'{"verdict": "approve"}\'')

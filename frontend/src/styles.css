@@ -555,3 +555,9 @@ blockquote { margin: 0 0 0.3rem; padding: 0.2rem 0.5rem; border-left: 2px solid 
 .task-meta .why { display: inline; margin-top: 0; }
 .why-starting { color: #1F6F3F; }
 .why-needs_human, .why-error, .why-cap_reached, .why-budget_reached, .why-auth, .why-not_on_main { color: #8A6400; }
+
+/* task timeline (T12) */
+.timeline .row { gap: 1rem; align-items: center; margin-bottom: 0.6rem; }
+.timeline-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+.timeline-table th, .timeline-table td { text-align: left; padding: 0.3rem 0.5rem; border-bottom: 1px solid var(--line, #ddd); vertical-align: top; }
+.timeline-table td:nth-child(-n+4) { white-space: nowrap; }
