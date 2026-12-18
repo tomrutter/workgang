@@ -3,7 +3,9 @@ import time
 
 from conftest import git, run
 
+from workgang.engine import Engine
 from workgang.models import InboxType, Kind, Mode, Status
+from workgang.runner.fake import FakeRunner
 
 
 def plan_of(engine):
@@ -248,6 +250,46 @@ def test_recovery_after_crash(engine):
     engine.recover()
     task = engine.store.task(t.id)
     assert task.status == Status.READY and "restarted" in task.pending_message
+
+
+def _merging_without_op(engine, repo, land):
+    """A task left `merging` with no merge operation (0.2 and earlier, or during the reviewer step)."""
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "A", "build")
+    engine.refresh()
+    engine.store.set_status(t.id, Status.RUNNING, session_id="abc")
+    wt = engine.git.create_worktree(t.id)
+    (wt / "a.txt").write_text("work\n")
+    git(wt, "add", "a.txt")
+    git(wt, "commit", "-m", "task work")
+    if land:   # the old gate landed it, then the process died before recording anything
+        git(repo, "tag", "-f", f"workgang/pre-{t.id}", "main")
+        git(repo, "merge", "--ff-only", f"workgang/{t.id}")
+    engine.store.set_status(t.id, Status.MERGING)
+    return t
+
+
+def test_recovery_finishes_a_merging_task_whose_work_landed(engine, repo):
+    t = _merging_without_op(engine, repo, land=True)
+    e2 = Engine(repo, runner=FakeRunner())
+    e2.recover()
+    run(e2.wait_idle())
+    task = e2.store.task(t.id)
+    assert task.status == Status.DONE and not task.pending_message
+    assert git(repo, "log", "--format=%s", "main").splitlines().count("task work") == 1
+    assert [c["subject"] for c in e2.store.commits(task_id=t.id)].count("task work") == 1
+    assert [e["data"]["code"] for e in e2.store.events(t.id) if e["type"] == "reconcile"] == ["landed_without_op"]
+    assert sum(1 for e in e2.store.events(t.id) if e["type"] == "merged") == 1
+    assert not e2.git.worktree_exists(t.id) and e2.store.merge_ops(t.id) == []
+
+
+def test_recovery_sends_an_unlanded_merging_task_back(engine, repo):
+    t = _merging_without_op(engine, repo, land=False)
+    e2 = Engine(repo, runner=FakeRunner())
+    e2.recover()
+    task = e2.store.task(t.id)
+    assert task.status == Status.READY and "during the merge" in task.pending_message
+    assert e2.git.worktree_exists(t.id) and not (repo / "a.txt").exists()
 
 
 def test_takeover_then_done(engine, repo):

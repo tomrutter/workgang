@@ -133,6 +133,7 @@ class Engine:
         self.inflight: set[asyncio.Task[Any]] = set()
         self.merge_lock = asyncio.Lock()
         self.merger = merge.MergeOps(self)
+        self._resume: list[tuple[str, str]] = []    # what recover() found to carry on with (merge.reconcile)
         self.wake = asyncio.Event()
         self.warnings: list[str] = []
         self._status_dirty = True
@@ -212,8 +213,20 @@ class Engine:
             self.warnings.append(f"task graph problem: {e}")
 
     def recover(self) -> None:
-        """Reconcile tasks left mid-flight by a previous process."""
+        """Reconcile tasks left mid-flight by a previous process. Open merge operations come first: each is checked
+        against the repository and rolled back, recorded or resumed (``MergeOps.reconcile``); the resumptions start
+        on the next tick, before any session. A task merging with no operation whose work is already on main is
+        finished; other active tasks go back to ready."""
+        try:
+            self._resume = self.merger.reconcile()
+        except GitError as e:
+            self._resume = []
+            self.warnings.append(f"could not reconcile merge operations: {e}")
+        open_ops = {op["task_id"] for op in self.store.merge_ops(open_only=True)}
+        finishing = {ref for kind, ref in self._resume if kind == "finish"}
         for t in self.store.tasks():
+            if t.id in open_ops or t.id in finishing:
+                continue
             if t.status in ACTIVE:
                 msg = ("Workgang restarted while you were working. Check the worktree state and continue the task."
                        if t.status == Status.RUNNING else
@@ -223,7 +236,7 @@ class Engine:
                                       reason=f"Workgang restarted while the task was {t.status}")
             elif t.taken_over:
                 self.store.update_task(t.id, taken_over=False)
-        live = {t.id for t in self.store.tasks() if t.status not in TERMINAL}
+        live = {t.id for t in self.store.tasks() if t.status not in TERMINAL} | open_ops | finishing
         try:
             removed = self.git.prune_orphans(live)
             if removed:
@@ -882,6 +895,9 @@ class Engine:
 
     async def tick(self) -> list[str]:
         self.refresh()
+        resume, self._resume = self._resume, []
+        for item in resume:   # merges that recover() reconciled: carry them on before anything new starts
+            self._track(asyncio.create_task(self.merger.resume(item), name=f"merge-resume-{item[1]}"))
         try:
             await self.poll_prs()
         except Exception:
@@ -1414,7 +1430,8 @@ class Engine:
             return
         self._last_pr_poll = now
         for t in self.store.tasks():
-            if not t.pr_number or t.status not in (Status.PR_OPEN, Status.ERROR) or t.id in self.running:
+            if not t.pr_number or t.status not in (Status.PR_OPEN, Status.ERROR) or t.id in self.running \
+                    or t.id in self.merger.resuming:
                 continue
             try:
                 st = await asyncio.to_thread(self._gh().status, t.pr_number)
@@ -1525,7 +1542,8 @@ class Engine:
             shared = "\n".join(f"- [{n['kind']}] {n['text']}" for n in notes)
             if "Notes shared with other tasks:" not in t.outcome:
                 self.store.update_task(task_id, outcome=f"{t.outcome.strip()}\n\nNotes shared with other tasks:\n{shared}")
-        self.store.set_status(task_id, Status.DONE, actor=actor, reason=reason)
+        if t.status != Status.DONE:   # already done: a restart is repeating the finish steps
+            self.store.set_status(task_id, Status.DONE, actor=actor, reason=reason)
         t = self.store.task(task_id)
         assert t is not None
         files.append(specs.write_task(self.repo, t))
