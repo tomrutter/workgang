@@ -32,10 +32,21 @@ workgang migrate --apply               # create the plans and tasks, in one comm
 | `--only spec-kit,checklist` | Only these formats (the ids in the table below). |
 | `--github-issues` | Also import open GitHub issues, through the [GitHub CLI](https://cli.github.com/) (`gh`). |
 | `--goal G2` | Put the new plans under an existing goal instead of a new "Migrate existing work" goal. |
+| `--no-claude` | Import the structured sources only, and leave prose files for a later run (see below). |
 | `--repo PATH` | The repository (default: the current folder). |
 
 `--apply` refuses while `workgang serve` is running for the repository, because it commits on main and
 must not race the server's merges. Stop the server, migrate, and start it again.
+
+### Without Claude
+
+Only the prose step needs an agent. With `--no-claude`, or when Workgang can tell that no session could
+start (for example `ANTHROPIC_API_KEY` isn't set in `api_key` mode, the Claude Agent SDK is missing, or
+the CLI of a non-Claude default agent isn't installed), migration still imports every structured source.
+Prose files are listed as skipped with the reason, and no planning task is created for them. They are
+not recorded in `.workgang/migrated.json`, so once Claude Code (or another agent) is set up, running
+`workgang migrate --apply` again hands them off. Workgang can't check a claude.ai subscription login
+without starting a session, so in `subscription` mode use `--no-claude` if you aren't signed in.
 
 Then check the result with `workgang status` or in the GUI, and tidy what parsing can't know: give build
 tasks a [write scope](write-scopes.md) so they can run in parallel, merge near-duplicates, and turn open

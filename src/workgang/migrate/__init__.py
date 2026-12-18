@@ -11,13 +11,18 @@ Two halves, so Claude Code is only used where judgement is needed:
    runs, a Claude Code session reads those files and proposes draft tasks, which you approve in the
    usual review step before anything is built.
 
+Only the second half needs an agent. ``--no-claude`` (or a configuration where no agent session can start)
+skips the prose: those files are listed but not handed off, so a later run picks them up.
+
 Migration is additive: source files are never changed or deleted, and ``.workgang/migrated.json``
 remembers what was imported, so running it again only brings in what is new.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
+import shutil
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,8 +36,8 @@ from .model import MPlan, MTask, Source
 if TYPE_CHECKING:
     from ..engine import Engine
 
-__all__ = ["DETECTORS", "Applied", "Inventory", "MPlan", "MTask", "Source", "apply", "github_issues",
-           "inventory", "render", "serving"]
+__all__ = ["DETECTORS", "Applied", "Inventory", "MPlan", "MTask", "Source", "agent_problem", "apply",
+           "github_issues", "inventory", "prose_skip_reason", "render", "serving"]
 
 MANIFEST = "migrated.json"
 GOAL_TITLE = "Migrate existing work"
@@ -81,6 +86,7 @@ class Inventory:
     sources: list[Source] = field(default_factory=list)
     imported: dict[str, str] = field(default_factory=dict)        # source key -> Workgang task id
     handed_off: dict[str, str] = field(default_factory=dict)      # prose path -> planning task id
+    skip_prose: str = ""                                          # why prose isn't handed off, or ""
 
     def new_tasks(self, s: Source) -> list[MTask]:
         return [t for t in s.open_tasks if t.key not in self.imported]
@@ -89,7 +95,7 @@ class Inventory:
         return [p for p in s.paths if p not in self.handed_off] if s.fuzzy else []
 
     def to_dict(self) -> dict[str, Any]:
-        return {"repo": str(self.repo), "imported": len(self.imported),
+        return {"repo": str(self.repo), "imported": len(self.imported), "skip_prose": self.skip_prose,
                 "sources": [{**s.to_dict(), "new": len(self.new_tasks(s)), "new_paths": self.new_paths(s)}
                             for s in self.sources]}
 
@@ -126,6 +132,47 @@ def inventory(repo: Path | str, only: list[str] | None = None, github: bool = Fa
     return Inventory(repo, sources, m["items"], m["prose"])
 
 
+# ---- is there an agent to plan the prose? -------------------------------------------------------
+NO_CLAUDE = "--no-claude was given"
+
+
+def agent_problem(config: Any) -> str | None:
+    """Why the configured default agent can't run the prose planning task, or None when it probably can.
+    Only checks what is knowable without starting a session: a subscription login is assumed to work."""
+    from .. import auth
+    from ..runner import default_backend_name
+    name = default_backend_name(config)
+    if name == "fake":
+        return None
+    prof = (config.get("agents") or {}).get(name) if name != "claude" else None
+    if name != "claude" and not isinstance(prof, dict):
+        return f"agents.default names '{name}', which has no [agents.{name}] profile"
+    if isinstance(prof, dict) and str(prof.get("type") or "claude") == "cli":
+        from ..runner.cli import profile
+        cmd = list(profile(prof).get("command") or [])
+        if not cmd or shutil.which(str(cmd[0])) is None:
+            return f"the '{name}' agent's command `{cmd[0] if cmd else '?'}` isn't installed"
+        return None
+    if importlib.util.find_spec("claude_agent_sdk") is None:
+        return "the Claude Agent SDK isn't installed"
+    return auth.problem(config)
+
+
+def prose_skip_reason(config: Any, no_claude: bool = False) -> str:
+    """Why prose should be left alone this run ("" to hand it off): ``--no-claude``, or no usable agent."""
+    if no_claude:
+        return NO_CLAUDE
+    problem = agent_problem(config)
+    return f"no agent session can start ({problem})" if problem else ""
+
+
+def _skip_note(inv: Inventory, paths: list[str]) -> str:
+    return (f"{len(paths)} prose file(s) not handed off because {inv.skip_prose}: " +
+            ", ".join(f"`{p}`" for p in paths[:8]) + (f" (+{len(paths) - 8} more)" if len(paths) > 8 else "") +
+            ". Structured sources are imported as usual; run `workgang migrate --apply` again once Claude Code "
+            "(or another agent) is set up to turn these into tasks.")
+
+
 def render(inv: Inventory) -> str:
     """A human-readable report of what was found and what `--apply` would create."""
     if not inv.sources:
@@ -137,8 +184,11 @@ def render(inv: Inventory) -> str:
         if s.fuzzy:
             new = inv.new_paths(s)
             lines.append(f"* {s.label} [{s.format}] {where}")
-            lines.append(f"    {len(new)} file(s) for a Claude Code planning task" +
-                         (f"; {len(s.paths) - len(new)} already handed off" if len(new) < len(s.paths) else ""))
+            done = f"; {len(s.paths) - len(new)} already handed off" if len(new) < len(s.paths) else ""
+            if inv.skip_prose and new:
+                lines.append(f"    {len(new)} file(s) skipped: {inv.skip_prose}{done}")
+            else:
+                lines.append(f"    {len(new)} file(s) for a Claude Code planning task{done}")
         else:
             new = inv.new_tasks(s)
             lines.append(f"* {s.label} [{s.format}] {where}")
@@ -220,8 +270,11 @@ def apply(engine: Engine, inv: Inventory, goal_id: str | None = None) -> Applied
     res = Applied()
     structured = [s for s in inv.sources if not s.fuzzy and inv.new_tasks(s)]
     prose = [s for s in inv.sources if s.fuzzy and inv.new_paths(s)]
+    if inv.skip_prose and prose:
+        res.notes.append(_skip_note(inv, [p for s in prose for p in inv.new_paths(s)]))
+        prose = []
     if not structured and not prose:
-        res.notes.append("nothing new to import")
+        res.notes.insert(0, "nothing new to import")
         return res
     repo = engine.repo
     files: list[Path] = []

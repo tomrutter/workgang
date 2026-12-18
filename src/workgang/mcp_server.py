@@ -350,9 +350,16 @@ def _migrate_args(a: dict[str, Any]) -> dict[str, Any]:
     return {"only": [str(x) for x in a.get("only") or []] or None, "github": bool(a.get("github_issues"))}
 
 
-def t_migrate_inventory(p: Project, a: dict[str, Any]) -> Any:
+def _migrate_inventory(p: Project, a: dict[str, Any]) -> Any:
     from . import migrate
     inv = migrate.inventory(p.repo, **_migrate_args(a))
+    inv.skip_prose = migrate.prose_skip_reason(Config.load(p.repo), no_claude=bool(a.get("no_claude")))
+    return inv
+
+
+def t_migrate_inventory(p: Project, a: dict[str, Any]) -> Any:
+    from . import migrate
+    inv = _migrate_inventory(p, a)
     d = inv.to_dict()
     for s in d["sources"]:                # keep the answer small: titles and refs, bodies trimmed
         for plan in s["plans"]:
@@ -370,12 +377,14 @@ def t_migrate_apply(p: Project, a: dict[str, Any]) -> Any:
                         "init_project.")
     if p.http() is not None:
         raise ToolError(migrate.SERVING_ERROR)
-    inv = migrate.inventory(p.repo, **_migrate_args(a))
+    inv = _migrate_inventory(p, a)
     return _local(lambda: migrate.apply(p.engine(), inv, goal_id=a.get("goal_id") or None))
 
 
 MIGRATE_PROPS = {"only": {**STRS, "description": "format ids to limit to, e.g. ['spec-kit', 'checklist']"},
-                 "github_issues": {"type": "boolean", "description": "also read open GitHub issues through gh"}}
+                 "github_issues": {"type": "boolean", "description": "also read open GitHub issues through gh"},
+                 "no_claude": {"type": "boolean", "description": "import structured sources only; leave prose "
+                                                                 "(roadmaps, PRDs) for a later run"}}
 
 KINDS = [str(k) for k in Kind]
 TOOLS = [
