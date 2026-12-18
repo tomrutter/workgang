@@ -59,6 +59,8 @@ def test_state_is_encrypted_and_required_on_public_repos():
     assert "openssl enc -aes-256-cbc -pbkdf2" in pack and "-pass env:WORKGANG_STATE_KEY" in pack
     assert 'PRIVATE_REPO" = "false"' in unpack and "exit 1" in unpack
     assert "workgang state restore" in unpack and "workgang state save" in pack
+    for text in (unpack, pack):   # Windows: Git Bash's tar takes "D:\\..." for a remote host
+        assert not re.search(r'tar -[cx]f "\$STATE', text)
 
 
 def test_secrets_never_appear_on_command_lines():

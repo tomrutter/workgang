@@ -128,7 +128,8 @@ runs:
             -in "$STATE/state.tar.enc" -out "$STATE/state.tar"
         fi
         if [ -f "$STATE/state.tar" ]; then
-          mkdir -p "$STATE/snap" && tar -xf "$STATE/state.tar" -C "$STATE/snap"
+          # relative paths: Git Bash's tar reads "D:\..." as a remote host
+          (cd "$STATE" && mkdir -p snap && tar -xf state.tar -C snap)
           workgang state restore "$STATE/snap"
           echo "restored=true" >> "$GITHUB_OUTPUT"
         else
@@ -192,7 +193,7 @@ runs:
         [ -f .workgang/state.db ] || { echo "No state to save."; exit 0; }
         rm -rf "$STATE" && mkdir -p "$STATE/snap"
         workgang state save "$STATE/snap"
-        tar -cf "$STATE/state.tar" -C "$STATE/snap" .
+        (cd "$STATE" && tar -cf state.tar -C snap .)
         rm -rf "$STATE/snap"
         if [ -n "$WORKGANG_STATE_KEY" ]; then
           openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:WORKGANG_STATE_KEY \
