@@ -1413,25 +1413,51 @@ class Engine:
             if out_of_scope:
                 return GateResult(False, "scope", "Files changed outside the task's write scope "
                                   f"({', '.join(write_scope)}):\n" + "\n".join(f"- {f}" for f in out_of_scope)), files
-            r = g.rebase_onto_main(task_id)
-            if not r.ok:
-                return r, files
-            files = g.changed_files(task_id)
-            if not (skip_docs and g.is_docs_only(files)):
-                groups = self.scoped_gate_groups(files)
-                cmds = gate_cmds + [c for grp in groups for c in grp["commands"]]
-                if groups:
-                    self.store.emit("gate_groups", {"groups": [grp["name"] for grp in groups]}, task_id=task_id)
-                if cmds:
-                    r = g.run_gate(task_id, cmds, timeout)
-                    if not r.ok:
-                        return r, files
-            if land_pr:
-                return g.push_branch(task_id, remote), files
-            res = g.tag_and_merge(task_id)
-            if res.ok:
-                self._record_commits(f"workgang/pre-{task_id}", g.main, task_id, "task")
-            return res, files
+            moves = 0
+            while True:
+                # Validate against a pinned main, and land exactly what was validated, only onto that main.
+                expected_old = g.head()
+                r = g.rebase_onto_main(task_id, expected_old)
+                if not r.ok:
+                    return r, files
+                rebased = g.worktree_head(task_id)
+                files = g.files_between(expected_old, rebased)
+                if not (skip_docs and g.is_docs_only(files)):
+                    groups = self.scoped_gate_groups(files)
+                    cmds = gate_cmds + [c for grp in groups for c in grp["commands"]]
+                    if groups:
+                        self.store.emit("gate_groups", {"groups": [grp["name"] for grp in groups]}, task_id=task_id)
+                    if cmds:
+                        r = g.run_gate(task_id, cmds, timeout)
+                        if not r.ok:
+                            return r, files
+                validated = g.worktree_head(task_id)
+                if validated != rebased:
+                    res: GateResult = GateResult(False, "branch_moved",
+                                                 f"the branch moved from {rebased} to {validated} during the gate")
+                elif land_pr:
+                    return g.push_branch(task_id, remote, validated), files
+                else:
+                    res = g.land(task_id, validated, expected_old)
+                    if res.ok:
+                        self._record_commits(expected_old, validated, task_id, "task")
+                        return res, files
+                    if res.stage != "main_moved":
+                        return res, files
+                moves += 1
+                now = g.head()
+                code = "main_moved" if res.stage == "main_moved" else "branch_moved"
+                what = (f"{g.main} moved from {expected_old[:12]} to {now[:12]}" if code == "main_moved"
+                        else f"the branch moved from {rebased[:12]} to {validated[:12]}")
+                if moves > MAX_MAIN_MOVES:
+                    return GateResult(False, "main_moved",
+                                      f"{what} while the merge gate ran, {moves} times in a row. Nothing landed. "
+                                      "Retry when main is quiet."), files
+                self.store.emit("merge_op", {"code": code, "expected_old": expected_old, "main": now,
+                                             "candidate": validated, "revalidation": moves, "max": MAX_MAIN_MOVES},
+                                task_id=task_id, actor="git", commit_sha=now,
+                                reason=f"{what} during validation; nothing landed, re-validating against the "
+                                       f"new {g.main} ({moves} of {MAX_MAIN_MOVES})")
 
         async with self.merge_lock:
             self.store.emit("merge_start", {}, task_id=task_id)
@@ -1442,17 +1468,29 @@ class Engine:
                 return
             if res is not None and not res.ok:
                 self.store.emit("gate_failed", {"stage": res.stage, "output": res.output[-8000:]}, task_id=task_id)
+                if res.stage in ("main_moved", "checkout", "push_lease"):   # policy: ask the user, no fix attempt
+                    extra: dict[str, Any] = {"kind": res.stage}
+                    if res.stage == "checkout":
+                        extra["files"] = _scope_files(res.output)
+                    self._fail(task_id, f"cannot land: {res.output}", extra=extra, actor="git")
+                    return
                 await self._gate_failed(task_id, res.stage, res.output)
                 return
             if res is not None and land_pr:
                 await self._open_pr(task_id, files)
                 return
             if res is not None:
-                self.store.emit("merged", {"files": files[:200]}, task_id=task_id)
+                landed = getattr(res, "landed_sha", "")
+                self.store.emit("merged", {"files": files[:200], "sha": landed}, task_id=task_id, actor="git",
+                                commit_sha=landed, reason=f"compare-and-swap moved {self.git.main} to {landed[:12]}")
+                if not getattr(res, "checkout_synced", True):
+                    self.store.emit("warning", {"text": res.output}, task_id=task_id)
+                    self.store.add_inbox(task_id, InboxType.ERROR, {"kind": "checkout_not_synced",
+                                                                    "reason": res.output})
                 if self.config.get("git.push_after_merge"):
                     await asyncio.to_thread(self.git.push, self.config.get("git.remote", "origin"))
-        await self._finish(task_id, "git", "merge gate passed and the branch landed on main" if res is not None
-                           else "no changes to merge")
+        await self._finish(task_id, "git", "merge gate passed and the validated commit landed on main"
+                           if res is not None else "no changes to merge")
 
     # ==== pull requests (git.land = "pr") ======================================================
     def land_mode(self) -> str:
@@ -1631,8 +1669,13 @@ class Engine:
 
     def _commit_main(self, paths: list[Path], message: str, task_id: str | None = None) -> None:
         try:
+            before = self.git.run("rev-parse", "--verify", "--quiet", self.git.main, check=False).stdout.strip()
             if self.git.commit_paths_on_main([p for p in paths], message):
-                if self.git.run("rev-parse", "--verify", "--quiet", "HEAD~1", check=False).returncode == 0:
+                parent = self.git.run("rev-parse", "--verify", "--quiet", "HEAD~1", check=False).stdout.strip()
+                if parent and parent != before:   # only an outside writer can move main under merge_lock
+                    self.store.emit("warning", {"text": f"{self.git.main} moved from {before[:12]} to {parent[:12]} "
+                                                        f"while Workgang committed '{message}'"}, task_id=task_id)
+                if parent:
                     self._record_commits("HEAD~1", "HEAD", task_id, "workgang")
         except GitError as e:
             self.warnings.append(f"could not commit spec files: {e}")
@@ -2103,6 +2146,9 @@ def _run_label(bridge: Bridge, result: Any) -> str:
         return "rate_limited"
     return "error" if result.is_error else "no_signal"
 
+
+# "Main moved" re-validates this many times in a row before asking the user (T2 decision 6)
+MAX_MAIN_MOVES = 5
 
 # Who a merge-gate failure is attributed to, by GateResult.stage
 _GATE_ACTORS = {"rebase": "git", "scope": "git", "merge": "git", "push": "git", "gate": "ci", "ci": "ci",

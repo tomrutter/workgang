@@ -4,7 +4,8 @@ Everything shells out to ``git`` (more predictable on Windows than a binding lib
 are synchronous; the engine runs them in a worker thread under a single merge lock.
 
 Convention: the managed repo's primary checkout stays on the main branch. Workgang commits spec and
-decision files there and fast-forwards it after each merged task. Sessions only ever work in their
+decision files there and lands each merged task with a compare-and-swap on ``refs/heads/main`` (see
+``land``), then brings the checkout forward with ``read-tree -m -u``. Sessions only ever work in their
 own worktree on branch ``workgang/<task-id>``.
 """
 from __future__ import annotations
@@ -30,8 +31,16 @@ class GitError(RuntimeError):
 @dataclass
 class GateResult:
     ok: bool
-    stage: str      # "rebase" | "gate" | "merge" | "ok"
+    stage: str      # "rebase" | "gate" | "merge" | "main_moved" | "checkout" | "push" | "push_lease" | "ok"
     output: str
+
+
+@dataclass
+class LandResult(GateResult):
+    """Outcome of ``Git.land``. ``stage`` is "ok", "main_moved" (nothing landed; re-validate), "checkout"
+    (the primary checkout has edits the landing would overwrite; nothing landed) or "merge"."""
+    landed_sha: str = ""
+    checkout_synced: bool = False
 
 
 def _rm_readonly(func, path, _exc):  # Windows: git objects are read-only
@@ -83,6 +92,12 @@ class Git:
 
     def head(self, ref: str | None = None) -> str:
         return self.out("rev-parse", ref or self.main)
+
+    def worktree_head(self, task_id: str) -> str:
+        return self.out("rev-parse", "HEAD", cwd=self.worktree_path(task_id))
+
+    def is_ancestor(self, older: str, newer: str) -> bool:
+        return self.run("merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
 
     # ---- worktrees ----------------------------------------------------------------------------
     def branch(self, task_id: str) -> str:
@@ -179,10 +194,21 @@ class Git:
     def is_docs_only(files: list[str]) -> bool:
         return bool(files) and all(f.endswith(".md") or f.startswith(".workgang/") for f in files)
 
+    def files_between(self, old: str, new: str) -> list[str]:
+        """Paths that differ between two commits (both sides of a rename)."""
+        p = self.run("diff", "--name-only", "--no-renames", "-z", old, new)
+        return [f for f in p.stdout.split("\0") if f]
+
+    def dirty_paths(self, cwd: Path | None = None) -> set[str]:
+        """Paths with staged, unstaged or untracked changes in a checkout (the primary one by default)."""
+        p = self.run("status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", cwd=cwd)
+        return {entry[3:] for entry in p.stdout.split("\0") if len(entry) > 3}
+
     # ---- merge gate ---------------------------------------------------------------------------
-    def rebase_onto_main(self, task_id: str) -> GateResult:
+    def rebase_onto_main(self, task_id: str, onto: str | None = None) -> GateResult:
+        """Rebase the task's branch onto ``onto`` (a SHA pinned by the caller; main's tip by default)."""
         wt = self.worktree_path(task_id)
-        p = self.run("rebase", self.main, cwd=wt, check=False, timeout=600)
+        p = self.run("rebase", onto or self.main, cwd=wt, check=False, timeout=600)
         if p.returncode != 0:
             out = p.stdout + p.stderr
             self.run("rebase", "--abort", cwd=wt, check=False)
@@ -203,15 +229,50 @@ class Git:
                 return GateResult(False, "gate", "\n\n".join(log)[-20_000:])
         return GateResult(True, "gate", "\n\n".join(log)[-5_000:])
 
-    def tag_and_merge(self, task_id: str) -> GateResult:
+    def advance_main(self, new: str, expected_old: str, message: str) -> LandResult:
+        """Move main from ``expected_old`` to ``new`` with a compare-and-swap, then bring the primary
+        checkout forward the way a fast-forward does. Nothing moves if main is no longer ``expected_old``
+        (stage "main_moved") or if the checkout has uncommitted edits to paths the move changes (stage
+        "checkout"); uncommitted edits elsewhere are kept."""
         if self.current_branch() != self.main:
-            return GateResult(False, "merge", f"primary checkout is not on {self.main}")
-        tag = f"{TAG_PREFIX}{task_id}"
-        self.run("tag", "-f", tag, self.main)
-        p = self.run("merge", "--ff-only", self.branch(task_id), check=False)
+            return LandResult(False, "merge", f"primary checkout is not on {self.main}")
+        current = self.head()
+        if current != expected_old:
+            return LandResult(False, "main_moved", f"{self.main} is at {current}, expected {expected_old}")
+        overlap = sorted(set(self.files_between(expected_old, new)) & self.dirty_paths())
+        if overlap:
+            return LandResult(False, "checkout",
+                              "The primary checkout has uncommitted changes to files this landing changes. "
+                              "Commit or stash them, then retry:\n" + "\n".join(f"- {f}" for f in overlap))
+        p = self.run("update-ref", "-m", message, f"refs/heads/{self.main}", new, expected_old, check=False)
         if p.returncode != 0:
-            return GateResult(False, "merge", p.stdout + p.stderr)
-        return GateResult(True, "ok", p.stdout)
+            current = self.run("rev-parse", self.main, check=False).stdout.strip()
+            if current != expected_old:
+                return LandResult(False, "main_moved", f"{self.main} is at {current}, expected {expected_old}")
+            return LandResult(False, "merge", (p.stderr or p.stdout).strip())
+        # main has landed: from here on a failure only leaves the checkout behind
+        sync = self.run("read-tree", "-m", "-u", expected_old, new, check=False)
+        out = "" if sync.returncode == 0 else (
+            f"{self.main} moved to {new[:12]}, but the primary checkout could not be brought forward: "
+            f"{(sync.stderr or sync.stdout).strip()}\nStash or commit your changes, then run "
+            f"`git read-tree -m -u {expected_old} {new}` in the primary checkout (and `git stash pop`).")
+        return LandResult(True, "ok", out, landed_sha=new, checkout_synced=sync.returncode == 0)
+
+    def land(self, task_id: str, validated_sha: str, expected_old: str) -> LandResult:
+        """Land exactly ``validated_sha`` (never "whatever the branch points at now") on main, provided
+        main is still ``expected_old``, the commit the candidate was validated against. The rollback tag
+        ``workgang/pre-<task>`` is set at ``expected_old`` just before the swap and removed again if
+        nothing lands."""
+        if self.current_branch() != self.main:
+            return LandResult(False, "merge", f"primary checkout is not on {self.main}")
+        if self.head() != expected_old:   # cheap early check; the swap below is the real one
+            return LandResult(False, "main_moved", f"{self.main} is at {self.head()}, expected {expected_old}")
+        tag = f"{TAG_PREFIX}{task_id}"
+        self.run("tag", "-f", tag, expected_old)
+        res = self.advance_main(validated_sha, expected_old, f"workgang: land {task_id}")
+        if not res.ok:
+            self.run("tag", "-d", tag, check=False)
+        return res
 
     def commits_between(self, base: str, head: str) -> list[dict]:
         """Commits in base..head, oldest first, with per-file line counts."""
@@ -240,26 +301,59 @@ class Git:
         self.run("push", remote, self.main, check=False, timeout=600)
 
     # ---- pull requests (git.land = "pr") -------------------------------------------------------
-    def push_branch(self, task_id: str, remote: str) -> GateResult:
-        """Push the task's branch (rebased, so with a lease rather than a plain force)."""
-        p = self.run("push", "--force-with-lease", "-u", remote, f"{self.branch(task_id)}:{self.branch(task_id)}",
+    def remote_branch_sha(self, task_id: str, remote: str) -> str:
+        """The SHA the remote has for the task's branch ("" if it has none). Raises GitError if unreachable."""
+        p = self.run("ls-remote", remote, f"refs/heads/{self.branch(task_id)}", timeout=600)
+        return p.stdout.split()[0] if p.stdout.strip() else ""
+
+    def push_branch(self, task_id: str, remote: str, sha: str | None = None) -> GateResult:
+        """Push ``sha`` (the validated commit; the branch tip by default) to the task's branch on the remote,
+        with an explicit lease: the push is refused (stage "push_lease") if someone else pushed to the
+        branch since we last looked. An implicit lease would trust a remote-tracking ref a fetch may have
+        moved."""
+        ref = f"refs/heads/{self.branch(task_id)}"
+        try:
+            lease = self.remote_branch_sha(task_id, remote)
+        except GitError as e:
+            return GateResult(False, "push", str(e))
+        known = self._last_pushed(task_id)
+        if known is not None and lease != known:
+            return GateResult(False, "push_lease", f"{ref} on {remote} is at {lease or '(nothing)'}, but Workgang "
+                                                   f"last pushed {known}: someone else pushed to it")
+        p = self.run("push", f"--force-with-lease={ref}:{lease}", remote, f"{sha or self.branch(task_id)}:{ref}",
                      check=False, timeout=600)
         if p.returncode != 0:
-            return GateResult(False, "push", p.stdout + p.stderr)
+            out = p.stdout + p.stderr
+            return GateResult(False, "push_lease" if "stale info" in out else "push", out)
+        self.run("config", f"branch.{self.branch(task_id)}.workgang-pushed", sha or self.head(self.branch(task_id)),
+                 check=False)
         return GateResult(True, "ok", p.stdout + p.stderr)
 
+    def _last_pushed(self, task_id: str) -> str | None:
+        p = self.run("config", "--get", f"branch.{self.branch(task_id)}.workgang-pushed", check=False)
+        return p.stdout.strip() if p.returncode == 0 else None
+
     def sync_main(self, remote: str) -> tuple[bool, str]:
-        """Fast-forward main from the remote (the primary checkout must be on main). Returns (ok, message)."""
+        """Bring main up to the remote's main (the primary checkout must be on main). Returns (ok, message)."""
         p = self.run("fetch", remote, self.main, check=False, timeout=600)
         if p.returncode != 0:
             return False, p.stderr.strip() or p.stdout.strip()
         if self.current_branch() != self.main:
             return False, f"primary checkout is not on {self.main}"
-        p = self.run("merge", "--ff-only", f"{remote}/{self.main}", check=False)
-        if p.returncode == 0:
+        old = self.head()
+        target = self.head(f"{remote}/{self.main}")
+        if old == target or self.is_ancestor(target, old):
             return True, ""
+        if self.is_ancestor(old, target):
+            res = self.advance_main(target, old, f"workgang: sync {self.main} from {remote}")
+            if res.stage == "main_moved":   # someone committed meanwhile: try once more
+                old = self.head()
+                if self.is_ancestor(old, target):
+                    res = self.advance_main(target, old, f"workgang: sync {self.main} from {remote}")
+            return res.ok, res.output
         # Workgang's own record commits (.workgang/) exist only locally: replay them on top of the remote.
-        # They then travel to the remote in the next pull request.
+        # They then travel to the remote in the next pull request. (git rebase refuses to start over a dirty
+        # tree, so it cannot drop uncommitted edits.)
         p = self.run("rebase", f"{remote}/{self.main}", check=False)
         if p.returncode != 0:
             self.run("rebase", "--abort", check=False)
