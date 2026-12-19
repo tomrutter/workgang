@@ -484,6 +484,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         sys.exit(_run_ci(args))
     e = _engine(args)
     e.recover()
+    e.housekeeping()   # T101: daily backup and retention, before anything starts
     if args.mode:
         e.set_mode(Mode(args.mode))
 
@@ -520,6 +521,7 @@ def _run_ci(args: argparse.Namespace) -> int:
         print(f"restored work in progress for {', '.join(restored) or 'no tasks'}; "
               f"{len(forgotten)} earlier session(s) can't be resumed here, those tasks get a full briefing")
     e.recover()
+    e.housekeeping(take_backup=False)   # retention keeps the cached state small; the cache is the backup here
     e.set_mode(mode)
     e.feedback_without_session = True
     before = ci.snapshot(e)
@@ -612,6 +614,19 @@ def cmd_data(args: argparse.Namespace) -> None:
             if out.get("backups_kept"):
                 print(f"{out['backups_kept']} backup(s) may still hold purged data; add --backups (and --no-backup) "
                       "to delete them too")
+            return
+        if args.action == "prune":   # T101: the [retention] settings, now (run/serve do this daily)
+            from .config import Config
+            out = datacmd.prune(repo, Config.load(repo))
+            datacmd.record_retention(repo, out, reason="workgang data prune")
+            if args.json:
+                print(json.dumps(out, indent=2))
+                return
+            if not out["cutoffs"]:
+                print("retention keeps everything (every [retention] setting is 0)")
+                return
+            d = {k: v for k, v in out["deleted"].items() if v}
+            print("pruned: " + (", ".join(f"{k.replace('_', ' ')} {v}" for k, v in d.items()) or "nothing was due"))
             return
         out = datacmd.reset(repo, confirm=args.yes, no_backup=args.no_backup)
         print(json.dumps(out, indent=2) if args.json else
@@ -896,7 +911,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("action", choices=["sync-inbox", "respond"])
     p.add_argument("--issue", type=int, default=0, help="respond: only this issue (default: every open one)")
     p = add("data", cmd_data, "inspect, export, purge or reset Workgang's runtime data (not your committed plans)")
-    p.add_argument("action", choices=["inspect", "export", "purge", "reset"])
+    p.add_argument("action", choices=["inspect", "export", "purge", "prune", "reset"])
     p.add_argument("--out", default="", help="export: folder for the JSON files")
     p.add_argument("--transcripts", action="store_true", help="export: include agent transcripts")
     p.add_argument("--include-prompts", action="store_true", help="export: keep prompt bodies (default: size+hash)")

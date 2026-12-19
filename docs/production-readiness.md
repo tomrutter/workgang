@@ -137,8 +137,8 @@ What is not covered: fixtures exist only for files written by 0.1.0, and the HTT
 
 ## Data export and deletion
 
-**Partial.** `workgang data` inspects, exports, purges and resets runtime data ([Your data](backup-and-data.md)). Exports are redacted, and prompt bodies and transcripts are left out unless asked. Purge deletes by category and date for finished tasks, then checkpoints the WAL and vacuums, so deleted text doesn't stay in the database files. With `--backups` it also removes the backups that could still hold it. Reset removes all runtime state after confirmation, taking a backup first. Still missing: `workgang backup`/`restore`, automatic backups and retention settings (T99, T101).
+**Partial.** `workgang data` inspects, exports, purges and resets runtime data ([Your data](backup-and-data.md)). Exports are redacted, and prompt bodies and transcripts are left out unless asked. Purge deletes by category and date for finished tasks, then checkpoints the WAL and vacuums, so deleted text doesn't stay in the database files. With `--backups` it also removes the backups that could still hold it. Reset removes all runtime state after confirmation, taking a backup first. `[retention]` settings prune finished tasks' data per category once a day at `run`/`serve` start, after a daily automatic backup with rotation. Still missing: `workgang backup`/`restore` (T99).
 
 - Tests: `tests/test_data_commands.py`, including a canary string that, once purged, is found in no file under `.workgang/` or the backups folder (WAL included).
 - Docs: [Your data](backup-and-data.md), [Compatibility and upgrades](compatibility.md).
-- Changed by: T12 (task timeline, JSON export and redaction), T54 (export and automation hooks), T100 (`workgang data` inspect, export, purge and reset), T101 (retention settings).
+- Changed by: T12 (task timeline, JSON export and redaction), T54 (export and automation hooks), T100 (`workgang data` inspect, export, purge and reset), T101 (retention settings, automatic backups and rotation).

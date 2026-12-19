@@ -216,8 +216,17 @@ def purge(repo: Path, before: float, categories: list[str] | tuple[str, ...] = C
     if bad:
         raise DataError(f"unknown categor{'y' if len(bad) == 1 else 'ies'}: {', '.join(bad)} "
                         f"(choose from {', '.join(CATEGORIES)})")
+    result = _purge(repo, {c: before for c in categories}, task=task, backups=backups, no_backup=no_backup)
+    result = {"before": before, "categories": list(categories), **result}
+    _record(paths(repo)["db"], result)
+    return result
+
+
+def _purge(repo: Path, cutoffs: dict[str, float], *, task: str = "", backups: bool = False,
+           no_backup: bool = False, vacuum_always: bool = True) -> dict[str, Any]:
+    """Each category in ``cutoffs`` deletes what is older than its own cutoff. Nothing is recorded here."""
     p = paths(repo)
-    result: dict[str, Any] = {"before": before, "categories": list(categories), "deleted": {}}
+    result: dict[str, Any] = {"deleted": {}}
     if not no_backup:
         result["backup"] = str(backup(repo, "pre-purge"))
     if p["db"].exists():
@@ -233,24 +242,25 @@ def purge(repo: Path, before: float, categories: list[str] | tuple[str, ...] = C
             con.execute("BEGIN IMMEDIATE")
             try:
                 saved = _without_triggers(con, ("events", "evidence"))
-                result["deleted"] = _purge_rows(con, p, tasks, before, categories)
+                result["deleted"] = _purge_rows(con, p, tasks, cutoffs)
                 for sql in saved:
                     con.execute(sql)
                 con.execute("COMMIT")
             except BaseException:
                 con.execute("ROLLBACK")
                 raise
-            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            con.execute("VACUUM")
-            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            if vacuum_always or any(result["deleted"].values()):
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                con.execute("VACUUM")
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         except sqlite3.OperationalError as e:
             raise DataError(f"could not purge state.db ({e}); stop `workgang serve` and `workgang run` first") from e
         finally:
             con.close()
-    if "uploads" in categories and p["uploads"].is_dir():
+    if "uploads" in cutoffs and p["uploads"].is_dir():
         n = 0
         for f in sorted(p["uploads"].rglob("*"), reverse=True):
-            if f.is_file() and f.stat().st_mtime < before:
+            if f.is_file() and f.stat().st_mtime < cutoffs["uploads"]:
                 f.unlink()
                 n += 1
             elif f.is_dir() and not any(f.iterdir()):
@@ -261,22 +271,23 @@ def purge(repo: Path, before: float, categories: list[str] | tuple[str, ...] = C
     else:
         folder = p["backups"]
         result["backups_kept"] = len(list(folder.iterdir())) if folder.is_dir() else 0
-    _record(p["db"], result)
     return result
 
 
-def _purge_rows(con: sqlite3.Connection, p: dict[str, Path], tasks: list[str], before: float,
-                categories: list[str] | tuple[str, ...]) -> dict[str, int]:
+def _purge_rows(con: sqlite3.Connection, p: dict[str, Path], tasks: list[str],
+                cutoffs: dict[str, float]) -> dict[str, int]:
     out: dict[str, int] = {}
     if not tasks:
         return out
     tq = ",".join("?" * len(tasks))
-    if "transcripts" in categories:
+    if "transcripts" in cutoffs:
+        before = cutoffs["transcripts"]
         ttypes = sorted(TRANSCRIPT_TYPES)
         out["transcript_events"] = con.execute(
             f"DELETE FROM events WHERE task_id IN ({tq}) AND ts < ? AND type IN ({','.join('?' * len(ttypes))})",
             (*tasks, before, *ttypes)).rowcount
-    if "prompts" in categories:
+    if "prompts" in cutoffs:
+        before = cutoffs["prompts"]
         n = 0
         for eid, typ, data in con.execute(
                 f"SELECT id, type, data FROM events WHERE task_id IN ({tq}) AND ts < ?", (*tasks, before)).fetchall():
@@ -302,10 +313,12 @@ def _purge_rows(con: sqlite3.Connection, p: dict[str, Path], tasks: list[str], b
         for t in tasks:
             con.execute("DELETE FROM settings WHERE key=?", (f"mail:{t}",))
         out["prompt_events"] = n
-    if "events" in categories:
+    if "events" in cutoffs:
+        before = cutoffs["events"]
         out["events"] = con.execute(f"DELETE FROM events WHERE task_id IN ({tq}) AND ts < ?",
                                     (*tasks, before)).rowcount
-    if "evidence" in categories:
+    if "evidence" in cutoffs:
+        before = cutoffs["evidence"]
         n_rows = n_files = 0
         for t in tasks:   # whole tasks only: every row of the task is older than the date
             newest = con.execute("SELECT MAX(created_at) FROM evidence WHERE task_id=?", (t,)).fetchone()[0]
@@ -328,6 +341,104 @@ def _record(db: Path, result: dict[str, Any]) -> None:
     try:
         s.emit("purge", {k: v for k, v in result.items() if k != "tasks"} | {"tasks": len(result.get("tasks", []))},
                actor="user", reason="workgang data purge")
+    finally:
+        s.db.close()
+
+
+# ==== retention (T101) ==========================================================================================
+DAY = 86400.0
+# [retention] setting per category; 0 = keep forever
+RETENTION_KEYS = {"transcripts": "transcripts_days", "prompts": "prompts_days", "events": "events_days",
+                  "evidence": "evidence_days", "uploads": "uploads_days"}
+
+
+def _days(cfg: Any, key: str) -> float:
+    try:
+        return max(float(cfg.get(key) or 0), 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def retention_cutoffs(cfg: Any, now: float | None = None) -> dict[str, float]:
+    """Per category, the time before which a finished task's data is pruned. Categories kept forever are left out."""
+    now = time.time() if now is None else now
+    out = {}
+    for cat, key in RETENTION_KEYS.items():
+        days = _days(cfg, f"retention.{key}")
+        if days > 0:
+            out[cat] = now - days * DAY
+    return out
+
+
+def prune(repo: Path, cfg: Any, now: float | None = None) -> dict[str, Any]:
+    """Apply the [retention] settings: each category at its own age, finished tasks only. No backup is taken here
+    (the daily automatic backup is the restore point) and nothing is recorded: callers log one ``retention`` event.
+    The database is only vacuumed when something was deleted."""
+    cutoffs = retention_cutoffs(cfg, now)
+    if not cutoffs:
+        return {"cutoffs": {}, "deleted": {}}
+    out = _purge(repo, cutoffs, no_backup=True, vacuum_always=False)
+    out.pop("backups_kept", None)
+    return {"cutoffs": cutoffs, **out}
+
+
+def _backup_time(b: Path) -> float:
+    try:
+        return float(json.loads((b / "manifest.json").read_text(encoding="utf-8")).get("created_at") or 0)
+    except (OSError, ValueError, AttributeError):
+        return b.stat().st_mtime
+
+
+def auto_backups(repo: Path) -> list[tuple[float, Path]]:
+    """Automatic backups, newest first."""
+    folder = paths(repo)["backups"]
+    if not folder.is_dir():
+        return []
+    found = [(_backup_time(b), b) for b in folder.iterdir() if b.is_dir() and b.name.endswith("-auto")]
+    return sorted(found, reverse=True)
+
+
+def rotate_backups(repo: Path, keep: int, keep_days: float, now: float | None = None) -> int:
+    """Delete automatic backups beyond the newest ``keep`` that are also older than ``keep_days``. Manual,
+    pre-migration, pre-purge and pre-restore backups are never rotated."""
+    now = time.time() if now is None else now
+    n = 0
+    for i, (ts, b) in enumerate(auto_backups(repo)):
+        if i < max(keep, 0) or (keep_days > 0 and ts >= now - keep_days * DAY):
+            continue
+        shutil.rmtree(b, ignore_errors=True)
+        n += 1
+    return n
+
+
+def housekeeping(repo: Path, cfg: Any, *, now: float | None = None, take_backup: bool = True) -> dict[str, Any]:
+    """The daily job at `run`/`serve` start: an automatic backup when none is a day old (``backup.auto =
+    "daily"``), rotation of automatic backups, then pruning by [retention]."""
+    now = time.time() if now is None else now
+    out: dict[str, Any] = {}
+    p = paths(repo)
+    if take_backup and str(cfg.get("backup.auto") or "off") == "daily" and p["db"].exists():
+        newest = auto_backups(repo)
+        if not newest or newest[0][0] < now - DAY + 600:   # ten minutes' slack for a daily start at the same time
+            out["backup"] = str(backup(repo, "auto"))
+    out["backups_rotated"] = rotate_backups(repo, int(cfg.get("backup.keep") or 0), _days(cfg, "backup.keep_days"),
+                                            now)
+    out.update(prune(repo, cfg, now))
+    return out
+
+
+def summary(result: dict[str, Any]) -> dict[str, Any]:
+    """What a ``retention`` event records: counts and cutoffs, never content."""
+    return {k: (len(v) if k == "tasks" else v) for k, v in result.items()}
+
+
+def record_retention(repo: Path, result: dict[str, Any], reason: str) -> None:
+    db = paths(repo)["db"]
+    if not db.exists():
+        return
+    s = Store(db)
+    try:
+        s.emit("retention", summary(result), actor="user", reason=reason)
     finally:
         s.db.close()
 
