@@ -122,7 +122,9 @@ DEFAULTS: dict[str, Any] = {
         "format": "json",
         "desktop": False,          # Windows toast / macOS notification / notify-send
         "on": ["question", "review", "permission", "external", "error", "pr"],
-        "base_url": "",            # e.g. http://127.0.0.1:8765, to put a link in the message
+        "base_url": "",            # e.g. http://192.168.1.20:8765: notifications link to the exact inbox item
+        "detail": "auto",          # full | title | none | auto (none for ntfy.sh, full otherwise)
+        "ntfy_token_env": "",      # env var holding an ntfy access token (private topics, self-hosted servers)
     },
     "notes": {
         "chars": 6000,             # budget for shared notes from the same plan in a briefing
@@ -163,7 +165,11 @@ DEFAULTS: dict[str, Any] = {
     # localhost, loopback and IP addresses are always allowed; "*" turns the check off.
     # require_key: `workgang serve` makes a fresh control key each run and puts it in the URL it prints and opens;
     # requests that change something must carry it (sessions never get it). false = any local program may.
-    "server": {"host": "127.0.0.1", "port": 8765, "token": "", "allowed_hosts": [], "require_key": True},
+    "server": {"host": "127.0.0.1", "port": 8765, "token": "", "allowed_hosts": [], "require_key": True,
+               # T109: beyond loopback, only these clients (CIDRs) may connect; empty = private ranges + Tailscale
+               "allowed_clients": [],
+               "public_url": "",            # the address phones use, if not the bind address
+               "session_idle_days": 14, "session_max_days": 30},
 }
 
 DEFAULT_TOML = """# Workgang configuration. Anything omitted falls back to built-in defaults.

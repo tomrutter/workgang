@@ -20,7 +20,13 @@ The rules:
 - A consumer records the blob SHA of each consumed contract when its session starts (:func:`pin`).
 - Changing a published contract that a started consumer has pinned goes to a person as an inbox decision
   (:func:`hold`, a ``review`` item with ``payload.kind == "contract_change"``). On approval, running and waiting
-  consumers are messaged and finished ones flagged (:func:`decide`).
+  consumers are messaged and landed ones raise an inbox item naming them (:func:`decide`, a ``review`` item with
+  ``payload.kind == "contract_stale"``, which a person acknowledges).
+- Re-validation (T95): before a consumer's merge, :func:`recheck` sends it back once to its session when a
+  contract it pinned has since changed on main and its branch does not carry the new version yet, so it is
+  re-checked against the version it will land beside. A consumer that has not started yet simply starts from the
+  new version on main (its worktree and briefing come from main). The merge gate records the consumed contracts'
+  blob SHAs on the candidate it validated (op data ``contracts`` and a ``contract_versions`` event).
 - Validation is an optional ``check:`` per produced path, in T13's command-check format. It runs (and is recorded
   as evidence) when the contract is published and before the producer's merge gate.
 
@@ -39,6 +45,7 @@ from . import scopes
 from .models import TERMINAL, InboxType, Status, Task, check_transition, normalise_check
 
 CHANGE_KIND = "contract_change"      # payload.kind of the review inbox item for a contract change
+STALE_KIND = "contract_stale"        # payload.kind of the review item for a landed consumer of a changed contract
 _GLOB = re.compile(r"[*?\[\]{}]")
 _DEAD = (Status.REJECTED, Status.CANCELLED)
 
@@ -460,6 +467,11 @@ def notify_consumers(engine: Any, producer: Task, changes: list[dict[str, Any]],
             engine.store.emit("warning", {"text": f"{producer.id} changed the contract {names} after {cid} built on "
                                                   "it (approved by the user); check that it still fits",
                                           "contract_stale": ps, "by": producer.id}, task_id=cid, actor="system")
+            engine.store.add_inbox(cid, InboxType.REVIEW, {
+                "kind": STALE_KIND, "paths": ps, "path": ps[0], "by": producer.id, "consumer": cid,
+                "summary": f"{cid} ({c.title}) has landed, built on the contract {names}. {producer.id} "
+                           f"({producer.title}) now changes it, with your approval. Check that {cid}'s work still "
+                           "fits the new version, then acknowledge (say what follow-up is needed, if any)."})
             told[cid] = "flagged"
         else:
             msg = (f"{producer.id} ({producer.title}) changed the contract {names} that you consume, and the user "
@@ -468,6 +480,81 @@ def notify_consumers(engine: Any, producer: Task, changes: list[dict[str, Any]],
                    + (f"\n\nThe user said: {text}" if text else ""))
             told[cid] = engine.send_message(cid, msg, sender="Workgang")
     return told
+
+
+async def acknowledge(engine: Any, t: Task, item: Any, response: dict[str, Any], actor: str) -> None:
+    """A person's answer to a ``contract_stale`` item: the landed consumer was checked against the new version."""
+    engine._require_person(actor, "acknowledge a changed contract under landed work")
+    text = str(response.get("text", "")).strip()
+    paths_ = list(item.payload.get("paths") or [item.payload.get("path", "")])
+    by = str(item.payload.get("by", ""))
+    engine.store.resolve_inbox(item.id, response)
+    engine.store.emit("contract_stale", {"state": "acknowledged", "paths": paths_, "by": by, "text": text},
+                      task_id=t.id, actor="user", reason=f"the user checked {t.id} against the changed contract "
+                                                         f"{', '.join(paths_)}")
+    from . import context as ctxmod
+    line = (f"Checked {t.id}, already landed, against the contract {', '.join(paths_)} as changed by {by}."
+            + (f" {text}" if text else ""))
+    await engine._main_commit_async([ctxmod.append_decision(engine.repo, t, line)],
+                                    f"workgang: {t.id} checked against changed contract")
+
+
+def recheck_due(engine: Any, task: Task) -> list[dict[str, Any]]:
+    """Consumed contracts that changed on main after ``task``'s session pinned them, that its worktree does not
+    carry yet, and that it has not been sent back for already. One entry per path: pinned and new blob."""
+    if not task.consumes or not engine.git.worktree_exists(task.id):
+        return []
+    pinned = pins(engine, task.id)
+    want = [p for p in task.consumes if pinned.get(p)]
+    if not want:
+        return []
+    main = blobs(engine.git, engine.git.main, want)
+    have = worktree_blobs(engine.git, task.id, want)
+    sent = engine.store.get_setting(f"contract_recheck:{task.id}", {}) or {}
+    out = []
+    for p in want:
+        new = main.get(p, "")
+        if not new or new == pinned[p] or have.get(p) == new or sent.get(p) == new:
+            continue
+        out.append({"path": p, "pinned": pinned[p], "new": new})
+    return out
+
+
+async def recheck(engine: Any, task_id: str) -> bool:
+    """Before a consumer's merge: when a contract it built on changed on main since (an approved change), send it
+    back to its session once to rebase and re-check its work against the new version. True = sent back."""
+    import asyncio
+
+    t = engine.store.task(task_id)
+    if t is None or not t.consumes:
+        return False
+    stale = await asyncio.to_thread(recheck_due, engine, t)
+    if not stale:
+        return False
+    names = ", ".join(s["path"] for s in stale)
+    try:
+        check_transition(t.status, Status.READY)
+    except ValueError:   # the gate still rebases onto main and re-runs every check; never strand a merge
+        engine.store.emit("warning", {"text": f"{task_id} built on an older version of {names}, but is {t.status}; "
+                                              "relying on the merge gate's checks"}, task_id=task_id)
+        return False
+    prod = producers(engine.store.tasks())
+    by = sorted({x for s in stale for x in prod.get(s["path"], []) if x != task_id})
+    sent = dict(engine.store.get_setting(f"contract_recheck:{task_id}", {}) or {})
+    sent.update({s["path"]: s["new"] for s in stale})
+    msg = (f"The contract(s) {names} you consume changed on {engine.git.main} after your work started"
+           + (f" (changed by {', '.join(by)}, approved by the user)" if by else "")
+           + f". Rebase onto {engine.git.main} (`git rebase {engine.git.main}`), re-read the new version, check your "
+             "work against it and adapt it where needed, commit, then call complete_task again.")
+    with engine.store.transaction():
+        engine.store.set_setting(f"contract_recheck:{task_id}", sent)
+        engine.store.set_status(task_id, Status.READY, actor="git", pending_message=msg, code="contract_recheck",
+                                reason=f"a contract it consumes ({names}) changed on {engine.git.main}; "
+                                       "sent back to re-check against it")
+    engine.store.emit("contract_recheck", {"changes": stale, "by": by}, task_id=task_id, actor="git",
+                      reason=f"re-validate against the new {names}")
+    engine.poke()
+    return True
 
 
 async def publish(engine: Any, task_id: str, which: list[str] | None = None, actor: str = "agent") -> dict[str, Any]:

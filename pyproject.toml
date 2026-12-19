@@ -36,6 +36,7 @@ dependencies = [
   "uvicorn[standard]>=0.30",
   "pydantic>=2.6",
   "pyyaml>=6",
+  "segno>=1.6",           # QR codes for pairing a phone (pure Python, no dependencies)
   "pywinpty>=2.0; sys_platform == 'win32'",
 ]
 
@@ -58,3 +59,4 @@ artifacts = ["src/workgang/static/**"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["e2e: end-to-end demonstrations that start real workgang processes (select with -m e2e)"]

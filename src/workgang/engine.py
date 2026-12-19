@@ -1182,7 +1182,8 @@ class Engine:
             self.store.emit("inbox_escalated", {"item": item.id, "blocks": tr["blocks"],
                                                 "downstream": tr["downstream"], "held_estimate": tr["held_estimate"]},
                             task_id=item.task_id)
-            self.notifier.escalate(str(item.type), item.task_id, item.payload, tr["downstream"] or held)
+            self.notifier.escalate(str(item.type), item.task_id, item.payload, tr["downstream"] or held,
+                                   item_id=item.id)
             out.append(item.id)
         return out
 
@@ -2096,6 +2097,8 @@ class Engine:
 
     async def _merge(self, task_id: str, actor: str = "agent") -> None:
         """The merge gate, as a durable merge operation (see ``merge.MergeOps``)."""
+        if await contracts.recheck(self, task_id):   # T95: a consumed contract changed since this work started
+            return
         await self.merger.merge(task_id, actor)
 
     # ==== pull requests (git.land = "pr") ======================================================
@@ -2391,6 +2394,10 @@ class Engine:
             return
         if item.type == InboxType.REVIEW and item.payload.get("kind") == contracts.CHANGE_KIND:
             await contracts.decide(self, t, item, response, actor)
+            self.poke()
+            return
+        if item.type == InboxType.REVIEW and item.payload.get("kind") == contracts.STALE_KIND:
+            await contracts.acknowledge(self, t, item, response, actor)
             self.poke()
             return
         if item.payload.get("kind") in integration.INBOX_KINDS:   # T19: red main, or a failed batch in "ask" mode

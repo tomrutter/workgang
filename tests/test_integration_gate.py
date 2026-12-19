@@ -324,3 +324,80 @@ def test_integration_config_defaults(engine):
     assert g["integration_timeout_s"] == 3600 and g["integration_on_batch_failure"] == "split"
     assert g["integration_keep_days"] == 14 and g["integration_keep_failed"] == 10
     assert json.dumps(g)
+
+
+# ==== T94: deterministic candidates, constituent SHAs, blame only from evidence ===============
+def test_the_same_commits_on_the_same_main_give_the_same_candidate(engine, repo):
+    g = engine.git
+    base = git(repo, "rev-parse", "main")
+    git(repo, "switch", "-q", "-c", "side")
+    (repo / "s.txt").write_text("s\n", newline="\n")
+    git(repo, "add", "s.txt")
+    git(repo, "commit", "-q", "-m", "side")
+    tip = git(repo, "rev-parse", "HEAD")
+    git(repo, "switch", "-q", "main")
+    (repo / "m.txt").write_text("m\n", newline="\n")
+    git(repo, "add", "m.txt")
+    git(repo, "commit", "-q", "-m", "main moved")
+    onto = git(repo, "rev-parse", "HEAD")
+    shas = []
+    for i in range(2):
+        wt = repo.parent / f"pick{i}"
+        git(repo, "worktree", "add", "-q", "--detach", str(wt), onto)
+        time.sleep(1.1)   # a different wall-clock second: the committer date must not come from the clock
+        assert g.cherry_pick(wt, base, tip, deterministic=True).ok
+        shas.append(git(wt, "rev-parse", "HEAD"))
+    assert shas[0] == shas[1]
+
+
+def test_candidate_records_each_constituent_and_a_batch_failure_blames_no_one(engine, repo, tmp_path):
+    not_both(engine, tmp_path)
+    engine.config.data["gate"]["integration_batch_max"] = 2
+    p = plan_of(engine)
+    a = engine.create_task(p.id, "A", "build", A)
+    b = engine.create_task(p.id, "B", "build", B)
+    run(queued_together(engine, a.id, b.id))
+
+    batch = int_ops(engine)[0]
+    rows = engine.store.op_tasks(batch["id"])
+    ev = [e for e in engine.store.merge_op_events(batch["id"]) if e["type"] == "merge_op"]
+    built = next(e for e in ev if e["data"].get("code") == "candidate_built")
+    parts = built["data"]["constituents"]
+    assert [c["task"] for c in parts] == [a.id, b.id]
+    for c, r in zip(parts, rows):
+        assert c["validated"] == r["validated_sha"] and c["onto"] == r["onto_sha"] and c["tip"] == r["tip_sha"]
+    assert parts[-1]["tip"] == batch["candidate_sha"]
+    validating = [e for e in engine.store.merge_op_events(batch["id"])
+                  if e["type"] == "merge_step" and e["data"].get("step") == "VALIDATING"]
+    assert validating and validating[0]["data"]["constituents"] == parts
+    split = next(e for e in ev if e["data"].get("code") == "batch_split")
+    assert split["data"]["blame"] is None and split["data"]["branch"] == batch["candidate_branch"]
+
+    # B is blamed only by its own run: alone, on a verified main, and the text says so
+    single = [o for o in int_ops(engine) if o["id"] != batch["id"] and
+              [r["task_id"] for r in engine.store.op_tasks(o["id"])] == [b.id] and o["state"] == "FAILED_CHECKS"]
+    assert single
+    failed = next(e for e in engine.store.merge_op_events(single[0]["id"])
+                  if e["type"] == "merge_op" and e["data"].get("code") == "integration_failed")
+    blame = failed["data"]["blame"]
+    assert blame["task"] == b.id and blame["basis"] == "alone" and f"batch {batch['id']}" in blame["evidence"]
+    out = [e for e in engine.store.events(b.id) if e["type"] == "gate_failed"][0]["data"]["output"]
+    assert "Why this task:" in out and "on its own" in out
+    assert engine.git.ref_exists(f"refs/heads/{single[0]['candidate_branch']}")     # kept for inspection
+
+
+def test_ask_mode_item_links_the_kept_candidate_and_blames_no_one(engine, repo, tmp_path):
+    not_both(engine, tmp_path)
+    engine.config.data["gate"]["integration_batch_max"] = 2
+    engine.config.data["gate"]["integration_on_batch_failure"] = "ask"
+    p = plan_of(engine)
+    a = engine.create_task(p.id, "A", "build", A)
+    b = engine.create_task(p.id, "B", "build", B)
+    run(queued_together(engine, a.id, b.id))
+    (item,) = [i for i in engine.store.inbox() if i.payload.get("kind") == "integration_batch"]
+    batch = int_ops(engine)[0]
+    assert item.payload["blame"] is None
+    assert item.payload["branch"] == batch["candidate_branch"]
+    assert engine.git.ref_exists(f"refs/heads/{item.payload['branch']}")
+    assert (repo / item.payload["log_dir"] / "candidate.json").exists()
+    assert "No task is blamed" in item.payload["reason"] and item.payload["branch"] in item.payload["reason"]

@@ -1,0 +1,65 @@
+name: End-to-end demonstrations
+
+# The scripted tier of the end-to-end demonstrations (design: .workgang/reviews/T82.md): the real `workgang`
+# process, the fake agent, a real repository and a temporary remote, on every OS. Nightly, the whole tier runs
+# 20 times per OS to measure the reliability bar (20 of 20 before a release).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      repeat:
+        description: "Times to run the whole tier"
+        default: "1"
+  schedule:
+    - cron: "17 2 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ github.event_name == 'schedule' && 120 || 20 }}
+    env:
+      REPEAT: ${{ github.event_name == 'schedule' && '20' || inputs.repeat || '1' }}
+      WORKGANG_E2E_REPORTS: ${{ github.workspace }}/e2e-reports
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Configure git identity for tests
+        run: |
+          git config --global user.email "ci@example.com"
+          git config --global user.name "CI"
+          git config --global init.defaultBranch main
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+      - name: Run the scripted demonstrations
+        shell: bash
+        run: |
+          passed=0
+          for i in $(seq 1 "$REPEAT"); do
+            echo "::group::Run $i of $REPEAT"
+            if python -m pytest -q -p no:cacheprovider -m e2e tests/e2e; then passed=$((passed + 1)); fi
+            echo "::endgroup::"
+          done
+          echo "Scripted tier: $passed of $REPEAT runs passed on ${{ matrix.os }}" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$passed" = "$REPEAT"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: e2e-reports-${{ matrix.os }}
+          path: e2e-reports/
+          if-no-files-found: ignore

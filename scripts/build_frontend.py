@@ -33,7 +33,8 @@ from pathlib import Path
 
 MIN_NODE_MAJOR = 20
 ROOT = Path(__file__).resolve().parent.parent
-# The build writes `index.html` and `assets/`; `.gitkeep` and `fallback.html` in that folder are tracked placeholders.
+# The build writes `index.html`, `assets/` and the contents of `frontend/public/` (manifest, icons);
+# `.gitkeep` and `fallback.html` in that folder are tracked placeholders.
 PLACEHOLDERS = (".gitkeep", "fallback.html")
 
 
@@ -95,6 +96,8 @@ def build_digest(lay: Layout) -> str:
     names = ("package.json", "package-lock.json", "index.html", "tsconfig.json", "vite.config.ts")
     files = [lay.frontend / n for n in names if (lay.frontend / n).is_file()]
     files += [p for p in (lay.frontend / "src").rglob("*") if p.is_file()]
+    if (lay.frontend / "public").is_dir():     # copied as is: manifest and icons (T106)
+        files += [p for p in (lay.frontend / "public").rglob("*") if p.is_file()]
     return _digest(files, lay.frontend)
 
 

@@ -644,3 +644,72 @@ blockquote { margin: 0 0 0.3rem; padding: 0.2rem 0.5rem; border-left: 2px solid 
 .draft-reject strong { text-decoration: line-through; }
 .draft-edit { margin: 0.4rem 0 0; }
 .draft-actions { margin-left: auto; }
+
+/* ---- phone (T104): bottom bar, compact header, touch targets ------------------------------ */
+.phonenav { display: none; }
+.desktop-only { background: var(--sheet); border: 1px dashed var(--rule); border-radius: var(--r); padding: 0.9rem 1rem; max-width: 40rem; }
+.more ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.25rem; max-width: 28rem; }
+.more a { display: flex; align-items: center; min-height: 48px; padding: 0 0.9rem; background: var(--sheet); border: 1px solid var(--rule);
+  border-radius: var(--r); color: var(--ink); text-decoration: none; font: 500 1.1rem/1 var(--narrow); }
+.kv dd { min-width: 0; overflow-wrap: anywhere; }
+code { overflow-wrap: anywhere; }
+
+@media (max-width: 760px) {
+  .topbar { gap: 0.4rem 0.75rem; padding: calc(0.45rem + env(safe-area-inset-top)) 0.75rem 0.5rem; }
+  .brand { font-size: 1.2rem; }
+  .repo { max-width: 40vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .switch button { padding: 0.7rem 0.5rem; min-height: 44px; }
+  .sidenav { display: none; }
+  .main { padding: 1rem 0.85rem calc(5rem + env(safe-area-inset-bottom)); }
+  .phonenav {
+    display: grid; grid-auto-flow: column; grid-auto-columns: 1fr;
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 20;
+    background: var(--ink); padding: 0 0 env(safe-area-inset-bottom);
+    border-top: 1px solid #3A4D5A;
+  }
+  .phonenav a {
+    display: flex; align-items: center; justify-content: center; gap: 0.35rem; min-height: 52px;
+    color: #A9B8BF; text-decoration: none; font: 600 1rem/1 var(--narrow);
+  }
+  .phonenav a.on { color: var(--sheet); box-shadow: inset 0 3px 0 var(--amber); }
+  .toast { bottom: calc(4.5rem + env(safe-area-inset-bottom)); left: 0.75rem; right: 0.75rem; }
+  .kv { grid-template-columns: 1fr; gap: 0.1rem; }
+  .kv dd { margin-bottom: 0.5rem; }
+  .table-wrap, .settings .table { display: block; overflow-x: auto; }
+  h2 { font-size: 1.4rem; }
+  .task-title-row { flex-wrap: wrap; gap: 0.25rem 0.6rem; }
+  .task-title-row .task-id { font-size: 1.4rem; }
+  .check-waive input { min-width: 0; }
+  .terminal { height: 50vh; }
+}
+
+/* Touch screens: 44 px targets and no zoom on input focus (iOS zooms below 16 px). */
+@media (pointer: coarse) {
+  button, .button { min-height: 44px; }
+  .step { min-width: 44px; }
+  .option, .qtab, .tabs a { min-height: 44px; }
+  .qopt { min-height: 48px; }
+  .tabs a { display: inline-flex; align-items: center; }
+  input, textarea, select { font-size: 16px; min-height: 44px; }
+  input[type=checkbox], input[type=radio] { min-height: 0; width: 1.25rem; height: 1.25rem; }
+  .link-button, button.link { min-height: 0; }
+}
+
+/* ---- one inbox item, opened from a notification (T105) ------------------------------------ */
+.focus-bar { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; margin-bottom: 0.75rem; }
+.item-done { border-top-color: var(--green); padding-bottom: 0.75rem; }
+.grant-more { margin-top: 0.25rem; }
+.grant-more summary { padding: 0.4rem 0; }
+.grant-more > label, .grant-more > .row { margin-top: 0.5rem; }
+@media (max-width: 760px) {
+  .item { padding: 0.75rem 0.8rem 0.3rem; }
+  .item header .right { margin-left: 0; }
+  .item .row button, .item .row .button { flex: 1 1 auto; justify-content: center; }
+}
+
+/* ---- pairing and devices (T107, T108) ------------------------------------------------------- */
+.signin { max-width: 30rem; padding: 1.5rem; }
+.pairing { display: flex; gap: 1.25rem; align-items: flex-start; flex-wrap: wrap; background: var(--sheet);
+  border: 1px solid var(--rule); border-radius: var(--r); padding: 1rem; margin-bottom: 0.75rem; }
+.qr svg { display: block; width: 220px; height: 220px; }
+.pair-code { font: 600 1.8rem/1 var(--mono); letter-spacing: 0.15em; margin: 0.25rem 0 0.75rem; }

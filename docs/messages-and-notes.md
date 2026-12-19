@@ -36,9 +36,47 @@ on = ["question", "review", "permission", "external", "error", "pr"]
 base_url = "http://127.0.0.1:8765"     # adds a link to the inbox
 ```
 
-`format = "ntfy"` posts plain text to an [ntfy](https://ntfy.sh) topic URL, which gets you phone
-notifications without an account. The GUI can also show browser notifications when its tab isn't in front
+`format = "ntfy"` posts to an [ntfy](https://ntfy.sh) topic URL, which gets you phone notifications without
+an account. The GUI can also show browser notifications when its tab isn't in front
 (**Settings → Notifications**).
+
+When `base_url` is set, a notification links to the exact inbox item (`#/inbox/<id>`), so tapping it on your
+phone opens the question or request. The link carries no secret.
+
+How much a notification says is set by `detail`:
+
+| `detail` | What the notification contains |
+|---|---|
+| `full` | The task id and what it needs, the task title and the question or request text |
+| `title` | The task id and what it needs, and the task title |
+| `none` | Only the task id and what it needs, such as "Workgang: T12 needs a permission" |
+| `auto` (default) | `none` on the public ntfy.sh server, `full` everywhere else |
+
+### Phone notifications with ntfy
+
+1. Install the ntfy app on your phone (Android or iOS).
+2. Run `workgang notify --init`. It prints a random ntfy.sh topic and the settings to use. On ntfy.sh a
+   topic's name is its only password, so keep it long and random. `workgang doctor` warns about a short or
+   guessable topic.
+3. Subscribe to that topic in the app, and put the topic URL in an environment variable rather than in
+   `config.toml`:
+
+   ```toml
+   [notify]
+   webhook_url_env = "WORKGANG_WEBHOOK"
+   format = "ntfy"
+   base_url = "http://192.168.1.20:8765"   # the address your phone uses to reach Workgang
+   ```
+
+4. Run `workgang notify --test` to send one and see the HTTP status.
+
+For a self-hosted ntfy server or a reserved ntfy.sh topic, create an access token and set
+`ntfy_token_env = "WORKGANG_NTFY_TOKEN"` (the name of the environment variable that holds the token; the
+token itself never goes in `config.toml`). Permission requests and errors arrive as high priority, questions
+and reviews as normal, and outside data and pull requests as low.
+
+Notifications never have buttons that answer an item. ntfy is a third party, and a button that approves
+would let anyone who knows the topic act for you. A notification only opens the item.
 
 Each inbox item notifies once, when it arrives; later updates to it never notify again, also after a restart.
 

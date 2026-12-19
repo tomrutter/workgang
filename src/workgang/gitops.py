@@ -60,8 +60,8 @@ class Git:
 
     # ---- plumbing -----------------------------------------------------------------------------
     def run(self, *args: str, cwd: Path | None = None, check: bool = True,
-            timeout: float | None = 300) -> subprocess.CompletedProcess[str]:
-        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true"}
+            timeout: float | None = 300, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true", **(env or {})}
         p = subprocess.run(["git", *args], cwd=str(cwd or self.repo), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", env=env, timeout=timeout)
         if check and p.returncode != 0:
@@ -188,11 +188,16 @@ class Git:
         self.run("clean", "-fd", cwd=path, check=False)
         return path
 
-    def cherry_pick(self, cwd: Path, base: str, tip: str) -> GateResult:
+    def cherry_pick(self, cwd: Path, base: str, tip: str, deterministic: bool = False) -> GateResult:
         """Apply the commits ``base..tip`` on top of ``cwd``'s HEAD, keeping their messages and trailers. A conflict
-        is aborted (stage "conflict"); the worktree is back at the HEAD it started from."""
+        is aborted (stage "conflict"); the worktree is back at the HEAD it started from. ``deterministic``: the new
+        commits take ``tip``'s committer date, so the same commits on the same HEAD give the same SHAs (T94)."""
+        env = None
+        if deterministic:
+            when = self.run("show", "-s", "--format=%cI", tip, check=False).stdout.strip()
+            env = {"GIT_COMMITTER_DATE": when} if when else None
         p = self.run("cherry-pick", "--allow-empty", "--keep-redundant-commits", f"{base}..{tip}", cwd=cwd,
-                     check=False, timeout=600)
+                     check=False, timeout=600, env=env)
         if p.returncode != 0:
             self.run("cherry-pick", "--abort", cwd=cwd, check=False)
             return GateResult(False, "conflict", (p.stdout + p.stderr)[-20_000:])

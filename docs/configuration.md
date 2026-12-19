@@ -110,11 +110,20 @@ port = 8765
 token = ""                       # set one, or let `workgang serve` generate one off localhost
 allowed_hosts = ["mybox.tailnet.ts.net"]
 require_key = true               # changes need this run's control key (see Security profiles)
+allowed_clients = []             # beyond localhost: who may connect (CIDRs); empty = private ranges and Tailscale
+public_url = ""                  # the address phones use, if it isn't the bind address
+session_idle_days = 14           # a paired phone is signed out after this long unused
+session_max_days = 30            # and this long after pairing, whatever happens
 ```
 
 The server answers only to host names it knows, so a web page can't reach it through DNS rebinding: `localhost`, any IP address (such as `127.0.0.1` or a Tailscale address), the configured `host`, and the names in `allowed_hosts`. If you open Workgang by another name, such as a Tailscale MagicDNS name, add that name to `allowed_hosts`; otherwise requests get a 403 that says so. `allowed_hosts = ["*"]` turns the check off.
 
 Requests that change something (anything but `GET`) are also refused with a 403 when they come from another web origin (the `Origin` header) or carry a body that isn't `Content-Type: application/json`, so a page you visit can't drive the API, with or without a token. Scripts and `curl` work as long as they send JSON with that content type and the control key (`X-Workgang-Token` header) from the URL `workgang serve` printed. `GET /api/settings` hides secrets such as `server.token` and webhook URLs.
+
+When Workgang listens on anything but localhost, it also checks the client's address: only loopback, private
+ranges (192.168.x.x, 10.x.x.x, 172.16–31.x.x, link-local, IPv6 `fc00::/7`) and Tailscale's addresses may
+connect, or only the ranges in `allowed_clients` when you set it. Phones sign in by pairing; see
+[Remote access](remote-access.md).
 
 ## Authentication
 

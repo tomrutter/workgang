@@ -13,6 +13,7 @@ Workgang doesn't bundle its Python dependencies; `pip` installs them separately,
 | [uvicorn](https://www.uvicorn.org/) | BSD-3-Clause |
 | [pydantic](https://docs.pydantic.dev/) | MIT |
 | [PyYAML](https://pyyaml.org/) | MIT |
+| [segno](https://github.com/heuer/segno) | BSD-3-Clause |
 | [pywinpty](https://github.com/andfoy/pywinpty) (Windows only) | MIT |
 
 ## Bundled web UI

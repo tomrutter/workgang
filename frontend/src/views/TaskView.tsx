@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNod
 import { api, taskAction } from "../api";
 import { live, useLiveMessages } from "../live";
 import type { Capabilities, Comment, Task, TaskDetail, TaskEvent, TimelineEvent } from "../types";
-import { KindTag, ScopeChips, StatusMark, TaskLink, WhyNot, ago, go, money } from "../components/bits";
+import { DesktopOnly, KindTag, ScopeChips, StatusMark, TaskLink, WhyNot, ago, go, money, useNarrow } from "../components/bits";
 import { Markdown } from "../components/Markdown";
 import { AcceptancePanel } from "../components/Acceptance";
 import { GatesPanel } from "../components/Gates";
@@ -22,6 +22,7 @@ export function TaskView({ id, tab }: { id: string; tab?: string }) {
   const [busy, setBusy] = useState(false);
   const [termEnded, setTermEnded] = useState(false);
   const [plainShell, setPlainShell] = useState(false);
+  const narrow = useNarrow();     // terminal take-over is desktop-only (T103)
   const current: Tab = (TABS as readonly string[]).includes(tab || "") ? (tab as Tab) : "activity";
 
   const load = useCallback(() => {
@@ -50,7 +51,7 @@ export function TaskView({ id, tab }: { id: string; tab?: string }) {
     go(`task/${id}`);
     load();
   };
-  const tabs = TABS.filter((x) => x !== "review" || review);
+  const tabs = TABS.filter((x) => (x !== "review" || review) && (x !== "terminal" || !narrow));
   const caps = d.capabilities;
   const noTakeover = missingWhy(caps, "takeover", t.agent);
 
@@ -75,7 +76,7 @@ export function TaskView({ id, tab }: { id: string; tab?: string }) {
           {t.status === "error" && <button disabled={busy} onClick={() => act("retry")}>Retry</button>}
           {["error", "needs_input", "ready"].includes(t.status) && t.session_id &&
             <button className="quiet" disabled={busy} onClick={() => act("restart")}>Restart with a fresh session</button>}
-          {!["done", "rejected", "cancelled"].includes(t.status) &&
+          {!narrow && !["done", "rejected", "cancelled"].includes(t.status) &&
             <button className="quiet" disabled={busy || !!noTakeover} title={noTakeover || undefined}
               onClick={() => go(`task/${id}/terminal`)}>Take over</button>}
           {["rejected", "cancelled"].includes(t.status) && <button className="quiet" disabled={busy} onClick={() => act("reopen")}>Reopen</button>}
@@ -134,7 +135,12 @@ export function TaskView({ id, tab }: { id: string; tab?: string }) {
           )}
         </div>
       )}
-      {current === "terminal" && noTakeover && !plainShell && (
+      {current === "terminal" && narrow && (
+        <DesktopOnly what="Taking over a session in a terminal">
+          <a href={`#/task/${id}`}>Back to {id}</a>
+        </DesktopOnly>
+      )}
+      {current === "terminal" && !narrow && noTakeover && !plainShell && (
         <div className="cap-note">
           <p className="warn">Take over isn't available: {agentLabel(t.agent)} lacks the <code>takeover</code> capability, so its
             session can't be resumed in a terminal.</p>
@@ -144,7 +150,7 @@ export function TaskView({ id, tab }: { id: string; tab?: string }) {
           </>}
         </div>
       )}
-      {current === "terminal" && (!noTakeover || plainShell) && (
+      {current === "terminal" && !narrow && (!noTakeover || plainShell) && (
         <div>
           <Terminal taskId={id} onExit={() => setTermEnded(true)} />
           <div className="row wrap takeover-end">
