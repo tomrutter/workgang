@@ -1153,7 +1153,8 @@ class Engine:
             self.store.emit("inbox_escalated", {"item": item.id, "blocks": tr["blocks"],
                                                 "downstream": tr["downstream"], "held_estimate": tr["held_estimate"]},
                             task_id=item.task_id)
-            self.notifier.escalate(str(item.type), item.task_id, item.payload, tr["downstream"] or held)
+            self.notifier.escalate(str(item.type), item.task_id, item.payload, tr["downstream"] or held,
+                                   item_id=item.id)
             out.append(item.id)
         return out
 

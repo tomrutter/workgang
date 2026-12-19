@@ -122,7 +122,9 @@ DEFAULTS: dict[str, Any] = {
         "format": "json",
         "desktop": False,          # Windows toast / macOS notification / notify-send
         "on": ["question", "review", "permission", "external", "error", "pr"],
-        "base_url": "",            # e.g. http://127.0.0.1:8765, to put a link in the message
+        "base_url": "",            # e.g. http://192.168.1.20:8765: notifications link to the exact inbox item
+        "detail": "auto",          # full | title | none | auto (none for ntfy.sh, full otherwise)
+        "ntfy_token_env": "",      # env var holding an ntfy access token (private topics, self-hosted servers)
     },
     "notes": {
         "chars": 6000,             # budget for shared notes from the same plan in a briefing

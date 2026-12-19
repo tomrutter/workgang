@@ -245,6 +245,28 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def cmd_notify(args: argparse.Namespace) -> None:
+    """`workgang notify --test` sends one notification now; `--init` suggests a private ntfy.sh topic."""
+    from . import notify
+    from .config import Config
+
+    if args.init:
+        url = notify.random_topic_url()
+        print("A random ntfy.sh topic (the name is its only password, so keep it private):\n"
+              f"  {url}\n\nSubscribe to it in the ntfy app on your phone, keep the URL out of config.toml:\n"
+              f"  export WORKGANG_WEBHOOK={url}      # PowerShell: $env:WORKGANG_WEBHOOK = \"{url}\"\n\n"
+              "and add to .workgang/config.toml:\n"
+              "  [notify]\n  webhook_url_env = \"WORKGANG_WEBHOOK\"\n  format = \"ntfy\"\n"
+              "  base_url = \"http://<this machine's address>:8765\"   # links open the item on your phone")
+        return
+    cfg = Config.load(Path(args.repo))
+    n = notify.Notifier(cfg, lambda _t: "")
+    result = n.test()
+    print(result)
+    if "failed" in result or "HTTP 4" in result or "HTTP 5" in result or "are off" in result:
+        sys.exit(1)
+
+
 def cmd_inbox(args: argparse.Namespace) -> None:
     for i in _engine(args).store.inbox():
         print(f"#{i.id} {i.task_id} {i.type}: {json.dumps(i.payload, default=str)[:200]}")
@@ -718,6 +740,10 @@ def main(argv: list[str] | None = None) -> None:
     p = add("status", cmd_status, "print plans and tasks")
     p.add_argument("--json", action="store_true")
     add("inbox", cmd_inbox, "list items waiting on you")
+    p = add("notify", cmd_notify, "send a test notification, or suggest a private ntfy topic")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--test", action="store_true", help="send one notification now and print the result")
+    g.add_argument("--init", action="store_true", help="print a random ntfy.sh topic and the settings to use it")
     for name, help_ in (("checks", "show a task's acceptance checks: state, evidence, waivers"),
                         ("show", "show a task: status, why it waits, and its acceptance checks")):
         p = add(name, cmd_checks, help_)

@@ -263,6 +263,13 @@ def run_checks(repo: Path, config: Config | None = None) -> list[Check]:
             add(Check("Notifications", "ok", ", ".join(x for x in (
                 "webhook" if (cfg.get("notify.webhook_url") or env) else "",
                 "desktop" if cfg.get("notify.desktop") else "") if x)))
+        from .notify import topic_problem
+        url = (os.environ.get(env, "") if env else "") or str(cfg.get("notify.webhook_url") or "")
+        tenv = str(cfg.get("notify.ntfy_token_env") or "")
+        if url and (why := topic_problem(url, os.environ.get(tenv, "") if tenv else "")):
+            add(Check("Notification topic", "warn", why,
+                      "Use a long random topic (`workgang notify --init`) or an ntfy access token "
+                      "(notify.ntfy_token_env)."))
 
     from .ci import in_ci
     if in_ci():   # the optional GitHub Action sets WORKGANG_CI (docs/github-actions.md)
