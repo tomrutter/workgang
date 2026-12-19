@@ -165,7 +165,11 @@ DEFAULTS: dict[str, Any] = {
     # localhost, loopback and IP addresses are always allowed; "*" turns the check off.
     # require_key: `workgang serve` makes a fresh control key each run and puts it in the URL it prints and opens;
     # requests that change something must carry it (sessions never get it). false = any local program may.
-    "server": {"host": "127.0.0.1", "port": 8765, "token": "", "allowed_hosts": [], "require_key": True},
+    "server": {"host": "127.0.0.1", "port": 8765, "token": "", "allowed_hosts": [], "require_key": True,
+               # T109: beyond loopback, only these clients (CIDRs) may connect; empty = private ranges + Tailscale
+               "allowed_clients": [],
+               "public_url": "",            # the address phones use, if not the bind address
+               "session_idle_days": 14, "session_max_days": 30},
 }
 
 DEFAULT_TOML = """# Workgang configuration. Anything omitted falls back to built-in defaults.

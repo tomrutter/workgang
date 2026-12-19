@@ -77,15 +77,24 @@ class RequestGuard:
       header must be the server's own origin (or the loopback origin of its port or the Vite dev server).
     - State-changing requests with a body must say `Content-Type: application/json`: a cross-site
       `text/plain` form or fetch, which needs no CORS preflight, is refused.
+    - Client address (T109), when Workgang listens beyond loopback: loopback, private ranges and Tailscale's
+      addresses only, or only `server.allowed_clients` when that is set.
     """
 
-    def __init__(self, app: ASGIApp, allowed_hosts: set[str], allow_any_host: bool, origin_ports: set[int]):
+    def __init__(self, app: ASGIApp, allowed_hosts: set[str], allow_any_host: bool, origin_ports: set[int],
+                 check_clients: bool = False, allowed_clients: list[Any] | None = None):
         self.app = app
         self.allowed_hosts = allowed_hosts
         self.allow_any_host = allow_any_host
         self.origin_ports = origin_ports
+        self.check_clients = check_clients          # T109: on whenever Workgang listens beyond loopback
+        self.allowed_clients = allowed_clients or []
 
     def problem(self, scope: Scope, headers: Headers) -> str | None:
+        if self.check_clients or self.allowed_clients:
+            client = scope.get("client")
+            if client and (why := lan.client_problem(str(client[0]), self.allowed_clients)):
+                return why
         host_header = headers.get("host", "")
         if host_header and not self.allow_any_host:
             hp = _host_port(host_header)
@@ -152,7 +161,9 @@ def guard_settings(engine: Engine, host: str = "", port: int = 0) -> dict[str, A
     allowed = {*LOOPBACK_NAMES, *(n for n in names if n != "*")}
     if host and host not in ("0.0.0.0", "::"):
         allowed.add(host.strip("[]").lower())
-    return {"allowed_hosts": allowed, "allow_any_host": "*" in names, "origin_ports": {port, VITE_DEV_PORT}}
+    return {"allowed_hosts": allowed, "allow_any_host": "*" in names, "origin_ports": {port, VITE_DEV_PORT},
+            "check_clients": not is_loopback(host.strip("[]") or "127.0.0.1"),
+            "allowed_clients": lan.parse_clients(engine.config.get("server.allowed_clients", []))}
 
 
 def make_webauth(engine: Engine) -> WebAuth:

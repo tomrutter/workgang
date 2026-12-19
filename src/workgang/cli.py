@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -75,6 +76,8 @@ def cmd_serve(args: argparse.Namespace) -> None:
     e.recover()
     host = args.host or e.config.get("server.host", "127.0.0.1")
     port = args.port or int(e.config.get("server.port", 8765))
+    if getattr(args, "lan", False):
+        host = _lan_host(args.host)
     e.config.data.setdefault("server", {})["port"] = port   # sessions' commands may not reach it (profiles)
     token = args.token or e.config.get("server.token", "")
     beyond = host not in ("127.0.0.1", "localhost", "::1")
@@ -100,6 +103,12 @@ def cmd_serve(args: argparse.Namespace) -> None:
     if host in ("0.0.0.0", "::") and not e.config.get("server.allowed_hosts"):
         print("Reaching it by a host name rather than an IP address (e.g. a Tailscale name)? "
               "Add the name to server.allowed_hosts.")
+    if getattr(args, "lan", False):
+        print("\nSame-WiFi mode: plain HTTP on your local network. Anyone on this network can read the traffic,\n"
+              "including a phone's sign-in cookie, so use it only on a network you trust (home), never on public\n"
+              "or shared WiFi. Only private addresses may connect (server.allowed_clients narrows that).\n"
+              "If your phone can't connect, allow Python through the firewall for private networks "
+              "(`workgang doctor` shows how).")
     for w in e.warnings:
         print(f"warning: {w}")
     if problem := e.auth_problem():
@@ -110,6 +119,27 @@ def cmd_serve(args: argparse.Namespace) -> None:
         print("Open this URL: it carries this run's control key. A page opened without it can look but not act.")
     uvicorn.run(create_app(e, token=token, host=host, port=port, control_key=key, webauth=webauth), host=host, port=port,
                 log_level="warning")
+
+
+def _lan_host(requested: str) -> str:
+    """The private address `serve --lan` binds to (T109): ``--host`` if given, else the default-route interface's.
+    Never 0.0.0.0, and never a public or loopback address."""
+    from . import lan
+
+    addr = (requested or lan.primary_address()).strip("[]")
+    if requested in ("0.0.0.0", "::"):
+        sys.exit("--lan binds to one address, not every interface: pass --host <your LAN address> or leave it out")
+    if not lan.is_private(addr):
+        others = ", ".join(lan.candidate_addresses()) or "none found"
+        hint = (" That is a Tailscale address: Tailscale access comes in a later release; until then use "
+                "`workgang serve --host 0.0.0.0`." if addr and ipaddress.ip_address(addr.split("%")[0]) in lan.CGNAT
+                else "")
+        sys.exit(f"--lan needs a private address (192.168.x.x, 10.x.x.x, 172.16-31.x.x or fd..::), not {addr or 'none'}."
+                 f"{hint} Private addresses on this machine: {others}. Pick one with --host.")
+    others = [a for a in lan.candidate_addresses() if a != addr]
+    if others and not requested:
+        print(f"Using {addr}. Other private addresses here: {', '.join(others)} (choose with --host).")
+    return addr
 
 
 def cmd_goal(args: argparse.Namespace) -> None:
@@ -699,7 +729,8 @@ def cmd_demo(args: argparse.Namespace) -> None:
     e.set_caps("unattended", max_tasks=10, max_usd=5.0)
     e.set_session_budget(1.5)
     print(f"Demo repo at {repo}")
-    cmd_serve(argparse.Namespace(repo=str(repo), host=args.host, port=args.port, token="", open=args.open, fake=True))
+    cmd_serve(argparse.Namespace(repo=str(repo), host=args.host, port=args.port, token="", open=args.open, fake=True,
+                                 lan=args.lan))
 
 
 def _demo_names() -> list[str]:
@@ -726,6 +757,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--token", default="")
     p.add_argument("--open", action="store_true", help="open the browser")
     p.add_argument("--fake", action="store_true", help="use the fake runner (no Claude)")
+    p.add_argument("--lan", action="store_true",
+                   help="same-WiFi mode: listen on this machine's private LAN address so a phone can pair (plain HTTP)")
     p = add("goal", cmd_goal, "create a goal (with a planning task)")
     p.add_argument("title")
     p.add_argument("--body", default="")
@@ -839,7 +872,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--dry-run", action="store_true", help="show exactly what would change; write nothing")
     p = add("mcp", cmd_mcp, "serve Workgang's tools to Claude Code over stdio (MCP)")
     p = sub.add_parser("demo", help="serve a throwaway demo repo using the fake runner")
-    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--host", default="")
+    p.add_argument("--lan", action="store_true", help="same-WiFi mode, to try Workgang from a phone")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--open", action="store_true")
     p.add_argument("--scenario", default="", choices=["", *_demo_names()], metavar="NAME",
