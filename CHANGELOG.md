@@ -5,6 +5,7 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 ## [Unreleased]
 
 ### Added
+- Operational metrics from the event log alone, with no separate counters: goal-to-completion time, time waiting for you, agent execution time, merge-queue wait, first-pass gate success rate, mean repair attempts, rework rate, cost per accepted task, integration failure rate and the share of tasks cancelled or abandoned. `workgang metrics [--json] [--goal G] [--since 7d]` prints them, and read-only `GET /api/metrics` (`?goal=`, `?since=`) returns the same JSON. See [Metrics](https://tomrutter.github.io/workgang/metrics/) for how each one is worked out.
 - The fake agent gains `fake: sh <command>` and `fake: complete` (finish now; a later run, such as gate feedback, continues with the next lines), so scripted demos can repair their own work.
 - Integration candidates are reproducible and say who is blamed and why (T94): cherry-picks keep the source commit's committer date, so the same tasks on the same main give the same candidate; the candidate records each task's validated, base and applied commits; a failure blames a task only when it fails alone, with the reason in its feedback, and a batch failure blames no one.
 - A consumer's briefing now shows each contract it builds on, as it is on main, with its producer.

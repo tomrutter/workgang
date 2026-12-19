@@ -338,6 +338,25 @@ def cmd_events(args: argparse.Namespace) -> None:
     print(render(records) if records else "No events yet.")
 
 
+def cmd_metrics(args: argparse.Namespace) -> None:
+    """Print the operational metrics derived from the event log (T46), or their JSON (--json)."""
+    from . import metrics
+    from .store import Store
+
+    repo = Path(args.repo).resolve()
+    db = repo / ".workgang" / "state.db"
+    if not db.exists():
+        sys.exit(f"error: no Workgang state in {repo} (run `workgang init` first)")
+    _check_schema(repo)
+    try:
+        since = metrics.parse_since(args.since or None)
+    except ValueError as e:
+        sys.exit(f"error: {e}")
+    store = Store(db)   # read side only; safe beside a running `workgang serve` (WAL)
+    m = metrics.metrics(store, goal=args.goal or None, since=since)
+    print(json.dumps(m, indent=2, default=str) if args.json else metrics.render(m))
+
+
 def cmd_respond(args: argparse.Namespace) -> None:
     e = _engine(args)
 
@@ -802,6 +821,10 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--include-prompts", action="store_true", help="with --json: keep prompt bodies (secrets still redacted)")
     p.add_argument("--all", action="store_true", help="include the session transcript (assistant text, tool calls)")
     p.add_argument("--limit", type=int, default=0, help="only the newest N events (default: all)")
+    p = add("metrics", cmd_metrics, "operational metrics derived from the event log")
+    p.add_argument("--json", action="store_true", help="print the metrics as JSON")
+    p.add_argument("--goal", default="", help="only this goal's tasks, e.g. G1")
+    p.add_argument("--since", default="", help="only events since then: 7d, 12h, 2026-12-01 or a Unix time")
     p = add("respond", cmd_respond, "respond to an inbox item with JSON")
     p.add_argument("item", type=int)
     p.add_argument("response", help='e.g. \'{"answers": {"q1": "yes"}}\' or \'{"verdict": "approve"}\'')
