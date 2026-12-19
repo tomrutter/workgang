@@ -195,3 +195,142 @@ def test_cli_inspect_and_purge_need_their_arguments(engine, repo, capsys):
     with pytest.raises(SystemExit) as ex:
         cli.main(["data", "purge", "--repo", str(repo), "--before", "yesterday"])
     assert ex.value.code == 2
+
+
+# ---- retention (T101) ----------------------------------------------------------------------------------------
+DAY = datacmd.DAY
+
+
+class Cfg(dict):
+    def get(self, key, default=None):
+        return super().get(key, default)
+
+
+def retention(**over):
+    base = {"retention.transcripts_days": 30, "retention.prompts_days": 90, "retention.events_days": 0,
+            "retention.evidence_days": 90, "retention.uploads_days": 90,
+            "backup.auto": "daily", "backup.keep": 10, "backup.keep_days": 7}
+    return Cfg({**base, **{k.replace("__", "."): v for k, v in over.items()}})
+
+
+def state(repo, task_id):
+    s = Store(repo / ".workgang" / "state.db")
+    try:
+        types = [e["type"] for e in s.events(task_id, limit=100000)]
+        um = [e for e in s.events(task_id, limit=100000) if e["type"] == "user_message"]
+        evidence = s.db.execute("SELECT COUNT(*) FROM evidence WHERE task_id=?", (task_id,)).fetchone()[0]
+        return {"assistant": "assistant" in types, "warning": "warning" in types,
+                "prompt": bool(um) and not isinstance(um[-1]["data"]["text"], dict),
+                "evidence": evidence, "events": len(types)}
+    finally:
+        s.db.close()
+
+
+def test_each_category_is_pruned_at_its_own_age_and_the_others_are_untouched(engine, repo):
+    t = finished_task(engine)
+    plant(engine, t.id)
+    now = time.time()
+    engine.store.db.execute(
+        "INSERT INTO evidence (task_id, check_id, check_version, kind, sha, status, created_at) "
+        "VALUES (?, 'tests', '1', 'command', 'abc', 'passed', ?)", (t.id, now))
+    (repo / ".workgang" / "evidence" / t.id).mkdir(parents=True, exist_ok=True)
+    (repo / ".workgang" / "evidence" / t.id / "tests.log").write_text("ok\n")
+    up = repo / ".workgang" / "uploads" / "shot.png"
+    up.parent.mkdir(parents=True, exist_ok=True)
+    up.write_bytes(b"png")
+    engine.store.db.close()
+    cfg = retention()
+    before = state(repo, t.id)
+    assert before["assistant"] and before["prompt"] and before["evidence"] == 1
+
+    out = datacmd.prune(repo, cfg, now=now + 10 * DAY)        # nothing is due yet
+    assert not any(out["deleted"].values()) and state(repo, t.id) == before
+
+    out = datacmd.prune(repo, cfg, now=now + 31 * DAY)        # transcripts only (30 days)
+    after = state(repo, t.id)
+    assert out["deleted"]["transcript_events"] >= 1 and not after["assistant"]
+    assert after["prompt"] and after["warning"] and after["evidence"] == 1 and up.exists()
+
+    # prompts, evidence and uploads at 90 days; other event metadata stays forever (events_days = 0)
+    out = datacmd.prune(repo, cfg, now=now + 89 * DAY)
+    assert up.exists() and state(repo, t.id)["prompt"] and state(repo, t.id)["evidence"] == 1
+    out = datacmd.prune(repo, cfg, now=now + 91 * DAY)
+    after = state(repo, t.id)
+    assert not after["prompt"] and after["evidence"] == 0 and not up.exists()
+    assert not (repo / ".workgang" / "evidence" / t.id).exists()
+    assert after["warning"] and out["deleted"].get("events") is None
+
+    out = datacmd.prune(repo, retention(retention__events_days=100), now=now + 101 * DAY)
+    assert out["deleted"]["events"] >= 1 and state(repo, t.id)["events"] == 0
+    s = Store(repo / ".workgang" / "state.db")
+    try:
+        assert s.task(t.id).status == Status.DONE                       # the task itself is never pruned
+        assert s.db.execute("SELECT COUNT(*) FROM events WHERE type='purge'").fetchone()[0] == 0
+    finally:
+        s.db.close()
+    assert git(repo, "status", "--porcelain") == ""                     # nor any committed file
+
+
+def test_retention_spares_open_tasks_and_zero_means_forever(engine, repo):
+    g = engine.create_goal("G", auto_plan=False)
+    p = engine.create_plan(g.id, "P", with_planner=False)
+    t = engine.create_task(p.id, "Asks", "build", "fake: ask Q?")
+    run(engine.wait_idle())
+    engine.store.emit("assistant", {"text": CANARY}, task_id=t.id)
+    done = finished_task(engine)
+    plant(engine, done.id)
+    engine.store.db.close()
+    datacmd.prune(repo, retention(), now=time.time() + 365 * DAY)
+    assert state(repo, t.id)["assistant"] and not state(repo, done.id)["assistant"]
+    zero = {f"retention__{k}": 0 for k in datacmd.RETENTION_KEYS.values()}
+    out = datacmd.prune(repo, retention(**zero), now=time.time() + 3650 * DAY)
+    assert out == {"cutoffs": {}, "deleted": {}} and state(repo, done.id)["warning"]
+
+
+def fake_backup(folder, name, created):
+    d = folder / name
+    d.mkdir(parents=True)
+    (d / "manifest.json").write_text(json.dumps({"reason": name.rsplit("-", 1)[-1], "created_at": created}))
+    return d
+
+
+def test_rotation_keeps_the_newest_ten_or_the_last_week_and_never_manual_backups(engine, repo):
+    folder = backup_dir_for(repo / ".workgang" / "state.db")
+    now = time.time()
+    autos = [fake_backup(folder, f"2026{i:04d}-auto", now - i * DAY) for i in range(14)]   # one a day
+    manual = fake_backup(folder, "20250101-manual", now - 400 * DAY)
+    pre = fake_backup(folder, "20250101-pre-purge", now - 400 * DAY)
+    assert datacmd.rotate_backups(repo, 10, 7, now) == 4
+    assert all(b.exists() for b in autos[:10]) and not any(b.exists() for b in autos[10:])
+    assert manual.exists() and pre.exists()
+    # the last week is kept even beyond `keep`
+    assert datacmd.rotate_backups(repo, 2, 7, now) == 2 and all(b.exists() for b in autos[:8])
+
+
+def test_engine_housekeeping_is_daily_backs_up_and_logs_retention(engine, repo):
+    finished_task(engine)
+    out = engine.housekeeping()
+    assert out and out["backup"].endswith("-auto") and "transcripts" in out["cutoffs"]
+    assert engine.housekeeping() is None                      # not again today
+    again = engine.housekeeping(force=True)
+    assert again is not None and "backup" not in again         # an automatic backup under a day old is enough
+    recs = engine.store.db.execute("SELECT data FROM events WHERE type='retention'").fetchall()
+    assert len(recs) == 2 and CANARY not in recs[0][0]
+    assert len(datacmd.auto_backups(repo)) == 1
+
+
+def test_backup_auto_off_and_the_prune_command(engine, repo, capsys):
+    (repo / ".workgang" / "config.toml").write_text(
+        (repo / ".workgang" / "config.toml").read_text() + '[backup]\nauto = "off"\n')
+    from workgang.config import Config
+    engine.config = Config.load(repo)
+    out = engine.housekeeping()
+    assert out is not None and "backup" not in out and datacmd.auto_backups(repo) == []
+    engine.store.db.close()
+    cli.main(["data", "prune", "--repo", str(repo)])
+    assert "pruned:" in capsys.readouterr().out
+    s = Store(repo / ".workgang" / "state.db")
+    try:
+        assert s.db.execute("SELECT COUNT(*) FROM events WHERE type='retention'").fetchone()[0] == 2
+    finally:
+        s.db.close()

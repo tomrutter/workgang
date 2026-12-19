@@ -1217,12 +1217,36 @@ class Engine:
                 pass
         return started
 
+    HOUSEKEEPING_EVERY = 86400.0
+
+    def housekeeping(self, *, force: bool = False, take_backup: bool = True) -> dict[str, Any] | None:
+        """T101: the automatic backup, backup rotation and [retention] pruning, at most once a day (``force``: now).
+        Runs only while nothing is running, so pruning's VACUUM never waits on a session. Logs one ``retention``
+        event with counts. Never raises: housekeeping must not stop the scheduler."""
+        from . import datacmd
+        now = time.time()
+        last = float(self.store.get_setting("housekeeping:last", 0) or 0)
+        if not force and now - last < self.HOUSEKEEPING_EVERY:
+            return None
+        if self.running or self.inflight:
+            return None
+        self.store.set_setting("housekeeping:last", now)
+        try:
+            out = datacmd.housekeeping(self.repo, self.config, now=now, take_backup=take_backup)
+        except Exception as e:  # noqa: BLE001 - a locked database or a full disk: try again tomorrow
+            log.exception("housekeeping failed")
+            self.store.emit("retention", {"error": str(e)}, reason="housekeeping")
+            return None
+        self.store.emit("retention", datacmd.summary(out), reason="housekeeping")
+        return out
+
     async def loop(self, interval: float = 2.0) -> None:
         while True:
             try:
                 await self.tick()
             except Exception:  # never let the scheduler die
                 log.exception("tick failed")
+            self.housekeeping()   # at `serve` start (the first idle tick) and then daily
             try:
                 await asyncio.wait_for(self.wake.wait(), timeout=interval)
             except asyncio.TimeoutError:
