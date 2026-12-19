@@ -4,6 +4,7 @@ import { live } from "../live";
 import type { Snapshot, Status, Task } from "../types";
 import { KindTag, ScopeChips, StatusMark, WhyNot, ago, money } from "../components/bits";
 import { ChecksBadge } from "../components/Acceptance";
+import { GateBadges, IntegrationPanel } from "../components/Gates";
 
 const LANES: { title: string; hint: string; statuses: Status[] }[] = [
   { title: "Needs you", hint: "Questions, reviews, permissions and errors", statuses: ["needs_input", "error", "waiting_external"] },
@@ -26,6 +27,7 @@ function Ticket({ t }: { t: Task }) {
       <div className="ticket-meta">
         {t.depends_on.length > 0 && <span>after {t.depends_on.join(", ")}</span>}
         <ChecksBadge s={t.acceptance_summary} />
+        <GateBadges gates={t.gates} />
         {t.fix_attempts > 0 && <span>fix attempt {t.fix_attempts}</span>}
         {(t.model || t.tier > 0) && <span title="model">{t.effective_model || t.model}{t.tier > 0 ? " ↑" : ""}</span>}
         {t.agent && <span>agent {t.agent}</span>}
@@ -91,6 +93,7 @@ export function Board({ snap }: { snap: Snapshot }) {
         </ul>
       </section>
 
+      {snap.integration && <IntegrationPanel enabled={snap.integration.enabled} failed={snap.integration.failed} queued={snap.integration.queued} />}
       {snap.running.length > 0 && <Broadcast count={snap.running.length} />}
       <div className="lanes">
         {lanes.map((l) => (

@@ -25,6 +25,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from . import auth, evidence, timeline
 from .config import redact
 from .engine import Engine
+from .integration import INTEGRATION_ID, VERIFIED
 from .models import InboxType, Mode, Status, normalise_sizing
 from .pty_bridge import PtySession, takeover_command
 
@@ -154,6 +155,230 @@ def guard_settings(engine: Engine, host: str = "", port: int = 0) -> dict[str, A
     return {"allowed_hosts": allowed, "allow_any_host": "*" in names, "origin_ports": {port, VITE_DEV_PORT}}
 
 
+# ---- the four kinds of evidence (T20; design .workgang/reviews/T18.md section 4) ----------------------------------
+# A task is done only after several independent things said yes. The UI shows each one apart rather than one "done":
+#   task        the task gate (rebase, scope, gate.commands, acceptance command checks) on the task's own SHA
+#   integration the integration gate (gate.integration_commands) on a candidate: main + one or more tasks (T19)
+#   review      the independent reviewer agent (gate.reviewer) on the task's diff
+#   human       a person's verdict on the task's human acceptance checks (T13/T16)
+# Each gate's ``state``: off (does not apply), none (not run yet), queued/held/running, passed, failed, skipped
+# (the integration stage was on but the task landed without a candidate: a docs-only change, say).
+_OP_RUNNING = {"QUEUED", "PREPARING", "REBASING", "VALIDATING", "MAIN_MOVED"}
+_OP_PASSED = {"AWAITING_CHECKS", "AWAITING_INTEGRATION", "ROLLBACK_POINT_CREATED", "LANDING", "LANDED", "PUSHING",
+              "PR_OPENING", "AWAITING_PR", "SYNCING_MAIN", "COMPLETED"}
+_OP_OPEN_INTEGRATION = {"QUEUED", "BUILDING", "VALIDATING", "MAIN_MOVED", "ROLLBACK_POINT_CREATED", "LANDING",
+                        "LANDED"}
+_CANDIDATE_FILES_MAX = 50
+
+
+def _integration_log_dir(engine: Engine, op_id: str) -> Path:
+    """``.workgang/evidence/integration/M<n>/`` (without creating it, unlike ``Integrator.log_dir``)."""
+    return engine.fdir / evidence.EVIDENCE_DIR / "integration" / op_id
+
+
+def _gate_failed_stage(engine: Engine, op: dict[str, Any]) -> str:
+    for ev in reversed(engine.store.merge_op_events(op["id"])):
+        if ev["type"] == "gate_failed":
+            return str(ev["data"].get("stage") or "")
+    return ""
+
+
+def _latest_task_op(ops: list[dict[str, Any]]) -> dict[str, Any] | None:
+    mine = [o for o in ops if o["kind"] not in ("rollback", "integration")]
+    return mine[-1] if mine else None
+
+
+def candidate_view(engine: Engine, op: dict[str, Any], *, full: bool = True) -> dict[str, Any]:
+    """One integration candidate (an integration merge op): its tasks, SHAs, kept branch and logs, and the command
+    that opens it in a scratch worktree. ``full`` adds what needs git or the file system."""
+    rel = f".workgang/{evidence.EVIDENCE_DIR}/integration/{op['id']}"
+    branch = op["candidate_branch"] or engine.git.integration_branch(op["id"])
+    view: dict[str, Any] = {
+        "id": op["id"], "state": op["state"], "error_class": op["error_class"] or "",
+        "created_at": op["created_at"], "finished_at": op["finished_at"],
+        "main": op["expected_old"] or op["base_sha"] or "", "candidate_sha": op["candidate_sha"] or "",
+        "branch": branch, "log_dir": rel,
+        "tasks": [{"task_id": r["task_id"], "position": r["position"], "status": r["status"],
+                   "validated_sha": r["validated_sha"], "tip_sha": r["tip_sha"]}
+                  for r in engine.store.op_tasks(op["id"])],
+    }
+    if not full:
+        return view
+    folder = _integration_log_dir(engine, op["id"])
+    files = sorted(p.name for p in folder.iterdir() if p.is_file()) if folder.is_dir() else []
+    failing: list[dict[str, Any]] = []
+    if "candidate.json" in files:
+        try:
+            failing = json.loads((folder / "candidate.json").read_text(encoding="utf-8")).get("failing") or []
+        except (OSError, ValueError):
+            failing = []
+    exists = bool(op["candidate_branch"]) and engine.git.ref_exists(f"refs/heads/{branch}")
+    view.update({
+        "branch_exists": exists, "files": files[:_CANDIDATE_FILES_MAX], "candidate_json": "candidate.json" in files,
+        "failing": failing, "error": (op["error"] or "")[-4000:],
+        "inspect": f"git worktree add --detach ../{op['id'].lower()}-inspect {branch}" if exists else "",
+    })
+    return view
+
+
+def _task_gate(engine: Engine, op: dict[str, Any] | None, link: dict[str, Any] | None, full: bool) -> dict[str, Any]:
+    if op is None:
+        return {"state": "none"}
+    st = op["state"]
+    view: dict[str, Any] = {"state": "none", "op_id": op["id"], "sha": op["validated_sha"] or "", "stage": "",
+                            "landed_sha": "", "evidence_applies": None}
+    reached_queue = int(op.get("integration_seq") or 0) > 0
+    if st in _OP_RUNNING:
+        view["state"] = "running"
+    elif st in _OP_PASSED:
+        view["state"] = "passed" if op["validated_sha"] else "none"
+    elif st == "ABORTED":
+        view["state"] = "passed" if reached_queue else "none"
+    else:   # FAILED_*: the task gate failed, unless the failure came from the integration stage after it passed
+        stage = _gate_failed_stage(engine, op)
+        if reached_queue or stage == "integration":
+            view["state"] = "passed"
+        else:
+            view.update(state="failed", stage=stage or str(op["error_class"] or "").lower())
+            if full:
+                view["error"] = (op["error"] or "")[-4000:]
+    if link is not None and link["status"] == "landed":   # landed inside a candidate, maybe as a cherry-pick
+        view["landed_sha"] = link["tip_sha"]
+        view["evidence_applies"] = bool(link["patch_id"]) and link["patch_id"] == link["task_patch_id"]
+    elif op["landed_sha"] or op["pr_merge_sha"]:
+        view["landed_sha"] = op["landed_sha"] or op["pr_merge_sha"]
+        view["evidence_applies"] = True if op["landed_sha"] == op["validated_sha"] else None
+    return view
+
+
+def _integration_gate(engine: Engine, task_id: str, op: dict[str, Any] | None, links: list[dict[str, Any]],
+                      full: bool) -> dict[str, Any]:
+    store = engine.store
+    enabled = engine.integrator.enabled()
+    int_ops = {lk["op_id"]: store.merge_op(lk["op_id"]) for lk in links}
+    failed = [o for o in dict.fromkeys(lk["op_id"] for lk in links)
+              if (x := int_ops.get(o)) is not None and x["finished_at"] and x["state"] != "COMPLETED"
+              and x["kind"] == "integration"]
+    view: dict[str, Any] = {"state": "none" if enabled else "off", "enabled": enabled, "op_id": "",
+                            "candidate_sha": "", "position": 0, "failed_candidates": failed}
+    if op is None:
+        return view
+    link = next((lk for lk in reversed(links) if lk["task_op_id"] == op["id"]), None)
+    iop = int_ops.get(link["op_id"]) if link else None
+    inline = [r for r in store.evidence(task_id) if r.get("stage") == "integration" and r["op_id"] == op["id"]]
+    st = op["state"]
+    if st == "AWAITING_INTEGRATION":
+        if iop is not None and not iop["finished_at"] and link is not None and link["status"] in ("included", "landed"):
+            view.update(state="running", op_id=iop["id"], candidate_sha=iop["candidate_sha"] or "",
+                        step=iop["state"])
+        elif op["held"]:
+            view.update(state="held")
+        else:
+            view.update(state="queued", position=engine.integrator.position(task_id),
+                        paused=engine.integrator.paused())
+    elif link is not None and link["status"] == "landed" and iop is not None:
+        view.update(state="passed", op_id=iop["id"], candidate_sha=iop["candidate_sha"] or "",
+                    batch_size=len(store.op_tasks(iop["id"])))
+    elif inline:   # pull request mode: the checks ran on main + the task before the push (T18 decision 5)
+        bad = [r for r in inline if r["status"] != evidence.PASSED]
+        view.update(state="failed" if bad else "passed", op_id=op["id"], candidate_sha=inline[-1]["sha"])
+    elif st.startswith("FAILED") and (link is not None and link["status"] == "failed"
+                                      or _gate_failed_stage(engine, op) == "integration"):
+        view.update(state="failed", op_id=link["op_id"] if link else op["id"],
+                    candidate_sha=(iop or {}).get("candidate_sha") or "")
+    elif st in _OP_PASSED and st != "AWAITING_CHECKS" and int(op.get("integration_seq") or 0) == 0 and enabled:
+        view["state"] = "skipped"
+    if full:
+        chosen = view["op_id"]
+        view["checks"] = [{"evidence_id": r["id"], "check_id": r["check_id"], "command": r["command"],
+                           "status": r["status"], "sha": r["sha"], "exit_code": r["exit_code"],
+                           "log_path": r["log_path"], "finished_at": r["finished_at"]}
+                          for r in store.evidence(task_id) if r.get("stage") == "integration" and chosen
+                          and r["op_id"] == chosen]
+        view["failed_candidates"] = [candidate_view(engine, int_ops[o]) for o in failed if int_ops.get(o)]
+    return view
+
+
+def _review_gate(engine: Engine, t: Any, full: bool, events: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    if not engine.reviewer_applies(t):
+        return {"state": "off"}
+    view: dict[str, Any] = {"state": "none"}
+    runs = [r for r in engine.store.runs(limit=50, task_id=t.id) if r.get("kind") == "reviewer"]
+    if runs:   # newest first
+        res = str(runs[0].get("result") or "")
+        view["state"] = {"running": "running", "review_approve": "passed",
+                         "review_changes": "failed"}.get(res, "failed" if res else "none")
+        view["at"] = runs[0].get("ended_at") or runs[0].get("started_at")
+        if res not in ("running", "review_approve", "review_changes"):
+            view["note"] = f"the reviewer session ended without a verdict ({res})"
+    if full:
+        done = [e for e in (events if events is not None else engine.store.events(t.id))
+                if e["type"] == "reviewer" and e["data"].get("state") == "done"]
+        if done:
+            view["comments"] = str(done[-1]["data"].get("comments") or "")[-4000:]
+    return view
+
+
+def _human_gate(report: dict[str, Any] | None) -> dict[str, Any]:
+    human = [c for c in (report or {}).get("checks", []) if c["kind"] == "human"]
+    if not human:
+        return {"state": "off"}
+    req = [c for c in human if c["required"]] or human
+    if any(c["outcome"] == "failed" for c in req):
+        state = "failed"
+    elif all(c["outcome"] in (evidence.PASSED, evidence.WAIVED) for c in req):
+        state = "passed"
+    else:
+        state = "pending"
+    return {"state": state, "total": len(human), "ok": sum(c["outcome"] in (evidence.PASSED, evidence.WAIVED)
+                                                           for c in human),
+            "waived": sum(c["outcome"] == evidence.WAIVED for c in human),
+            "awaiting_human": sum(c["state"] == "awaiting_human" for c in human),
+            "checks": [{"id": c["id"], "state": c["state"], "required": c["required"]} for c in human]}
+
+
+def task_gates(engine: Engine, t: Any, *, full: bool = False, report: dict[str, Any] | None = None,
+               ops: list[dict[str, Any]] | None = None, events: list[dict[str, Any]] | None = None
+               ) -> dict[str, Any]:
+    """The four kinds of evidence for task ``t`` (see above). ``full`` (the task page) adds error text, the
+    integration checks behind the verdict and each failed candidate with its branch and logs."""
+    ops = engine.store.merge_ops(t.id) if ops is None else ops
+    op = _latest_task_op(ops)
+    links = engine.store.task_op_links(t.id)
+    link = next((lk for lk in reversed(links) if op is not None and lk["task_op_id"] == op["id"]), None)
+    if report is None and any(c.get("kind") == "human" for c in (t.acceptance or [])):
+        report = evidence.task_report(engine, t)
+    return {"task": _task_gate(engine, op, link, full),
+            "integration": _integration_gate(engine, t.id, op, links, full),
+            "review": _review_gate(engine, t, full, events),
+            "human": _human_gate(report)}
+
+
+def integration_overview(engine: Engine) -> dict[str, Any]:
+    """The integration stage at a glance: settings, the queue, the open candidate and the failed candidates kept
+    for inspection (newest first)."""
+    integ = engine.integrator
+    ops = [o for o in engine.store.merge_ops(INTEGRATION_ID) if o["kind"] == "integration"]
+    open_op = next((o for o in ops if not o["finished_at"]), None)
+    failed = sorted((o for o in ops if o["finished_at"] and o["state"] != "COMPLETED"),
+                    key=lambda o: o["created_at"] or 0, reverse=True)
+    cfg = engine.config
+    days, keep = cfg.get("gate.integration_keep_days"), cfg.get("gate.integration_keep_failed")
+    return {
+        "enabled": integ.enabled(), "commands": integ.commands(), "batch_max": integ.batch_max(),
+        "on_batch_failure": str(cfg.get("gate.integration_on_batch_failure") or "split"),
+        "keep_days": 14 if days is None else days, "keep_failed": 10 if keep is None else keep,
+        "paused": integ.paused(), "verified_sha": str(engine.store.get_setting(VERIFIED) or ""),
+        "queue": [{"task_id": q["task_id"], "position": i, "validated_sha": q["validated_sha"] or "",
+                   "single_only": bool(q["single_only"])} for i, q in enumerate(integ.queue(), 1)],
+        "held": [q["task_id"] for q in engine.store.merge_ops(open_only=True)
+                 if q["state"] == "AWAITING_INTEGRATION" and q["held"]],
+        "open": candidate_view(engine, open_op, full=False) if open_op else None,
+        "failed": [candidate_view(engine, o) for o in failed],
+        "landed": len([o for o in ops if o["state"] == "COMPLETED"]),
+    }
+
+
 def create_app(engine: Engine, token: str = "", start_engine: bool = True, host: str = "",
                port: int = 0, control_key: str = "") -> Starlette:
     """``token`` guards every API call. ``control_key`` (T34; ``workgang serve`` makes a fresh one each run and
@@ -244,6 +469,27 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         # capabilities of each agent a task names ("" = the default backend), for take-over links outside the task page
         keys = {""} | {str(t.get("agent") or "") for t in snap.get("tasks", [])}
         snap["agent_capabilities"] = {k: caps_view(agent_caps(k)) for k in sorted(keys)}
+        # the four kinds of evidence (T20), for tasks that reached a gate or have a reviewer or human checks
+        by_task: dict[str, list[dict[str, Any]]] = {}
+        for op in engine.store.merge_ops():
+            by_task.setdefault(op["task_id"], []).append(op)
+        for d in snap.get("tasks", []):
+            t = engine.store.task(d["id"])
+            if t is None:
+                continue
+            ops = by_task.get(t.id, [])
+            if not (ops or engine.reviewer_applies(t) or any(c.get("kind") == "human" for c in t.acceptance or [])):
+                continue
+            try:
+                d["gates"] = task_gates(engine, t, ops=ops)
+            except Exception:  # noqa: BLE001 - one odd task must not break the board
+                log.exception("gates for %s", t.id)
+        snap["integration"] = {"enabled": engine.integrator.enabled(),
+                               "failed": sum(1 for o in by_task.get(INTEGRATION_ID, [])
+                                             if o["kind"] == "integration" and o["finished_at"]
+                                             and o["state"] != "COMPLETED"),
+                               "queued": len(engine.integrator.queue()) if engine.integrator.enabled() else 0,
+                               "paused": engine.integrator.paused() if engine.integrator.enabled() else False}
         return snap
 
     async def agents(_r: Request) -> Response:
@@ -263,7 +509,22 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         t = engine.store.task(r.path_params["id"])
         d["acceptance"] = evidence.task_report(engine, t) if t is not None else None
         d["capabilities"] = caps_view(agent_caps(t)) if t is not None else None
+        if t is not None:
+            d["gates"] = task_gates(engine, t, full=True, report=d["acceptance"], events=d["events"])
         return _json(d)
+
+    async def integration(_r: Request) -> Response:
+        return _json(integration_overview(engine))
+
+    async def integration_file(r: Request) -> Response:
+        """A file kept with an integration candidate: a check's log or ``candidate.json``."""
+        op_id, name = r.path_params["op"], r.path_params["name"]
+        op = engine.store.merge_op(op_id)
+        folder = _integration_log_dir(engine, op_id).resolve() if op and op["kind"] == "integration" else None
+        path = (folder / name).resolve() if folder else None
+        if path is None or path.parent != folder or not path.is_file():
+            return _err(KeyError(f"no file {name} for candidate {op_id}"), 404)
+        return PlainTextResponse(path.read_text(encoding="utf-8", errors="replace"))
 
     async def evidence_log(r: Request) -> Response:
         """The full log of one evidence row (T15 keeps it in the gitignored ``.workgang/evidence/``)."""
@@ -676,6 +937,8 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         Route("/api/tasks/{id}/comments", add_comment, methods=["POST"]),
         Route("/api/tasks/{id}/checks/{check}/waive", waive_check, methods=["POST"]),
         Route("/api/tasks/{id}/evidence/{eid:int}/log", evidence_log),
+        Route("/api/integration", integration),
+        Route("/api/integration/{op}/files/{name}", integration_file),
         Route("/api/tasks/{id}/message", send_message, methods=["POST"]),
         Route("/api/broadcast", broadcast, methods=["POST"]),
         Route("/api/notes", notes),

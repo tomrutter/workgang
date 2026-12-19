@@ -5,6 +5,7 @@ import type { Capabilities, Comment, Task, TaskDetail, TaskEvent, TimelineEvent 
 import { KindTag, ScopeChips, StatusMark, TaskLink, WhyNot, ago, go, money } from "../components/bits";
 import { Markdown } from "../components/Markdown";
 import { AcceptancePanel } from "../components/Acceptance";
+import { GatesPanel } from "../components/Gates";
 import { Terminal } from "../components/Terminal";
 import { CapabilityStrip, agentLabel, missingWhy } from "../components/Capabilities";
 import { Item } from "./Inbox";
@@ -89,6 +90,8 @@ export function TaskView({ id, tab }: { id: string; tab?: string }) {
       </header>
 
       {openItems.map((it) => <Item key={it.id} it={it} onDone={load} />)}
+
+      <GatesPanel taskId={id} gates={d.gates} />
 
       {d.acceptance && <AcceptancePanel taskId={id} report={d.acceptance} onChanged={() => { load(); live.scheduleRefresh(0); }} />}
 

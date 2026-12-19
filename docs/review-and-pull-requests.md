@@ -1,5 +1,45 @@
 # Reviewer and pull requests
 
+## Four kinds of evidence
+
+A task reaching `done` means it landed on main. Before it lands, up to four separate things have to say yes, and
+Workgang keeps them apart rather than folding them into one verdict:
+
+| Evidence | What says yes | Runs on | Turn it on |
+|---|---|---|---|
+| **Task gate** | rebase, write scope, `gate.commands` (and scoped groups), required acceptance `command` checks | the task's own commit, rebased onto main, in its worktree | always on |
+| **Integration gate** | `gate.integration_commands` | a *candidate*: the current main plus this task (and possibly others queued with it) | [list integration commands](#integration-checks-before-main-moves) |
+| **Reviewer** | a separate, read-only agent session approves the diff | the task's diff, before the task gate | [`gate.reviewer`](#a-reviewer-before-the-merge-gate) |
+| **Human acceptance** | a person passes (or waives) each required `human` acceptance check | the task (a verdict counts for the check's version, not one commit) | [`human` checks](concepts.md#evidence-before-merge-human-checks-and-waivers) in the task |
+
+Each answers a different question. The task gate says the change works on its own. The integration gate says it
+still works combined with whatever else is landing. The reviewer is a second opinion on the change itself. Human
+acceptance is your call on what no command can check. A task can pass its own gate and still fail integration
+(another change it meets on main), and a reviewer's approval never stands in for a failing check.
+
+The board shows a small badge per evidence that applies to a task (`task ✓`, `integration …`, `review ✗`,
+`human ·`, where `·` means not run yet), and the task page has an **Evidence** panel with one card for each:
+
+- **Task gate**: passed or failed, the commit it checked and, if the task landed inside a batch as a
+  cherry-pick, the commit it landed as (and whether the patch is the same, so the evidence still applies), or the
+  stage it failed at (`rebase`, `scope`, `gate`, `acceptance`, ...).
+- **Integration gate**: off, not run yet, queued (with the position), held, running, passed or failed, the
+  candidate (`M<n>`) and its SHA, and each integration command with a link to its log. *Skipped* means the stage
+  was on but the task landed without a candidate (a docs-only change).
+- **Reviewer**: off, running, approved or asked for changes, with the reviewer's comments.
+- **Human acceptance**: each human check and whether it is passed, waived or waiting for you. The full acceptance
+  panel below it has every check's evidence and the waive button.
+
+Failed integration candidates that included the task are listed under the cards, and the board's
+**Integration gate** line opens the project-wide list: each candidate's tasks and their outcome, the failing
+commands, the kept branch `workgang/int/M<n>`, links to its logs and `candidate.json`, and a command that checks
+the branch out in a scratch worktree (`git worktree add --detach ../m12-inspect workgang/int/M12`).
+
+The same data is in the API: `GET /api/tasks/<id>` returns `gates` (`task`, `integration`, `review`, `human`, each
+with a `state`), `/api/state` adds a short `gates` to each task that reached a gate and an `integration` summary,
+`GET /api/integration` lists the queue and the failed candidates, and
+`GET /api/integration/<M-id>/files/<name>` serves a kept log or `candidate.json`.
+
 ## A reviewer before the merge gate
 
 Turn on a read-only reviewer, and every finished build task is read by a separate session before the gate
@@ -71,8 +111,10 @@ When the checks fail:
 
 Failed candidates keep their branch and their logs (`.workgang/evidence/integration/M<n>/`, with
 `candidate.json`) for `integration_keep_days`, but the newest `integration_keep_failed` failures and any whose
-tasks are not finished are always kept. To look at one, run `git switch --detach workgang/int/M12` in a scratch
-worktree. `workgang integration prune` applies the rules now; `--all` deletes every finished candidate's branch
+tasks are not finished are always kept. To look at one, open it in a scratch worktree (`git worktree add --detach
+../m12-inspect workgang/int/M12`, or `git switch --detach workgang/int/M12` in a worktree you already have); the
+UI lists the failed candidates with that command and links to their logs (see
+[Four kinds of evidence](#four-kinds-of-evidence)). `workgang integration prune` applies the rules now; `--all` deletes every finished candidate's branch
 and logs. Integration runs survive a restart like merges do: Workgang rebuilds the candidate in the recorded
 order, re-runs the checks, or records a landing that already happened.
 
