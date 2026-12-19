@@ -17,6 +17,8 @@ directives (ask, review, permission) end the run; the next run (resume) continue
     fake: mail out.txt         # write the messages received so far to out.txt
     fake: reviewer changes Add a test for x   # what a reviewer session says, in order (default approve)
     fake: tool WebFetch {"url": "https://example.com"}   # any tool call, checked through the host first
+    fake: sh git rebase main   # run a shell command in the worktree (as an agent's Bash would; no permission check)
+    fake: complete             # commit and call complete_task now; the next run (e.g. gate feedback) goes on below
 
 Each run records the model and effort it was given in ``runner.calls``. ``FakeBackend(capabilities=...)`` (or an
 ``[agents.<name>]`` profile with ``type = "fake"`` and a ``capabilities`` table) declares less than the full set, and
@@ -260,6 +262,17 @@ class FakeBackend(LegacyRunner):
             elif verb == "sleep":
                 await asyncio.sleep(float(rest or 0.1))
             elif verb == "noop":
+                return
+            elif verb == "sh":
+                r = subprocess.run(rest, shell=True, cwd=str(cwd), capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace", check=False)
+                s.emit(TOOL_REQUESTED, id="", tool="Bash", native="Bash", category="exec",
+                       summary=f"Bash({rest}) -> {r.returncode}"[:300], input={}, decision="allowed")
+            elif verb == "complete":
+                _git(cwd, "add", "-A")
+                _git(cwd, "commit", "-m", f"fake work for {t.id}")
+                host.signal("complete", {"summary": rest or f"Fake outcome of {t.id}"})
+                s.complete(rest or f"Fake outcome of {t.id}")
                 return
             elif verb == "note":
                 kind, _, text = rest.partition(" ")

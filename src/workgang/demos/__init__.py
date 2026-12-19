@@ -31,14 +31,15 @@ class Scenario:
     build: Callable[[Engine], None]
     max_tasks: int = 10
     config: str = ""   # extra TOML appended to .workgang/config.toml
+    gate: str = ""     # extra keys for its [gate] table; "{gate}" stands for the project's test command (a TOML string)
 
 
 SCENARIOS: dict[str, Scenario] = {}
 
 
-def scenario(name: str, title: str, summary: str, max_tasks: int = 10, config: str = ""):
+def scenario(name: str, title: str, summary: str, max_tasks: int = 10, config: str = "", gate: str = ""):
     def register(fn: Callable[[Engine], None]) -> Callable[[Engine], None]:
-        SCENARIOS[name] = Scenario(name, title, summary, fn, max_tasks, config)
+        SCENARIOS[name] = Scenario(name, title, summary, fn, max_tasks, config, gate)
         return fn
     return register
 
@@ -76,7 +77,8 @@ def seed(root: Path, name: str, *, project: str = "inventory", remote: bool = Tr
         f'schema = {SCHEMA_VERSION}\n'
         f'[git]\nworktree_root = "{(root / "wt").as_posix()}"\nland = "{land}"\n'
         f'[gate]\ncommands = ["{gate}"]\n'
-        '[claude]\nrunner = "fake"\n' + ('[pr]\npoll_s = 1\n' if land == "pr" else "") + sc.config,
+        + (sc.gate.replace("{gate}", f'"{gate}"').replace("{python}", python) + "\n" if sc.gate else "")
+        + '[claude]\nrunner = "fake"\n' + ('[pr]\npoll_s = 1\n' if land == "pr" else "") + sc.config,
         encoding="utf-8", newline="\n")
     e = Engine(repo)
     try:

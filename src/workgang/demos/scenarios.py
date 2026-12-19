@@ -165,3 +165,78 @@ def contracts(e: Engine) -> None:
         scope=["inventory/summary.py", "tests/test_summary.py"], consumes=["inventory/movement.py"],
         acceptance=tests_check())
     assert prod.id == "T1"
+
+
+REPORT_TOTAL = "def total_quantity(store): return sum(i.quantity for i in store.all())"
+REPORT_BOTH = ("low_stock = lambda store, below=5: [i for i in store.all() if i.quantity < below]; "
+               "total_quantity = lambda store: sum(i.quantity for i in store.all())")
+REPORT_TOTAL_TEST = ('def test_total(tmp_path): from inventory import Item, Store; '
+                     'from inventory.report import total_quantity; s = Store(tmp_path / "i.json"); '
+                     's.add(Item("A1", "a", 2)); s.add(Item("B2", "b", 3)); assert total_quantity(s) == 5')
+
+
+@scenario("conflict", "Demonstration 3a: two tasks that edit the same file",
+          "Two build tasks both create `inventory/report.py`, in parallel (scope overlap allowed for the demo). "
+          "The first lands; the second's rebase conflicts, so it goes back to its session with the conflict, is "
+          "fixed and lands. Main never holds a half-applied change.",
+          max_tasks=4, config="[limits]\nmax_parallel = 2\n[scope]\navoid_overlap = false\n")
+def conflict(e: Engine) -> None:
+    g = e.create_goal("Stock reports", "Two report functions in one module.", auto_plan=False)
+    p = e.create_plan(g.id, "Reports", "Both tasks write inventory/report.py.", with_planner=False,
+                      scope=["inventory/**", "tests/**"])
+    e.create_task(p.id, "Add a low-stock report", "build",
+                  "Add `low_stock(store, below=5)` to `inventory/report.py`, with a test.\n\n"
+                  f"fake: write inventory/report.py {LOW_STOCK}\n"
+                  f"fake: write tests/test_report_low.py {LOW_STOCK_TEST}\n"
+                  "fake: commit Add a low-stock report",
+                  scope=["inventory/report.py", "tests/test_report_low.py"], acceptance=tests_check())
+    e.create_task(p.id, "Add a total-quantity report", "build",
+                  "Add `total_quantity(store)` to `inventory/report.py`, with a test.\n\n"
+                  "fake: sleep 6\n"
+                  f"fake: write inventory/report.py {REPORT_TOTAL}\n"
+                  f"fake: write tests/test_report_total.py {REPORT_TOTAL_TEST}\n"
+                  "fake: commit Add a total-quantity report\n"
+                  "fake: complete\n"
+                  # what a session does with the gate's conflict report: rebase, keep both functions, commit
+                  "fake: sh git rebase -X ours main\n"
+                  f"fake: write inventory/report.py {REPORT_BOTH}\n"
+                  "fake: commit Keep both reports in inventory/report.py",
+                  scope=["inventory/report.py", "tests/test_report_total.py"], acceptance=tests_check())
+
+
+def _named_report(letter: str) -> tuple[str, str]:
+    code = 'NAME = "daily"; run = lambda store: len(store.all())'
+    test = ('def test_report_names_are_unique(): import importlib, pkgutil, inventory; '
+            'names = [getattr(importlib.import_module(f"inventory.{m.name}"), "NAME", None) '
+            'for m in pkgutil.iter_modules(inventory.__path__)]; names = [n for n in names if n]; '
+            'assert len(names) == len(set(names)), names')
+    return code, test
+
+
+@scenario("semantic", "Demonstration 3b: two tasks that only fail together",
+          "Two reports each register under the name `daily`. Each passes its own gate; together they fail the "
+          "project's uniqueness test. The integration gate stops the batch: main is unchanged, the candidate branch "
+          "and logs are kept with each task's commits recorded, and the inbox blames no one until a person splits "
+          "the batch and the evidence shows which task fails on its own.",
+          max_tasks=5, config="[limits]\nmax_parallel = 3\n",
+          gate="integration_commands = ['\"{python}\" -c \"import time; time.sleep(8)\"', {gate}]\n"
+               "integration_batch_max = 2\n"
+               'integration_on_batch_failure = "ask"')
+def semantic(e: Engine) -> None:
+    g = e.create_goal("Named reports", "Reports that register under a name.", auto_plan=False)
+    p = e.create_plan(g.id, "Reports", "A warm-up task, then two named reports.", with_planner=False,
+                      scope=["inventory/**", "tests/**"])
+    e.create_task(p.id, "Search items by name", "build", INDEPENDENT[1][2] + "\n\n" +
+                  _feature("search", INDEPENDENT[1][3], INDEPENDENT[1][4], 0),
+                  scope=["inventory/search.py", "tests/test_search.py"], acceptance=tests_check())
+    for letter, title in (("a", "Daily stock count"), ("b", "Daily movements report")):
+        code, test = _named_report(letter)
+        e.create_task(p.id, title, "build",
+                      f"Add `inventory/report_{letter}.py`, a report registered under the name `daily`, and a test "
+                      "that report names are unique.\n\n"
+                      "fake: sleep 1\n"
+                      f"fake: write inventory/report_{letter}.py {code}\n"
+                      f"fake: write tests/test_report_{letter}.py {test}\n"
+                      f"fake: commit Add report {letter}",
+                      scope=[f"inventory/report_{letter}.py", f"tests/test_report_{letter}.py"],
+                      acceptance=tests_check())
