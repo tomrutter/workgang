@@ -439,3 +439,59 @@ def test_takeover_terminal_resumes_only_with_the_takeover_capability(engine, mon
     codex_argv, full_argv = started
     assert "--resume" not in codex_argv and not any("sess-" in a for a in codex_argv)   # a plain shell
     assert full_argv[-2:] == ["--resume", "sess-full"]
+
+
+# ---- task gate, integration gate, reviewer and human acceptance shown apart (T20) -------------------------------
+def test_gates_and_failed_candidates_are_shown_separately(engine, repo, tmp_path):
+    from conftest import run
+    from test_integration_gate import A, B, not_both, queued_together
+    from test_merge_ops import plan_of
+    not_both(engine, tmp_path)
+    engine.config.data["gate"]["integration_batch_max"] = 2
+    p = plan_of(engine)
+    a = engine.create_task(p.id, "A", "build", A)
+    b = engine.create_task(p.id, "B", "build", B)
+    run(queued_together(engine, a.id, b.id))
+    with TestClient(create_app(engine, start_engine=False, control_key=""), base_url=LOCAL) as c:
+        ga = c.get(f"/api/tasks/{a.id}").json()["gates"]
+        assert ga["task"]["state"] == "passed" and ga["task"]["sha"]
+        assert ga["integration"]["state"] == "passed" and ga["integration"]["op_id"]
+        assert ga["integration"]["checks"] and ga["integration"]["checks"][0]["status"] == "passed"
+        assert ga["review"]["state"] == "off" and ga["human"]["state"] == "off"
+        # the batch both were in failed: kept, listed on both task pages with its branch, logs and command
+        (cand,) = [x for x in ga["integration"]["failed_candidates"]]
+        assert cand["branch"] == f"workgang/int/{cand['id']}" and cand["branch_exists"]
+        assert cand["candidate_json"] and cand["failing"] and cand["inspect"].endswith(cand["branch"])
+        assert [x["task_id"] for x in cand["tasks"]] == [a.id, b.id]
+        gb = c.get(f"/api/tasks/{b.id}").json()["gates"]
+        assert gb["task"]["state"] == "passed"        # its own gate passed; the integration gate failed
+        assert gb["integration"]["state"] == "failed"
+        assert cand["id"] in [x["id"] for x in gb["integration"]["failed_candidates"]]
+        log_name = next(f for f in cand["files"] if f.endswith(".log"))
+        r = c.get(f"/api/integration/{cand['id']}/files/{log_name}")
+        assert r.status_code == 200
+        assert c.get(f"/api/integration/{cand['id']}/files/nope.log").status_code == 404
+        assert "integration_commands" not in c.get(f"/api/integration/{cand['id']}/files/..%2F..%2F..%2Fconfig.toml").text
+        assert c.get(f"/api/integration/{a.id}/files/candidate.json").status_code == 404
+        overview = c.get("/api/integration").json()
+        assert overview["enabled"] and overview["batch_max"] == 2
+        assert cand["id"] in [x["id"] for x in overview["failed"]]
+        snap = c.get("/api/state").json()
+        tasks = {x["id"]: x for x in snap["tasks"]}
+        assert tasks[a.id]["gates"]["integration"]["state"] == "passed"
+        assert tasks[b.id]["gates"]["integration"]["failed_candidates"]
+        assert "checks" not in tasks[a.id]["gates"]["integration"]    # the board gets the short form
+        assert snap["integration"]["enabled"] and snap["integration"]["failed"] >= 1
+
+
+def test_gates_off_without_integration_and_human_gate_from_checks(engine):
+    t, plain = _checked_task(engine)
+    with TestClient(create_app(engine, start_engine=False), base_url=LOCAL) as c:
+        g = c.get(f"/api/tasks/{t.id}").json()["gates"]
+        assert g["task"]["state"] == "passed" and g["integration"]["state"] == "off"
+        assert g["human"]["state"] == "pending" and g["human"]["awaiting_human"] == 1
+        c.post(f"/api/tasks/{t.id}/checks/looks/waive", json={"reason": "fine", "by": "Tom"})
+        g = c.get(f"/api/tasks/{t.id}").json()["gates"]
+        assert g["human"]["state"] == "passed" and g["human"]["waived"] == 1
+        assert c.get("/api/integration").json()["enabled"] is False
+        assert "gates" not in {x["id"]: x for x in c.get("/api/state").json()["tasks"]}[plain.id]

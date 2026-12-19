@@ -1,6 +1,6 @@
 # Concepts
 
-Workgang runs Claude Code sessions as a workflow you can review: plans persist as files in your repository ([goals, plans and tasks](#goals-plans-and-tasks)), each task runs in its own worktree under a per-kind allowlist and an optional [write scope](write-scopes.md), decisions that need you wait in the inbox, and work reaches main only through [the merge gate](#the-merge-gate). Verification today means your gate commands pass. Sessions are not sandboxed; what is and isn't built yet is tracked in [Production readiness](production-readiness.md).
+Workgang runs Claude Code sessions as a workflow you can review: plans persist as files in your repository ([goals, plans and tasks](#goals-plans-and-tasks)), each task runs in its own worktree under a per-kind allowlist and an optional [write scope](write-scopes.md), decisions that need you wait in the inbox, and work reaches main only through [the merge gate](#the-merge-gate). Verification means your gate commands pass, and optionally integration checks on the combined change, a reviewer agent and your own verdict on human checks, each shown separately ([four kinds of evidence](#four-kinds-of-evidence)). Sessions are not sandboxed; what is and isn't built yet is tracked in [Production readiness](production-readiness.md).
 
 ## Goals, plans and tasks
 
@@ -148,6 +148,10 @@ When a build task finishes: commit leftovers → rebase onto main → run `gate.
 If the rebase conflicts or the checks fail, the same session resumes with the output and fixes it, up to `gate.max_fix_attempts` times. After that the task goes to `error`, and its worktree is kept so you can diagnose it. Every merge can be rolled back from the GUI to its `workgang/pre-<task>` tag.
 
 Optionally, a read-only reviewer session reads the change first, and with `git.land = "pr"` the last step opens a pull request instead of fast-forwarding main. See [Reviewer and pull requests](review-and-pull-requests.md).
+
+### Four kinds of evidence
+
+"Done" means landed, and landing can need four independent verdicts, which Workgang records and shows separately: the **task gate** (the steps above, on the task's own commit), the optional **integration gate** (`gate.integration_commands` on a candidate made of main plus the task, and possibly other queued tasks, checked before main moves), the optional **reviewer** (a read-only agent reading the diff), and **human acceptance** (a person's verdict on the task's `human` acceptance checks). Passing one never stands in for another: a task can pass its own gate and fail integration because of a change it meets on main. The board shows one badge per verdict that applies, and the task page an Evidence panel with the commit each one checked, its logs and any failed integration candidates (kept branch, logs, and the command to inspect it). See [Four kinds of evidence](review-and-pull-requests.md#four-kinds-of-evidence).
 
 ### Rollback
 

@@ -46,6 +46,8 @@ export interface Task {
   acceptance_warnings?: string[];
   /** Board badge (T17): present in the snapshot for tasks with acceptance checks. */
   acceptance_summary?: AcceptanceSummary | null;
+  /** The four kinds of evidence (T20), short form; present once a task reached a gate or has a reviewer or human checks. */
+  gates?: Gates;
 }
 
 /** One acceptance check as written in the task spec (T13/T14). */
@@ -120,7 +122,8 @@ export interface Snapshot {
   inbox_count: number;
   handoff_context_tokens: number;
   scoped_gates: ScopedGate[];
-  agent_capabilities?: Record<string, Capabilities | null>;   // by task agent ("" = the default backend; T42)
+  agent_capabilities?: Record<string, Capabilities | null>;
+  integration?: { enabled: boolean; failed: number; queued: number; paused: boolean };   // T20   // by task agent ("" = the default backend; T42)
   caps: { mode: string; max_tasks: number; max_usd: number; used_tasks: number; used_usd: number; reached: string | null } | null;
   config: { gate: string[]; auth: string; auth_label: string; tracks_cost: boolean; daily_budget_usd: number; runner: string;
     land: "merge" | "pr"; reviewer: boolean; agents: string[]; tiers: string[]; notify: boolean };
@@ -213,6 +216,55 @@ export interface TaskDetail {
   schedule_reason?: ScheduleReason | null;
   acceptance?: AcceptanceReport | null;
   capabilities?: Capabilities | null;   // the task's agent backend (T42); null when the agent is unknown
+  gates?: Gates;                        // full form (T20)
+}
+
+/** A gate's verdict (T20). off: does not apply; none: not run yet; skipped: the stage was on but the task landed
+ * without a candidate (a docs-only change, say). */
+export type GateState = "off" | "none" | "queued" | "held" | "running" | "passed" | "failed" | "pending" | "skipped";
+
+export interface TaskGate {
+  state: GateState; op_id?: string; sha?: string; stage?: string; landed_sha?: string;
+  evidence_applies?: boolean | null; error?: string;
+}
+
+export interface IntegrationCheck {
+  evidence_id: number; check_id: string; command: string; status: string; sha: string; exit_code: number | null;
+  log_path: string; finished_at: number | null;
+}
+
+/** A failed integration candidate kept for inspection (T19 `workgang/int/M<n>` plus its logs). */
+export interface Candidate {
+  id: string; state: string; error_class: string; created_at: number; finished_at: number | null;
+  main: string; candidate_sha: string; branch: string; log_dir: string;
+  tasks: { task_id: string; position: number; status: string; validated_sha: string; tip_sha: string }[];
+  branch_exists?: boolean; files?: string[]; candidate_json?: boolean; error?: string; inspect?: string;
+  failing?: { check_id: string; command: string; status: string; log_path: string }[];
+}
+
+export interface IntegrationGate {
+  state: GateState; enabled: boolean; op_id: string; candidate_sha: string; position: number; paused?: boolean;
+  step?: string; batch_size?: number;
+  /** Ids in the board's short form; full candidates on the task page. */
+  failed_candidates: (string | Candidate)[];
+  checks?: IntegrationCheck[];
+}
+
+export interface ReviewGate { state: GateState; at?: number; note?: string; comments?: string }
+
+export interface HumanGate {
+  state: GateState; total?: number; ok?: number; waived?: number; awaiting_human?: number;
+  checks?: { id: string; state: string; required: boolean }[];
+}
+
+export interface Gates { task: TaskGate; integration: IntegrationGate; review: ReviewGate; human: HumanGate }
+
+/** GET /api/integration (T20). */
+export interface IntegrationOverview {
+  enabled: boolean; commands: string[]; batch_max: number; on_batch_failure: string; keep_days: number;
+  keep_failed: number; paused: boolean; verified_sha: string;
+  queue: { task_id: string; position: number; validated_sha: string; single_only: boolean }[];
+  held: string[]; open: Candidate | null; failed: Candidate[]; landed: number;
 }
 
 /** A feature a backend lacks or only partly has, with what Workgang does instead (T42). */
