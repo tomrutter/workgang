@@ -31,7 +31,7 @@ from ..gitops import Git
 from ..models import EFFORTS
 from .host import LegacyRunner
 from .protocol import (USER_QUESTION, Capabilities, Host, SessionRef, SessionSpec, StreamSession, Summary,
-                       unsupported)
+                       classify_failure, retry_after, unsupported)
 
 BRIEFING = ".workgang-briefing.md"
 MARK = "WORKGANG-RESULT:"
@@ -301,7 +301,7 @@ class CliBackend(LegacyRunner):
                 verdict, comments = parsed["review"]
                 host.signal("verdict", {"verdict": verdict, "comments": comments})
             elif proc.returncode != 0:
-                s.fail("backend_error", f"exit code {proc.returncode}: {text[-1500:]}")
+                _fail_exit(s, proc.returncode, text)
             return
         verb = parsed["result"]
         if verb == "done":
@@ -317,9 +317,17 @@ class CliBackend(LegacyRunner):
         elif verb == "review":
             host.signal("review", {"path": parsed["arg"], "summary": parsed["summary"]})
         elif proc.returncode != 0:
-            s.fail("backend_error", f"exit code {proc.returncode}: {text[-1500:]}")
+            _fail_exit(s, proc.returncode, text)
         else:
             s.fail("no_signal", f"the agent ended without a `{MARK}` line. Its last output:\n{text[-1500:]}")
+
+
+def _fail_exit(s: StreamSession, code: int, text: str) -> None:
+    """A non-zero exit, classified from the agent's last output (T10): a sign-in, rate-limit, network or unknown-session
+    failure gets its own code, anything else is ``backend_error``."""
+    tail = text[-1500:]
+    kind = classify_failure(tail) or "backend_error"
+    s.fail(kind, f"exit code {code}: {tail}", retry_at=retry_after(tail) if kind == "rate_limited" else None)
 
 
 CliRunner = CliBackend

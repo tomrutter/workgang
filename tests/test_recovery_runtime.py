@@ -1,6 +1,7 @@
 """Recovery at run time (T9; review section 5.4, part one): the process killed while an agent session runs, a
 worktree missing or deleted by hand, a stale or unknown agent session id on resume, and the user's cancel at each
-lifecycle stage (ready, running, needs_input, merging, pr_open).
+lifecycle stage (ready, running, needs_input, merging, pr_open). Part two (T10), at the end: SQLite busy, locked or
+full, an expired sign-in and usage limits, the network during a session and during `gh` calls, and a full disk.
 
 Each scenario checks the final task state, the git refs (main, the task branch, rollback tags, the remote branch), what
 became of the worktree, the inbox and the event history (only legal transitions, plus the events that explain what
@@ -14,15 +15,24 @@ instance goes to the new engine, standing for an agent whose transcripts survive
 same on Windows and macOS."""
 import asyncio
 import copy
+import errno
+import json
 import shutil
+import sqlite3
+import subprocess
+import threading
+import time
+from types import SimpleNamespace
 
 import pytest
 from conftest import git, run
 
-from workgang import faults
+from workgang import faults, merge, specs
+from workgang import github as ghmod
+from workgang import store as storemod
 from workgang.engine import Engine
 from workgang.faults import SimulatedCrash
-from workgang.github import PrStatus
+from workgang.github import GitHubNetworkError, PrStatus
 from workgang.gitops import _rm_readonly
 from workgang.models import TRANSITIONS, InboxType, Mode, Status
 from workgang.runner.fake import FakeRunner
@@ -269,7 +279,7 @@ def test_unknown_session_on_resume_starts_a_fresh_session(engine, repo):
     assert "Feature" in fresh_call["message"] and "The user answered" in fresh_call["message"]
     assert len(fresh_call["message"]) > len(stale_call["message"])
     assert e.store.task(t.id).status == Status.DONE and e.store.task(t.id).error == ""
-    assert events(e, t.id, "session", event="failed", code="backend_error")   # the refusal is in the history
+    assert events(e, t.id, "session", event="failed", code="session_not_found")   # the refusal is in the history
     assert_landed(e, repo, t.id, "src/b.txt")
 
 
@@ -497,3 +507,397 @@ def test_cancel_or_reject_with_the_pull_request_open(engine, repo, tmp_path, act
     assert_disposed(engine, repo, t.id)
     run(engine.poll_prs(force=True))                  # a later poll leaves the task alone
     assert engine.store.task(t.id).status == final
+
+
+# ==== T10: SQLite busy or full, sign-in and usage limits, the network, a full disk ================================
+# Review section 5.4, part two. The faults are injected: a second SQLite connection holding the write lock (a real
+# SQLITE_BUSY), store methods that raise "database or disk is full", spec writes that raise ENOSPC, a fake `gh` whose
+# calls fail like an unreachable GitHub, and fake sessions that fail with structured codes. No real network.
+
+
+@pytest.fixture
+def quick_busy(engine, monkeypatch):
+    """Short busy waits: 20 ms of SQLite's own timeout, then three quick retries."""
+    monkeypatch.setattr(storemod, "BUSY_RETRY_DELAYS", (0.02, 0.05, 0.1))
+    engine.store.db.execute("PRAGMA busy_timeout = 20")
+    return engine
+
+
+def write_lock(engine):
+    """Another process's connection holding the database's write lock until ``.execute("ROLLBACK")``."""
+    other = sqlite3.connect(engine.store.path, isolation_level=None, check_same_thread=False, timeout=5)
+    other.execute("BEGIN IMMEDIATE")
+    return other
+
+
+def runs_of(engine, task_id):
+    return [r["result"] for r in sorted(engine.store.runs(task_id=task_id), key=lambda r: r["id"])]
+
+
+def assert_clean_finish(engine, repo, task_id, *files):
+    assert_landed(engine, repo, task_id, *files)
+    task = engine.store.task(task_id)
+    assert task.fix_attempts == 0 and task.error == ""
+    assert not [s for s in statuses(engine, task_id) if s[1] == "error"]   # never burned through an error
+
+
+# ---- SQLite busy or locked ---------------------------------------------------------------------------------------
+def test_busy_database_is_waited_for_and_the_write_retried(quick_busy, repo):
+    engine = quick_busy
+    p = plan_of(engine)
+    other = write_lock(engine)
+    threading.Timer(0.12, lambda: other.execute("ROLLBACK")).start()   # the other writer finishes soon
+    before = storemod.busy_retries
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/a.txt a")
+    assert storemod.busy_retries > before                    # SQLite's own timeout ran out; the retry got through
+    run(engine.wait_idle())
+    assert_clean_finish(engine, repo, t.id, "src/a.txt")
+    other.close()
+
+
+def test_a_write_still_busy_after_its_retries_raises_and_changes_nothing(quick_busy):
+    engine = quick_busy
+    p = plan_of(engine)
+    other = write_lock(engine)
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        engine.create_task(p.id, "Feature", "build")
+    other.execute("ROLLBACK")
+    other.close()
+    assert engine.store.tasks() == []                      # the transaction was rolled back whole
+
+
+def test_scheduler_loop_survives_a_locked_database(quick_busy, repo, caplog):
+    engine = quick_busy
+    t = engine.create_task(plan_of(engine).id, "Feature", "build", "fake: write src/a.txt a")
+    engine.refresh()
+    other = write_lock(engine)
+
+    async def go():
+        loop = asyncio.ensure_future(engine.loop(interval=0.02))
+        await asyncio.sleep(0.6)
+        assert not loop.done()                              # every tick failed, the loop carried on
+        assert engine.store.task(t.id).status == Status.READY and not engine.running
+        other.execute("ROLLBACK")
+        end = time.monotonic() + 30
+        while engine.store.task(t.id).status != Status.DONE and time.monotonic() < end:
+            await asyncio.sleep(0.05)
+        assert not loop.done()
+        loop.cancel()
+        await asyncio.gather(loop, return_exceptions=True)
+        await engine.wait_idle()
+
+    run(go())
+    other.close()
+    assert "tick failed" in caplog.text
+    assert_clean_finish(engine, repo, t.id, "src/a.txt")
+
+
+def _lock_when_result_arrives(engine, monkeypatch, lock):
+    """The database stops taking writes just as the session's result is being recorded (once)."""
+    real = engine._handle_result
+    state = {"done": False}
+
+    async def handle(task_id, bridge, result):
+        if not state["done"]:
+            state["done"] = True
+            lock()
+        await real(task_id, bridge, result)
+
+    monkeypatch.setattr(engine, "_handle_result", handle)
+
+
+def test_session_result_lost_to_a_locked_database_is_reclaimed(quick_busy, repo, monkeypatch):
+    engine = quick_busy
+    t = engine.create_task(plan_of(engine).id, "Feature", "build", "fake: write src/a.txt a\nfake: commit add a")
+    holder = {}
+    _lock_when_result_arrives(engine, monkeypatch, lambda: holder.setdefault("other", write_lock(engine)))
+
+    async def until_lost():
+        await engine.tick()
+        await asyncio.gather(*engine.running.values(), return_exceptions=True)
+
+    run(until_lost())
+    # nothing crashed: the task is remembered, not left running with nothing behind it until a restart
+    assert engine.store.task(t.id).status == Status.RUNNING and t.id not in engine.running
+    assert t.id in engine._reclaim and "locked" in engine._reclaim[t.id]
+    engine._reclaim_runs()                                 # still locked: tried again later, nothing raised
+    assert engine.store.task(t.id).status == Status.RUNNING
+    holder["other"].execute("ROLLBACK")
+    holder["other"].close()
+
+    run(engine.wait_idle())
+    assert not engine._reclaim
+    (ev,) = events(engine, t.id, "reconcile", code="storage_error")
+    assert "locked" in ev["data"]["error"]
+    assert ("running", "ready", "system") in statuses(engine, t.id)
+    assert runs_of(engine, t.id) == ["completed", "completed"]   # the first run's end was written before the lock
+    assert "could not record the end of your last run" in engine.runner.calls[-1]["message"]
+    assert engine.store.inbox(task_id=t.id) == []
+    assert_clean_finish(engine, repo, t.id, "src/a.txt")
+
+
+# ---- the database or the disk full -------------------------------------------------------------------------------
+def test_full_database_at_the_end_of_a_session_is_reclaimed(engine, repo, monkeypatch):
+    t = engine.create_task(plan_of(engine).id, "Feature", "build", "fake: write src/a.txt a\nfake: commit add a")
+    full = {"on": False}
+    for name in ("emit", "update_task", "add_inbox"):
+        real = getattr(engine.store, name)
+
+        def refusing(*a, _real=real, **kw):
+            if full["on"]:
+                raise sqlite3.OperationalError("database or disk is full")
+            return _real(*a, **kw)
+
+        monkeypatch.setattr(engine.store, name, refusing)
+    _lock_when_result_arrives(engine, monkeypatch, lambda: full.update(on=True))
+
+    async def until_lost():
+        await engine.tick()
+        await asyncio.gather(*engine.running.values(), return_exceptions=True)
+
+    run(until_lost())
+    assert engine.store.task(t.id).status == Status.RUNNING and "disk is full" in engine._reclaim[t.id]
+    engine._reclaim_runs()                                 # still full: tried again later, nothing half-written
+    assert engine.store.task(t.id).status == Status.RUNNING and not events(engine, t.id, "reconcile")
+    full["on"] = False                                     # space freed
+
+    run(engine.wait_idle())
+    (ev,) = events(engine, t.id, "reconcile", code="storage_error")
+    assert "disk is full" in ev["data"]["error"]
+    assert_clean_finish(engine, repo, t.id, "src/a.txt")
+
+
+def test_spec_file_write_fails_when_adding_a_task(engine, repo, monkeypatch):
+    p = plan_of(engine)
+    before = git(repo, "rev-parse", "main")
+    real = specs._write
+
+    def no_space(path, text):
+        raise OSError(errno.ENOSPC, "No space left on device", str(path))
+
+    monkeypatch.setattr(specs, "_write", no_space)
+    with pytest.raises(OSError, match="nothing was added"):
+        engine.create_task(p.id, "Feature", "build")
+    assert engine.store.tasks() == []                       # no task without its spec file
+    assert git(repo, "rev-parse", "main") == before and git(repo, "status", "--porcelain") == ""
+    (warn,) = [json.loads(r[0]) for r in engine.store.db.execute("SELECT data FROM events WHERE type='warning'")]
+    assert warn["code"] == "spec_write_failed" and "No space left" in warn["text"]
+
+    monkeypatch.setattr(specs, "_write", real)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/a.txt a")
+    run(engine.wait_idle())
+    assert_clean_finish(engine, repo, t.id, "src/a.txt")
+
+
+def test_spec_file_write_fails_when_a_task_finishes(engine, repo, monkeypatch):
+    t = engine.create_task(plan_of(engine).id, "Feature", "build", "fake: write src/a.txt a")
+    real = specs.write_task
+
+    def no_space_when_done(repo_, task):
+        if task.status == Status.DONE:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(repo_, task)
+
+    monkeypatch.setattr(specs, "write_task", no_space_when_done)
+    run(engine.wait_idle())
+    # the work landed and the task is done; only its spec file (with the outcome) is behind
+    assert_clean_finish(engine, repo, t.id, "src/a.txt")
+    assert engine.store.get_setting("specs_unwritten") == [t.id]
+    (warn,) = events(engine, t.id, "warning", code="spec_write_failed")
+    spec = specs.task_path(repo, t.plan_id, t.id)
+    assert "Fake outcome" not in spec.read_text(encoding="utf-8")
+
+    run(engine.tick())                                     # still no space: kept for later
+    assert engine.store.get_setting("specs_unwritten") == [t.id]
+    monkeypatch.setattr(specs, "write_task", real)
+    run(engine.tick())
+    assert engine.store.get_setting("specs_unwritten") == []
+    assert "Fake outcome" in spec.read_text(encoding="utf-8")
+    assert git(repo, "status", "--porcelain") == ""        # written and committed on main
+    assert "spec files written" in git(repo, "log", "--format=%s", "-1")
+    assert events(engine, t.id, "reconcile", code="spec_written")
+
+
+# ---- the network, during a session -------------------------------------------------------------------------------
+def test_network_drop_during_a_session_is_retried_without_a_fix_attempt(engine, repo):
+    engine.config.data.setdefault("limits", {})["session_retry_s"] = [0, 0, 0]
+    t = engine.create_task(plan_of(engine).id, "Feature", "build",
+                           "fake: write src/a.txt a\nfake: commit add a\nfake: network\nfake: disconnect\n"
+                           "fake: write src/b.txt b")
+    run(engine.wait_idle())
+    assert_clean_finish(engine, repo, t.id, "src/a.txt", "src/b.txt")
+    assert runs_of(engine, t.id) == ["network", "network", "completed"]
+    # one failure reported by the backend as an event, one raised by its transport: both are "network"
+    fails = events(engine, t.id, "session", event="failed")
+    assert [f["data"]["code"] for f in fails] == ["network", "network"]
+    assert "ConnectionResetError" in fails[1]["data"]["message"]
+    assert [e["data"]["attempt"] for e in events(engine, t.id, "session_retry")] == [1, 2]
+    assert [s for s in statuses(engine, t.id) if s[1] == "ready"][-2:] == [("running", "ready", "backend")] * 2
+    starts = events(engine, t.id, "run_start")
+    assert [s["data"]["resume"] for s in starts] == [False, True, True]   # the session is kept
+    assert engine.store.get_setting(f"session_retry:{t.id}") is None     # the count starts again next time
+
+
+def test_network_retry_waits_for_its_delay(engine, repo):
+    engine.config.data.setdefault("limits", {})["session_retry_s"] = [60, 60, 60]
+    t = engine.create_task(plan_of(engine).id, "Feature", "build", "fake: network\nfake: write src/a.txt a")
+    run(engine.wait_idle())
+    task = engine.store.task(t.id)
+    assert task.status == Status.READY and task.session_id
+    r = engine.schedule().reasons[t.id]
+    assert r["rule"] == "retry_wait" and 50 < r["detail"]["until"] - time.time() <= 60
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.READY     # nothing starts before the delay
+    got = engine.store.get_setting(f"session_retry:{t.id}")
+    engine.store.set_setting(f"session_retry:{t.id}", {**got, "retry_at": time.time() - 1})   # the minute passes
+    run(engine.wait_idle())
+    assert_clean_finish(engine, repo, t.id, "src/a.txt")
+
+
+def test_network_down_gives_up_after_three_retries(engine, repo):
+    engine.config.data.setdefault("limits", {})["session_retry_s"] = [0, 0, 0]
+    t = engine.create_task(plan_of(engine).id, "Feature", "build",
+                           "fake: network\nfake: network\nfake: network\nfake: network\nfake: write src/a.txt a")
+    run(engine.wait_idle())
+    task = engine.store.task(t.id)
+    assert task.status == Status.ERROR and task.fix_attempts == 0 and "dropped 4 times" in task.error
+    assert runs_of(engine, t.id) == ["network"] * 4
+    assert [e["data"]["attempt"] for e in events(engine, t.id, "session_retry")] == [1, 2, 3]
+    (item,) = engine.store.inbox(task_id=t.id)
+    assert item.type == InboxType.ERROR and item.payload["kind"] == "network" and item.payload["attempts"] == 4
+    assert statuses(engine, t.id)[-1] == ("running", "error", "backend")
+
+    run(engine.respond(item.id, {"action": "retry"}))        # the network is back
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE and engine.store.task(t.id).fix_attempts == 0
+    assert_landed(engine, repo, t.id, "src/a.txt")
+
+
+# ---- the network, during `gh` calls ------------------------------------------------------------------------------
+def _pr_mode(engine, repo, tmp_path):
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+    git(repo, "remote", "add", "origin", str(origin))
+    git(repo, "push", "-u", "origin", "main")
+    engine.config.data["git"]["land"] = "pr"
+    return origin
+
+
+UNREACHABLE = ("error connecting to api.github.com\n"
+               "check your internet connection or https://githubstatus.com")
+
+
+def test_github_unreachable_when_opening_the_pull_request_is_retried(engine, repo, tmp_path, monkeypatch):
+    """The real ``GitHubCli`` with a ``gh`` that can't reach GitHub the first time (Go's "error connecting to"): a
+    retryable failure that uses no fix attempt, not a fatal merge error."""
+    _pr_mode(engine, repo, tmp_path)
+    monkeypatch.setattr(merge, "RETRY_DELAYS", (0.0, 0.0, 0.0))
+    calls = []
+
+    def gh_run(argv, **kw):
+        args = list(argv[1:])
+        calls.append(args)
+        if args[:2] == ["pr", "list"]:
+            if sum(1 for c in calls if c[:2] == ["pr", "list"]) == 1:
+                return subprocess.CompletedProcess(argv, 1, "", UNREACHABLE)
+            return subprocess.CompletedProcess(argv, 0, "[]", "")
+        if args[:2] == ["pr", "create"]:
+            return subprocess.CompletedProcess(argv, 0, "https://github.com/o/r/pull/9\n", "")
+        return subprocess.CompletedProcess(argv, 1, "", f"unexpected gh call {args}")
+
+    monkeypatch.setattr(ghmod, "subprocess", SimpleNamespace(run=gh_run, TimeoutExpired=subprocess.TimeoutExpired))
+    engine.github = ghmod.GitHubCli(repo, gh="gh")
+    t = engine.create_task(plan_of(engine).id, "Feature", "build", "fake: write src/f.txt f\nfake: commit add f")
+    run(engine.wait_idle())
+
+    task = engine.store.task(t.id)
+    assert task.status == Status.PR_OPEN and task.pr_number == 9 and task.fix_attempts == 0
+    first, second = engine.store.merge_ops(t.id)
+    assert first["state"] == "FAILED_RETRYABLE" and "temporarily unavailable" in first["error"]
+    assert "error connecting to api.github.com" in first["error"]
+    assert second["state"] == "AWAITING_PR" and second["attempt"] == 1
+    assert engine.store.inbox(task_id=t.id) == []
+    assert not [s for s in statuses(engine, t.id) if s[1] == "error"]
+    assert_history_legal(engine)
+
+
+def test_gh_network_errors_are_classified(monkeypatch):
+    cli = ghmod.GitHubCli(".", gh="gh")
+
+    def gh_failing(err):
+        monkeypatch.setattr(ghmod, "subprocess", SimpleNamespace(
+            run=lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", err),
+            TimeoutExpired=subprocess.TimeoutExpired))
+
+    for err in (UNREACHABLE, 'Post "https://api.github.com/graphql": dial tcp: lookup api.github.com: no such host',
+                "read tcp 10.0.0.2:5555->140.82.112.6:443: read: connection reset by peer", "HTTP 502: Bad Gateway"):
+        gh_failing(err)
+        with pytest.raises(GitHubNetworkError) as got:
+            cli.create_pr("b", "main", "t", "body")
+        assert merge.is_transient(got.value), err
+    gh_failing("HTTP 422: Validation Failed")
+    with pytest.raises(ghmod.GitHubError) as got:
+        cli.create_pr("b", "main", "t", "body")
+    assert not isinstance(got.value, GitHubNetworkError) and not merge.is_transient(got.value)
+
+
+class FlakyGitHub(FakeGitHub):
+    def __init__(self, failures):
+        super().__init__()
+        self.failures = failures
+
+    def status(self, number):
+        if self.failures:
+            self.failures -= 1
+            raise GitHubNetworkError(f"gh pr view {number} failed: GitHub is temporarily unavailable from here "
+                                     f"(network error): {UNREACHABLE}")
+        return super().status(number)
+
+
+def test_github_unreachable_while_polling_keeps_the_pull_request_open(engine, repo, tmp_path):
+    origin = _pr_mode(engine, repo, tmp_path)
+    engine.github = gh = FlakyGitHub(failures=0)
+    t = engine.create_task(plan_of(engine).id, "Feature", "build", "fake: write src/f.txt f\nfake: commit add f")
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.PR_OPEN
+
+    gh.failures = 3
+    for _ in range(3):                                     # three polls while GitHub can't be reached
+        run(engine.tick())
+        run(engine.poll_prs(force=True))
+    assert engine.store.task(t.id).status == Status.PR_OPEN and engine.store.inbox(task_id=t.id) == []
+    (warn,) = events(engine, t.id, "warning", code="gh_failed")   # once in the history, not once per poll
+    assert warn["data"]["transient"] is True and "temporarily unavailable" in warn["data"]["text"]
+
+    git(repo, "push", "origin", f"workgang/{t.id}:main")   # merged on GitHub meanwhile
+    gh.statuses.append(PrStatus(state="MERGED", head_sha="x"))
+    run(engine.poll_prs(force=True))
+    assert events(engine, t.id, "warning", code="gh_recovered")
+    assert engine.store.task(t.id).status == Status.DONE and engine.store.task(t.id).fix_attempts == 0
+    assert "src/f.txt" in git(origin, "ls-tree", "-r", "--name-only", "main").splitlines()
+    assert_history_legal(engine)
+
+
+# ---- the structured session_not_found code, and the text fallback ------------------------------------------------
+class UnclassifiedLostSession(FakeRunner):
+    """A backend that reports an unknown session only in words (code backend_error), like a CLI agent might."""
+
+    async def resume(self, ref, message, spec, host):
+        if ref not in self.known:
+            from workgang.runner.protocol import StreamSession
+
+            async def lost(s):
+                s.fail("backend_error", f"Error: No conversation found with session ID: {ref}")
+            return StreamSession(lost, backend=self.name, host=host, ref=ref, resumed=True)
+        return await super().resume(ref, message, spec, host)
+
+
+def test_unknown_session_reported_only_in_words_still_starts_fresh(engine, repo):
+    fake = UnclassifiedLostSession()
+    e = restart(engine, fake)
+    t = _to_question(e)
+    fake.forget(e.store.task(t.id).session_id)
+    _answer(e, t.id)
+    assert events(e, t.id, "session", event="failed", code="backend_error")
+    assert events(e, t.id, "reconcile", code="session_lost")
+    assert_landed(e, repo, t.id, "src/b.txt")

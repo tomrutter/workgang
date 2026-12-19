@@ -218,6 +218,142 @@ def test_usage_limit_pauses_scheduling(engine):
     assert "usage limit" in engine.capacity_reason()
 
 
+def _status_trail(engine, task_id):
+    return [(e["prev_state"], e["new_state"], e["actor"]) for e in engine.store.events(task_id) if e["type"] == "status"]
+
+
+def test_rate_limit_with_retry_after_parks_with_an_inbox_note_and_resumes_by_itself(engine, repo):
+    """T10: a usage limit the backend reports with its reset time. No fix attempt, no error: the task waits as ready,
+    the inbox says when work resumes, and the note closes by itself when the task starts again."""
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Limited", "build", "fake: write a.txt a\nfake: limit 90\nfake: write b.txt b")
+    other = engine.create_task(p.id, "Other", "build")
+    engine.config.data["limits"]["max_parallel"] = 1     # the limited task (created first) runs first
+    run(engine.wait_idle())
+    task = engine.store.task(t.id)
+    assert task.status == Status.READY and task.fix_attempts == 0 and task.session_id
+    assert 80 < engine.paused_until - time.time() <= 90
+    (item,) = engine.store.inbox(task_id=t.id)
+    assert item.type == InboxType.ERROR and item.payload["kind"] == "rate_limit"
+    assert 80 < item.payload["retry_after_s"] <= 90 and item.payload["retry_at"] == pytest.approx(engine.paused_until)
+    assert "retry after" in item.payload["reason"] and "estimate" not in item.payload["reason"]
+    reasons = engine.schedule().reasons
+    assert reasons[t.id]["rule"] == "usage_limit" and reasons[other.id]["rule"] == "usage_limit"
+    assert [e["data"]["code"] for e in engine.store.events(t.id) if e["type"] == "session"
+            and e["data"].get("event") == "failed"] == ["rate_limited"]
+    assert _status_trail(engine, t.id)[-1] == ("running", "ready", "backend")
+
+    engine.store.set_setting("paused_until", time.time() - 1)    # the limit resets
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE and engine.store.task(other.id).status == Status.DONE
+    assert engine.store.task(t.id).fix_attempts == 0 and (repo / "b.txt").exists()
+    closed = engine.store.inbox_item(item.id)
+    assert not closed.open and closed.response == {"closed": "the task started again"}
+    assert not [s for s in _status_trail(engine, t.id) if s[1] == "error"]
+
+
+def test_rate_limit_without_a_reset_time_estimates_and_retry_lifts_it(engine, repo):
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Limited", "build", "fake: limit\nfake: write b.txt b")
+    run(engine.wait_idle())
+    (item,) = engine.store.inbox(task_id=t.id)
+    assert "an estimate" in item.payload["reason"]        # limits.usage_limit_backoff_min
+    run(engine.respond(item.id, {"action": "retry"}))     # the user knows better: try now
+    assert engine.paused_until == 0
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE and (repo / "b.txt").exists()
+    assert any(e["type"] == "rate_limit" and e["data"].get("cleared_by") == "user" for e in engine.store.events(t.id))
+
+
+def test_expired_sign_in_parks_the_task_and_holds_every_session(engine, repo):
+    """T10: an authentication failure is the user's to fix, not the task's: needs_input with one clear inbox item,
+    the session kept, no fix attempt, and no other session starts until the user renews the sign-in."""
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write a.txt a\nfake: commit a\nfake: auth\n"
+                                                    "fake: write b.txt b")
+    run(engine.wait_idle())
+    task = engine.store.task(t.id)
+    assert task.status == Status.NEEDS_INPUT and task.fix_attempts == 0 and task.session_id
+    (item,) = engine.store.inbox(task_id=t.id)
+    assert item.type == InboxType.ERROR and item.payload["kind"] == "auth"
+    assert "sign-in failed" in item.payload["reason"] and "OAuth token has expired" in item.payload["reason"]
+    assert _status_trail(engine, t.id)[-1] == ("running", "needs_input", "backend")
+    assert any(e["type"] == "auth_failed" for e in engine.store.events(t.id))
+    assert [r["result"] for r in engine.store.runs(task_id=t.id)] == ["auth"]
+
+    later = engine.create_task(p.id, "Later", "build")      # nothing else starts meanwhile
+    run(engine.wait_idle())
+    assert engine.store.task(later.id).status == Status.READY
+    assert engine.schedule().reasons[later.id]["rule"] == "auth"
+
+    run(engine.respond(item.id, {"action": "retry"}))       # signed in again
+    run(engine.wait_idle())
+    for x in (t.id, later.id):
+        assert engine.store.task(x).status == Status.DONE and engine.store.task(x).fix_attempts == 0
+    assert (repo / "b.txt").exists() and engine.store.get_setting("auth_failed") is None
+    assert "Continue where you left off" in next(c for c in reversed(engine.runner.calls) if c["task"] == t.id)["message"]
+    assert not [s for s in _status_trail(engine, t.id) if s[1] == "error"]
+
+
+def test_rejecting_a_task_parked_on_sign_in_releases_the_others(engine):
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: auth")
+    run(engine.wait_idle())
+    (item,) = engine.store.inbox(task_id=t.id)
+    later = engine.create_task(p.id, "Later", "build")
+    run(engine.respond(item.id, {"action": "reject"}))
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.REJECTED and engine.store.task(later.id).status == Status.DONE
+
+
+AUTH_FAIL_SCRIPT = r'''
+import sys
+print("Working...")
+print('API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}')
+sys.exit(1)
+'''
+
+LIMIT_FAIL_SCRIPT = r'''
+import sys
+print("Error: 429 Too Many Requests; retry-after: 120")
+sys.exit(1)
+'''
+
+
+@pytest.mark.parametrize("script, kind", [(AUTH_FAIL_SCRIPT, "auth"), (LIMIT_FAIL_SCRIPT, "rate_limit")])
+def test_cli_agent_failures_are_classified(engine, tmp_path, script, kind):
+    """The CLI runner reads a failed agent's last output: a sign-in or rate-limit failure gets its structured code."""
+    path = tmp_path / "agent.py"
+    path.write_text(script, encoding="utf-8")
+    engine.config.data["agents"] = {"py": {"type": "cli", "command": [sys.executable, str(path), "{prompt}"]}}
+    t = engine.create_task(plan_of(engine).id, "Agent task", "build", agent="py")
+    run(engine.wait_idle())
+    (item,) = engine.store.inbox(task_id=t.id)
+    assert item.payload["kind"] == kind
+    task = engine.store.task(t.id)
+    assert task.status == (Status.NEEDS_INPUT if kind == "auth" else Status.READY) and task.fix_attempts == 0
+    if kind == "rate_limit":
+        assert 100 < item.payload["retry_after_s"] <= 120
+
+
+def test_failure_classification():
+    from workgang.runner.protocol import FAILURE_CODES, classify_exception, classify_failure, retry_after
+    assert {"auth", "rate_limited", "network", "session_not_found"} <= set(FAILURE_CODES)
+    assert classify_failure("OAuth token has expired. Please run /login") == "auth"
+    assert classify_failure("anything", status=401) == "auth"
+    assert classify_failure("Claude AI usage limit reached|1767225600") == "rate_limited"
+    assert classify_failure("anything", status=429) == "rate_limited"
+    assert classify_failure("API Error: Connection error.") == "network"
+    assert classify_failure("getaddrinfo ENOTFOUND api.anthropic.com") == "network"
+    assert classify_failure("No conversation found with session ID: abc") == "session_not_found"
+    assert classify_failure("tests failed: 3 errors") is None
+    assert classify_exception(ConnectionResetError("peer")) == "network"
+    assert classify_exception(TimeoutError()) == "network"
+    assert classify_exception(RuntimeError("boom")) is None
+    assert retry_after("Retry-After: 30", now=0) == 30 and retry_after("try again in 2 minutes", now=0) == 120
+    assert retry_after("no hint here") is None
+
+
 def test_nudge_path_errors(engine):
     p = plan_of(engine)
     t = engine.create_task(p.id, "Silent", "build", "fake: noop")

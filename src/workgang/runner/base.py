@@ -162,6 +162,7 @@ class RunResult:
     context_tokens: int = 0       # context size at the session's last turn
     turns: int = 0
     budget_exceeded: bool = False
+    code: str = ""              # the failure code (protocol.FAILURE_CODES) of a failed run, "" otherwise
 
 
 class Runner(Protocol):

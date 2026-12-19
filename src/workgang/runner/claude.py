@@ -14,7 +14,8 @@ from ..questions import ask_user_question_result, format_answers, normalise
 from .base import NOTE_KINDS, AskLive, Bridge, Mailbox, RunContext, _never, format_mail
 from .host import BridgeHost, LegacyRunner
 from .protocol import (PERMISSION_REQUIRED, TOOL_REQUESTED, USER_QUESTION, Capabilities, Host, SessionRef,
-                       SessionSpec, StreamSession, Summary, ToolDecision)
+                       SessionSpec, StreamSession, Summary, ToolDecision, classify_exception, classify_failure,
+                       retry_after)
 
 NUDGE = ("You ended your turn without calling a Workgang tool. If the task is finished, call "
          "complete_task with an outcome summary. If you need the user, call ask_user or request_review. "
@@ -364,8 +365,9 @@ class ClaudeBackend:
                     if msg.is_error and host.outcome() != "permission":
                         errs = " ".join(str(e) for e in (msg.errors or [])) or (msg.result or msg.subtype)
                         st["error"] = errs
-                        if msg.api_error_status == 429 or any(w in errs.lower() for w in LIMIT_WORDS):
-                            st["limited"] = st["limited"] or 0.0
+                        st["code"] = classify_failure(errs, getattr(msg, "api_error_status", None))
+                        if st["code"] == "rate_limited" or any(w in errs.lower() for w in LIMIT_WORDS):
+                            st["limited"] = st["limited"] or retry_after(errs) or 0.0
 
         try:
             async with ClaudeSDKClient(options=options) as client:
@@ -384,11 +386,12 @@ class ClaudeBackend:
                     await consume(client)
         except asyncio.CancelledError:
             raise
-        except Exception as e:  # CLI not found, process crash, JSON errors...
+        except Exception as e:  # CLI not found, process crash, JSON errors, a dropped connection...
             st["error"] = f"{type(e).__name__}: {e}"
             st["crashed"] = True
-            if any(w in str(e).lower() for w in LIMIT_WORDS):
-                st["limited"] = st["limited"] or 0.0
+            st["code"] = classify_exception(e)
+            if st["code"] == "rate_limited" or any(w in str(e).lower() for w in LIMIT_WORDS):
+                st["limited"] = st["limited"] or retry_after(str(e)) or 0.0
         ensure_started()
         err = st["error"]
         if st["budget"]:
@@ -396,8 +399,8 @@ class ClaudeBackend:
         elif st["limited"] is not None:
             s.emit("failed", code="rate_limited", message=err or "", retry_at=st["limited"] or None,
                    error=err is not None)
-        elif err is not None:
-            s.fail("crashed" if st.get("crashed") else "backend_error", err)
+        elif err is not None:   # auth, network and unknown-session failures carry their own code (T10)
+            s.fail(st.get("code") or ("crashed" if st.get("crashed") else "backend_error"), err)
         else:
             s.complete(st["summary"])
 
