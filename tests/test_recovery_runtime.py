@@ -542,12 +542,19 @@ def assert_clean_finish(engine, repo, task_id, *files):
 
 
 # ---- SQLite busy or locked ---------------------------------------------------------------------------------------
-def test_busy_database_is_waited_for_and_the_write_retried(quick_busy, repo):
+def test_busy_database_is_waited_for_and_the_write_retried(quick_busy, repo, monkeypatch):
     engine = quick_busy
+    monkeypatch.setattr(storemod, "BUSY_RETRY_DELAYS", (0.3, 1.0, 2.0))   # room for the release below on slow CI
     p = plan_of(engine)
     other = write_lock(engine)
-    threading.Timer(0.12, lambda: other.execute("ROLLBACK")).start()   # the other writer finishes soon
     before = storemod.busy_retries
+
+    def release():   # the other writer finishes once our first attempt has hit the lock, however slow the runner
+        end = time.monotonic() + 30
+        while storemod.busy_retries == before and time.monotonic() < end:
+            time.sleep(0.005)
+        other.execute("ROLLBACK")
+    threading.Thread(target=release, daemon=True).start()
     t = engine.create_task(p.id, "Feature", "build", "fake: write src/a.txt a")
     assert storemod.busy_retries > before                    # SQLite's own timeout ran out; the retry got through
     run(engine.wait_idle())
