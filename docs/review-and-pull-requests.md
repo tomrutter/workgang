@@ -120,3 +120,6 @@ never stores a token. What happens:
 Workgang's own record commits (task files and the decision log under `.workgang/`) are made on your local
 `main`; in PR mode they're replayed on top of the remote's `main` and travel with the next pull request.
 Rollback tags aren't used in PR mode: undo a merged pull request on GitHub.
+
+PR mode is also what the optional [GitHub Actions](github-actions.md) set-up uses, for scheduled runs with no
+machine left on.

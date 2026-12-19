@@ -2158,3 +2158,49 @@ def test_plain_approve_still_approves_every_draft_and_records_it(engine):
     (ev,) = [e for e in engine.store.events(planner.id) if e["type"] == "plan_approved"]
     assert sorted(ev["data"]["approved"]) == sorted(drafts) and ev["data"]["rejected"] == []
     assert all(engine.store.task(i).status not in (Status.DRAFT, Status.REJECTED) for i in drafts)
+
+
+# ---- pull requests followed up from CI (G2, T68) --------------------------------------------------------
+def _pr_engine(engine, repo, tmp_path):
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+    git(repo, "remote", "add", "origin", str(origin))
+    git(repo, "push", "-u", "origin", "main")
+    engine.config.data["git"]["land"] = "pr"
+    engine.github = gh = FakeGitHub()
+    return gh, origin
+
+
+def test_poll_pr_checks_one_pull_request(engine, repo, tmp_path):
+    from workgang.github import PrStatus
+    gh, origin = _pr_engine(engine, repo, tmp_path)
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write feat.txt v1\nfake: commit feat")
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.PR_OPEN
+    assert run(engine.poll_pr(99)) is None and gh.statuses == []
+    git(repo, "push", "origin", f"workgang/{t.id}:main")
+    gh.statuses.append(PrStatus(state="MERGED", head_sha="x"))
+    assert run(engine.poll_pr(7)) == t.id
+    assert engine.store.task(t.id).status == Status.DONE
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_review_feedback_without_a_session(engine, repo, tmp_path, flag):
+    """Locally a task with no session sends PR feedback to the inbox; in CI mode it starts a fresh session."""
+    from workgang.github import PrStatus
+    gh, _ = _pr_engine(engine, repo, tmp_path)
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write feat.txt v1\nfake: commit feat")
+    run(engine.wait_idle())
+    engine.store.update_task(t.id, session_id=None)   # as after a new CI runner forgot the session
+    engine.feedback_without_session = flag
+    gh.statuses.append(PrStatus(state="OPEN", head_sha="d", feedback=[
+        {"id": "comment:1", "author": "tom", "kind": "comment", "body": "rename feat", "path": ""}]))
+    run(engine.poll_prs(force=True))
+    task = engine.store.task(t.id)
+    if flag:
+        assert task.status == Status.READY and "rename feat" in task.pending_message
+    else:
+        assert task.status == Status.PR_OPEN
+        assert any(i.payload.get("kind") == "pr_feedback" for i in engine.store.inbox())

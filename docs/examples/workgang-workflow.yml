@@ -1,0 +1,71 @@
+# Optional: run Workgang from GitHub Actions. Local runs (`workgang serve`) stay the recommended way;
+# this suits scheduled runs with no machine left on. See docs/github-actions.md.
+#
+# Copy to .github/workflows/workgang.yml. Secrets: ANTHROPIC_API_KEY, WORKGANG_STATE_KEY (any long random
+# string), and either APP_ID + APP_PRIVATE_KEY (a GitHub App, recommended) or leave the token lines as they are
+# to use the default token (CI on Workgang's pull requests then waits for someone to approve it).
+# Set `git.land = "pr"` in .workgang/config.toml so work lands as pull requests.
+name: Workgang
+
+on:
+  workflow_dispatch:
+    inputs:
+      fresh:
+        description: "First run only: start without saved state"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 2 * * *"            # nightly; also keeps the saved state from expiring (7 days unused)
+  issue_comment:
+    types: [created]                # answers to questions Workgang posted as issues
+  workflow_run:
+    workflows: [CI]                 # your CI workflow's name: react when CI finishes on Workgang's pull requests
+    types: [completed]
+# Reviews and merges are picked up by the next scheduled run (every open pull request is checked each run).
+# Pull-request-triggered events are left out on purpose: their runs can't save state for the next one.
+
+# One run at a time holds the saved state. Pending runs queue (a newer one replaces an older pending one,
+# which loses nothing: each run reads every unanswered comment and every open pull request).
+concurrency:
+  group: workgang-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write                   # push workgang/* branches
+  pull-requests: write
+  issues: write                     # questions as issues
+  actions: read                     # failed CI logs go back to the task
+  checks: read
+
+jobs:
+  workgang:
+    # comments only on Workgang's issues; CI results only for Workgang's branches
+    if: >-
+      (github.event_name != 'issue_comment' || (!github.event.issue.pull_request &&
+        contains(github.event.issue.labels.*.name, 'workgang') && github.event.comment.user.type != 'Bot')) &&
+      (github.event_name != 'workflow_run' || startsWith(github.event.workflow_run.head_branch, 'workgang/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      # Recommended: a GitHub App token, so CI runs on Workgang's pull requests without approval.
+      # - id: app
+      #   uses: actions/create-github-app-token@v2
+      #   with:
+      #     app-id: ${{ secrets.APP_ID }}
+      #     private-key: ${{ secrets.APP_PRIVATE_KEY }}
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          # token: ${{ steps.app.outputs.token }}
+      - uses: tomrutter/workgang@v0.2.0
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        with:
+          state-key: ${{ secrets.WORKGANG_STATE_KEY }}
+          # github-token: ${{ steps.app.outputs.token }}
+          fresh: ${{ inputs.fresh || false }}
+          max-tasks: 3
+          max-usd: 5
+          max-minutes: 50
+          respond: ${{ github.event_name == 'issue_comment' }}
+          pr: ${{ github.event.workflow_run.pull_requests[0].number || '' }}

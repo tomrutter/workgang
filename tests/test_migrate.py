@@ -1,5 +1,6 @@
 """`workgang migrate`: detecting existing plan/task formats and importing them additively."""
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -439,17 +440,17 @@ def test_cli_skips_prose_when_no_agent_can_start(engine, repo, capsys, monkeypat
     assert "3 new task(s)" in out and "skipped: no agent session can start" in out
 
 
+def test_one_file_under_two_names_is_found_once(tmp_path):
+    # On case-insensitive filesystems (macOS, Windows) TODO.md and todo.md are already one file; on a case-sensitive
+    # one a hard link reproduces that.
+    def alias(src: Path, dst: Path) -> None:
+        if not dst.exists():
+            os.link(src, dst)
 
-def test_same_file_in_two_spellings_is_listed_once(tmp_path):
-    # On macOS and Windows TODO.md and todo.md are one file; a hard link reproduces that anywhere.
-    write(tmp_path, "TODO.md", "- [ ] One\n")
-    write(tmp_path, "ROADMAP.md", "# Roadmap\n\nQ1: search.\n")
-    try:
-        (tmp_path / "todo.md").hardlink_to(tmp_path / "TODO.md")
-        (tmp_path / "docs").mkdir()
-        (tmp_path / "docs" / "ROADMAP.md").hardlink_to(tmp_path / "ROADMAP.md")
-    except (OSError, FileExistsError):
-        pytest.skip("hard links unsupported, or the file system ignores case")
+    write(tmp_path, "TODO.md", "- [ ] Write docs\n")
+    alias(tmp_path / "TODO.md", tmp_path / "todo.md")
+    write(tmp_path, "docs/PLAN.md", "# Plan\n")
+    alias(tmp_path / "docs" / "PLAN.md", tmp_path / "docs" / "plan.md")
     inv = migrate.inventory(tmp_path)
-    assert by_format(inv, "checklist").paths == ["TODO.md"]
-    assert by_format(inv, "prose").paths == ["ROADMAP.md"]
+    assert [s.paths for s in inv.sources if s.format == "checklist"] == [["TODO.md"]]
+    assert by_format(inv, "prose").paths == ["docs/PLAN.md"]

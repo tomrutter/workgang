@@ -11,6 +11,11 @@ from workgang.config import Config  # noqa: E402
 from workgang.engine import Engine  # noqa: E402
 from workgang.runner.fake import FakeRunner  # noqa: E402
 
+# The end-to-end sample projects (.workgang/reviews/T82.md) are copied into temporary repositories by the scenarios;
+# their own tests are not part of Workgang's suite. (No conftest.py under tests/e2e: the test modules import this one
+# as ``conftest``, and a second module of that name would shadow it.)
+collect_ignore_glob = ["e2e/projects/*"]
+
 
 def git(cwd, *args):
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()

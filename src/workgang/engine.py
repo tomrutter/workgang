@@ -158,6 +158,10 @@ class Engine:
             self.critic_backend()                     # T22: the plan critic is a read-only reviewer too
         self.github: Any = None                       # GitHubCli, created on first use (tests inject a fake)
         self._last_pr_poll = 0.0
+        # CI mode (G2): sessions from earlier runners are gone, so PR review feedback starts a fresh, fully briefed
+        # session instead of going to the inbox. Off for local runs, where a missing session means a person
+        # finished the task by hand.
+        self.feedback_without_session = False
         self.notifier = Notifier(lambda: self.config, self._task_title,
                                  lambda text: self.store.emit("warning", {"text": text}, persist=False))
         self.store.listeners.append(self._on_store_event)
@@ -2035,6 +2039,16 @@ class Engine:
                 continue
             await self._react_to_pr(t, st)
 
+    async def poll_pr(self, number: int) -> str | None:
+        """Check one pull request now (a workflow reacting to a PR event, G2). Returns the task it belongs to, or
+        None if no open task landed as that pull request."""
+        for t in self.store.tasks():
+            if t.pr_number == number and t.status in (Status.PR_OPEN, Status.ERROR):
+                st = await asyncio.to_thread(self._gh().status, number)
+                await self._react_to_pr(t, st)
+                return t.id
+        return None
+
     async def _react_to_pr(self, t: Task, st: Any) -> None:
         if st.state == "MERGED":
             await self._pr_merged(t, getattr(st, "merge_commit", ""))
@@ -2056,7 +2070,8 @@ class Engine:
             text = "\n\n".join(f"- {f['author'] or 'someone'} ({f['kind']}{', ' + f['path'] if f['path'] else ''}):"
                                f" {f['body']}" for f in new)
             self.store.emit("pr", {"state": "feedback", "url": t.pr_url, "count": len(new)}, task_id=t.id)
-            if str(self.config.get("pr.review_comments") or "agent") == "agent" and t.session_id:
+            if str(self.config.get("pr.review_comments") or "agent") == "agent" and \
+                    (t.session_id or self.feedback_without_session):
                 self.merger.close_open(t.id, merge.OpState.FAILED_CHECKS, "the pull request got review feedback")
                 await self._gate_failed(t.id, "pr_review", text, enforce_limit=False)
             else:
@@ -2075,7 +2090,7 @@ class Engine:
                                    "checks": [c["name"] for c in st.failed_checks]}, task_id=t.id)
             self.merger.close_open(t.id, merge.OpState.FAILED_CHECKS, f"CI failed on pull request #{t.pr_number}",
                                    actor="ci")
-            if tries < int(self.config.get("pr.ci_retries", 2) or 0) and t.session_id:
+            if tries < int(self.config.get("pr.ci_retries", 2) or 0) and (t.session_id or self.feedback_without_session):
                 self.store.set_setting(key, tries + 1)
                 await self._gate_failed(t.id, "ci", text, enforce_limit=False)
             else:
@@ -2099,7 +2114,7 @@ class Engine:
         if stage == "merge" and "not on" in output:
             self._fail(task_id, f"cannot merge: {output}", actor="git")
             return
-        if (enforce_limit and t.fix_attempts >= max_fix) or not t.session_id:
+        if (enforce_limit and t.fix_attempts >= max_fix) or not (t.session_id or self.feedback_without_session):
             more = {"stage": stage, "files": _scope_files(output)} if stage == "scope" else None
             if extra:
                 more = {"stage": stage, **(more or {}), **extra}

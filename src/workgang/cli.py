@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import secrets
 import subprocess
 import sys
@@ -26,9 +27,9 @@ def _engine(args: argparse.Namespace) -> Engine:
         from .runner.fake import FakeRunner
         runner = FakeRunner()
     e = Engine(repo, runner=runner)
+    e.init_project()   # may reload the config, so --fake is applied after it
     if getattr(args, "fake", False):
         e.config.data["claude"]["runner"] = "fake"
-    e.init_project()
     e.sync_from_files()
     return e
 
@@ -414,6 +415,9 @@ def cmd_mode(args: argparse.Namespace) -> None:
 
 def cmd_run(args: argparse.Namespace) -> None:
     """Headless: run the scheduler until nothing more can start."""
+    from . import ci
+    if ci.in_ci(getattr(args, "ci", False)):
+        sys.exit(_run_ci(args))
     e = _engine(args)
     e.recover()
     if args.mode:
@@ -423,6 +427,107 @@ def cmd_run(args: argparse.Namespace) -> None:
         await e.wait_idle(timeout=args.timeout)
     asyncio.run(go())
     cmd_status(argparse.Namespace(**{**vars(args), "json": False}))
+
+
+def _run_ci(args: argparse.Namespace) -> int:
+    """`workgang run` in a CI job (G2, T66): refusals first, a deadline, work kept across runners, exit codes."""
+    from . import ci
+    had_state = (Path(args.repo).resolve() / ".workgang" / "state.db").exists()
+    if not had_state and not args.fresh:   # before the engine exists, so a refused run leaves no empty state.db
+        err = ci.missing_state()
+        if os.environ.get("GITHUB_ACTIONS"):
+            print(f"::error title=Workgang::{ci.annotation(str(err))}")
+        print(f"error: {err}", file=sys.stderr)
+        return ci.EXIT_ERROR
+    e = _engine(args)
+    mode = Mode(args.mode) if args.mode else Mode.UNATTENDED
+    if args.max_tasks is not None or args.max_usd is not None:
+        e.set_caps(mode, max_tasks=args.max_tasks, max_usd=args.max_usd)
+    try:
+        ci.preflight(e, mode, had_state=had_state, fresh=args.fresh)
+    except ci.CIRefusal as err:
+        if os.environ.get("GITHUB_ACTIONS"):
+            print(f"::error title=Workgang::{ci.annotation(str(err))}")
+        print(f"error: {err}", file=sys.stderr)
+        return ci.EXIT_ERROR
+    restored = ci.restore_wip(e)
+    forgotten = ci.forget_sessions(e)
+    if restored or forgotten:
+        print(f"restored work in progress for {', '.join(restored) or 'no tasks'}; "
+              f"{len(forgotten)} earlier session(s) can't be resumed here, those tasks get a full briefing")
+    e.recover()
+    e.set_mode(mode)
+    e.feedback_without_session = True
+    before = ci.snapshot(e)
+    limit = args.max_minutes * 60 if args.max_minutes else args.timeout
+
+    async def work() -> None:
+        if args.pr:
+            tid = await e.poll_pr(args.pr)
+            print(f"pull request #{args.pr}: " + (f"task {tid}" if tid else "no open task landed as it"))
+            await ci.finish_task(e, tid)
+        else:
+            await e.poll_prs(force=True)   # every open pull request once, then the normal run
+            await e.wait_idle(timeout=args.timeout + 60)
+
+    async def go() -> bool:
+        try:
+            await asyncio.wait_for(work(), timeout=limit)
+            return False
+        except TimeoutError:
+            await e.shutdown()
+            return True
+    stopped = asyncio.run(go())
+    if stopped:
+        e.recover()   # interrupted tasks go back to ready, their worktrees kept for save_wip
+    pushed = ci.save_wip(e)
+    if pushed:
+        print(f"saved work in progress for {', '.join(pushed)}")
+    o = ci.outcome(e, mode, before, stopped=stopped)
+    ci.report(o)
+    cmd_status(argparse.Namespace(**{**vars(args), "json": False}))
+    return o.code
+
+
+def cmd_state(args: argparse.Namespace) -> None:
+    """Save, restore or check a state snapshot (for keeping state between CI runs)."""
+    from . import statesnap
+    from .config import Config
+    from .redact import Redactor
+    repo = Path(args.repo).resolve()
+    db, snap = repo / ".workgang" / "state.db", Path(args.dir).resolve()
+    try:
+        if args.action == "save":
+            m = statesnap.save(db, snap, Redactor.from_env(cfg=Config.load(repo)))
+        elif args.action == "restore":
+            m = statesnap.restore(snap, db)
+        else:
+            m = statesnap.check(snap)
+    except statesnap.SnapshotError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(m, indent=2) if args.json else
+          f"{args.action}: ok (Workgang {m['workgang']}, database version {m['db_version']}, {m['bytes']:,} bytes)")
+
+
+def cmd_github(args: argparse.Namespace) -> None:
+    """The inbox on GitHub issues (an optional extra for CI runs)."""
+    from . import inbox_github
+    from .github import GitHubError
+    e = _engine(args)
+    gh = e._gh()
+    try:
+        if args.action == "sync-inbox":
+            r = inbox_github.sync(e, gh)
+            print(f"opened {len(r.opened)} issue(s), closed {len(r.closed)}")
+        else:
+            r = asyncio.run(inbox_github.respond(e, gh, issue=args.issue or None))
+            print(f"answered {len(r.answered)} item(s), refused {len(r.refused)} comment(s)")
+            for why in r.refused:
+                print(f"  refused {why}")
+    except GitHubError as err:
+        print(f"error: {err}", file=sys.stderr)
+        sys.exit(1)
 
 
 def cmd_skills(args: argparse.Namespace) -> None:
@@ -645,6 +750,23 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--mode", choices=[m.value for m in Mode])
     p.add_argument("--timeout", type=float, default=3600)
     p.add_argument("--fake", action="store_true")
+    p.add_argument("--ci", action="store_true",
+                   help="CI mode (also WORKGANG_CI=1): refusals, exit codes 0/1/2, job summary, "
+                        "work in progress kept across runners")
+    p.add_argument("--max-minutes", type=float, default=0,
+                   help="CI mode: stop at this deadline; interrupted tasks carry on next run")
+    p.add_argument("--fresh", action="store_true", help="CI mode: allow a run with no restored state (first run)")
+    p.add_argument("--max-tasks", type=int, default=None, help="CI mode: set the cap on tasks for this mode")
+    p.add_argument("--max-usd", type=float, default=None, help="CI mode: set the spending cap for this mode")
+    p.add_argument("--pr", type=int, default=0,
+                   help="CI mode: only follow up this pull request (CI result, review, merge), then stop")
+    p = add("github", cmd_github, "the inbox on GitHub issues: post new items, take answers from comments (for CI)")
+    p.add_argument("action", choices=["sync-inbox", "respond"])
+    p.add_argument("--issue", type=int, default=0, help="respond: only this issue (default: every open one)")
+    p = add("state", cmd_state, "save, restore or check a state snapshot (keeps state between CI runs)")
+    p.add_argument("action", choices=["save", "restore", "check"])
+    p.add_argument("dir", help="snapshot folder (state.db + manifest.json)")
+    p.add_argument("--json", action="store_true")
     p = add("migrate", cmd_migrate, "import existing plans and tasks (Task Master, Backlog.md, spec-kit, TODO.md ...)")
     p.add_argument("--apply", action="store_true", help="create the plans and tasks (default: dry run)")
     p.add_argument("--json", action="store_true")
