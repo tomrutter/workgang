@@ -714,6 +714,11 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
     ]
     if (STATIC / "assets").exists():
         routes.append(Mount("/assets", StaticFiles(directory=STATIC / "assets"), name="assets"))
+    if (STATIC / "icons").exists():          # home-screen web app (T106): manifest and icons, no service worker
+        routes.append(Mount("/icons", StaticFiles(directory=STATIC / "icons"), name="icons"))
+    if (STATIC / "manifest.webmanifest").exists():
+        routes.append(Route("/manifest.webmanifest", lambda _r: FileResponse(
+            STATIC / "manifest.webmanifest", media_type="application/manifest+json")))
     routes.append(Route("/{path:path}", spa))
     # RequestGuard is outermost: it runs before the token check and for every route, WebSockets included.
     return Starlette(routes=routes, lifespan=lifespan,
