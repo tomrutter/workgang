@@ -1,0 +1,1 @@
+A restart after a crash during worktree removal at the end of a merge no longer leaves the task's `workgang/<task>` branch behind. Found by the new crash tests, which crash at every merge, pull-request, finish and rollback step (fault points in `workgang.faults`), restart, crash once more during reconciliation, and check that the end state matches an uninterrupted run.

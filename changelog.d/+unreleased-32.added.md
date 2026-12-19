@@ -1,0 +1,1 @@
+`workgang demo --scenario <name>` serves an end-to-end demonstration scenario: a copy of a small sample project with a bare remote, a gate that runs its tests, and a scripted plan for the fake agent. The first scenario is `smoke`; the six demonstrations follow. The same scenarios run as real `workgang` processes in a new end-to-end CI workflow on Windows, macOS and Linux.

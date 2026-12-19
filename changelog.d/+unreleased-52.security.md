@@ -1,0 +1,1 @@
+Secrets are redacted from events when they are written (best effort) and again on export: values of secret-looking environment variables and of `[redact] env` names, secret config values, known key and token formats, `Authorization` headers, URL passwords and `token=` query values become `[redacted:<kind>]`. Commit SHAs and file paths are kept.

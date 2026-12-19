@@ -72,7 +72,10 @@ jobs:
         with:
           name: dist
           path: dist/
-      - name: Extract release notes from CHANGELOG.md
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build release notes (CHANGELOG.md section, plus any uncollected changelog.d fragments)
         run: |
           version="${GITHUB_REF_NAME#v}"
           awk -v v="$version" '
@@ -80,6 +83,12 @@ jobs:
             on && /^## \[/ { exit }
             on { print }
           ' CHANGELOG.md > notes.md
+          if [ -n "$(find changelog.d -name '*.md' ! -name README.md -print -quit)" ]; then
+            # Fragments not yet collected by the release PR: build this release's notes from them as well.
+            python -m pip install --quiet "towncrier>=24.8"
+            python -m towncrier build --draft --version "$version" | sed -n '/^## \[/,$p' | sed '1d' >> notes.md
+            echo "::warning::changelog.d still has fragments; run 'towncrier build --version $version --yes' in the release PR"
+          fi
           test -s notes.md || echo "See CHANGELOG.md." > notes.md
       - name: Publish the GitHub release
         env:

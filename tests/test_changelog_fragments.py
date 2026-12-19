@@ -1,49 +1,41 @@
-"""Changelog fragments (changelog.d/) and scripts/changelog.py."""
-import importlib.util
+"""Changelog fragments in changelog.d/ are valid towncrier fragments and render (changelog.d/README.md)."""
+import re
+import subprocess
+import sys
+import tomllib
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
-spec = importlib.util.spec_from_file_location("changelog_script", ROOT / "scripts" / "changelog.py")
-changelog = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(changelog)
-
-BASE = """# Changelog
-
-## [Unreleased]
-
-### Added
-- Old entry.
-
-## [0.2.0] - 2026-12-17
-
-### Added
-- Earlier.
-"""
 
 
-def test_repository_fragments_are_well_formed():
-    assert changelog.check() == []
+def _types():
+    cfg = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["towncrier"]
+    return [t["directory"] for t in cfg["type"]]
 
 
-def test_release_merges_unreleased_and_fragments(tmp_path):
-    (tmp_path / "CHANGELOG.md").write_text(BASE, encoding="utf-8")
-    d = tmp_path / "changelog.d"
-    d.mkdir()
-    (d / "README.md").write_text("ignored", encoding="utf-8")
-    (d / "T10.fixed.md").write_text("- A fix.\n", encoding="utf-8")
-    (d / "T46.added.md").write_text("- Metrics.\n", encoding="utf-8")
-    section = changelog.release("0.3.0", "2026-12-20", root=tmp_path)
-    text = (tmp_path / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert text.index("## [Unreleased]") < text.index("## [0.3.0] - 2026-12-20") < text.index("## [0.2.0]")
-    assert "### Added\n- Old entry.\n- Metrics.\n\n### Fixed\n- A fix.\n" in section
-    assert text.count("- Earlier.") == 1
-    assert [p.name for p in d.iterdir()] == ["README.md"]
+def test_every_fragment_has_a_known_type_and_text():
+    types = _types()
+    name = re.compile(r"^(\+?[A-Za-z0-9][A-Za-z0-9_.-]*?)\.(" + "|".join(types) + r")(\.\d+)?\.md$")
+    bad = []
+    for p in sorted((ROOT / "changelog.d").iterdir()):
+        if p.name == "README.md":
+            continue
+        if not name.match(p.name):
+            bad.append(f"{p.name}: name it <task>.<type>.md with type one of {', '.join(types)}")
+        elif not p.read_text(encoding="utf-8").strip():
+            bad.append(f"{p.name}: empty")
+    assert bad == []
 
 
-def test_bad_fragment_names_are_reported(tmp_path):
-    d = tmp_path / "changelog.d"
-    d.mkdir()
-    (d / "T1.misc.md").write_text("- x\n", encoding="utf-8")
-    (d / "T2.added.md").write_text("  \n", encoding="utf-8")
-    problems = changelog.check(tmp_path)
-    assert len(problems) == 2 and "T1.misc.md" in problems[0] and "empty" in problems[1]
+def test_changelog_keeps_the_towncrier_marker():
+    assert "<!-- towncrier release notes start -->" in (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+
+
+def test_towncrier_renders_a_draft():
+    pytest.importorskip("towncrier")
+    r = subprocess.run([sys.executable, "-m", "towncrier", "build", "--draft", "--version", "9.9.9"], cwd=ROOT,
+                       capture_output=True, text=True, encoding="utf-8", check=False)
+    assert r.returncode == 0, r.stderr
+    assert "## [9.9.9] - " in r.stdout

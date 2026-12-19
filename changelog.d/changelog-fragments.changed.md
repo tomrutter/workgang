@@ -1,1 +1,0 @@
-- Changelog entries now go in small files under `changelog.d/` (`<name>.<type>.md`), merged into `CHANGELOG.md` by `python scripts/changelog.py release X.Y.Z`, so pull requests no longer conflict on the changelog.

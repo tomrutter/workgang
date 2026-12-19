@@ -1,0 +1,1 @@
+A docs page, [Running in GitHub Actions (optional)](https://tomrutter.github.io/workgang/github-actions/), and `CI:` checks in `workgang doctor` when `WORKGANG_CI` is set: authentication, where merged work lands, caps, a GitHub token, and a full-history checkout.

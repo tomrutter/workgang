@@ -1,0 +1,1 @@
+Integration candidates are reproducible and say who is blamed and why (T94): cherry-picks keep the source commit's committer date, so the same tasks on the same main give the same candidate; the candidate records each task's validated, base and applied commits; a failure blames a task only when it fails alone, with the reason in its feedback, and a batch failure blames no one.
