@@ -1,0 +1,197 @@
+"""End-to-end harness (T83; design .workgang/reviews/T82.md).
+
+A :class:`Demo` seeds a scenario from ``workgang.demos`` in a temporary folder (repository plus bare remote) and
+drives the real ``workgang`` process through ``entry.py``: start it, hold it at a fault point, kill it, restart
+it, answer it through the CLI. Assertions read ``state.db`` only once no process is running. :meth:`Demo.report`
+writes the per-run report (JSON and markdown) that the live tier writes too.
+"""
+from __future__ import annotations
+
+import itertools
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from workgang import __version__, demos, merge
+from workgang.models import TRANSITIONS, Status
+from workgang.store import Store
+
+ENTRY = Path(__file__).resolve().parent / "entry.py"
+
+
+def git(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+
+
+class Demo:
+    def __init__(self, root: Path, scenario: str):
+        self.root = Path(root)
+        self.scenario = scenario
+        self.repo = demos.seed(self.root, scenario)
+        self.origin = self.root / "origin.git"
+        self.markers = self.root / "markers"
+        self.markers.mkdir()
+        self.started = time.time()
+        self.runs = 0
+        self.kills = 0
+        self._procs: list[subprocess.Popen] = []
+
+    # -- processes ------------------------------------------------------------------------------------------------
+    def env(self) -> dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if k not in ("WORKGANG_CI", "GITHUB_ACTIONS")}
+        env["PYTHONUNBUFFERED"] = "1"
+        return env
+
+    def command(self, *args: str, holds: tuple[str, ...] = ()) -> list[str]:
+        argv = [sys.executable, str(ENTRY)]
+        for h in holds:
+            argv += ["--hold", h, str(self.marker(h))]
+        return argv + list(args)
+
+    def marker(self, hold: str) -> Path:
+        return self.markers / (hold.replace("@", "_") + ".held")
+
+    def start(self, *args: str, holds: tuple[str, ...] = ()) -> subprocess.Popen:
+        """Start ``workgang <args>`` (default: an unattended run until idle)."""
+        args = args or ("run", "--repo", str(self.repo), "--mode", "unattended", "--fake", "--timeout", "120")
+        log = open(self.root / f"run{self.runs + 1}.log", "w", encoding="utf-8")   # noqa: SIM115
+        p = subprocess.Popen(self.command(*args, holds=holds), cwd=self.root, env=self.env(),
+                             stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        p.log = log  # type: ignore[attr-defined]
+        self.runs += 1
+        self._procs.append(p)
+        return p
+
+    def wait(self, p: subprocess.Popen, timeout: float = 180) -> int:
+        try:
+            return p.wait(timeout=timeout)
+        finally:
+            p.log.close()  # type: ignore[attr-defined]
+
+    def run(self, *args: str, timeout: float = 180) -> int:
+        """Start and wait; raises with the log if it fails or times out."""
+        p = self.start(*args)
+        try:
+            code = self.wait(p, timeout)
+        except subprocess.TimeoutExpired:
+            self.kill(p)
+            raise AssertionError(f"workgang did not finish in {timeout}s:\n{self.last_log()}") from None
+        assert code == 0, f"workgang exited {code}:\n{self.last_log()}"
+        return code
+
+    def hold(self, point: str, timeout: float = 120) -> subprocess.Popen:
+        """Start a run that stops at ``point`` (``name`` or ``name@N``) and return it once it is there."""
+        p = self.start(holds=(point,))
+        deadline = time.time() + timeout
+        while not self.marker(point).exists():
+            if p.poll() is not None:
+                raise AssertionError(f"workgang exited {p.returncode} before reaching {point}:\n{self.last_log()}")
+            if time.time() > deadline:
+                self.kill(p)
+                raise AssertionError(f"workgang did not reach {point} in {timeout}s:\n{self.last_log()}")
+            time.sleep(0.05)
+        return p
+
+    def kill(self, p: subprocess.Popen) -> None:
+        """Kill the process outright (TerminateProcess on Windows, SIGKILL elsewhere): no clean-up runs."""
+        if p.poll() is None:
+            p.kill()
+            self.kills += 1
+        p.wait()
+        p.log.close()  # type: ignore[attr-defined]
+
+    def stop_all(self) -> None:
+        for p in self._procs:
+            if p.poll() is None:
+                self.kill(p)
+
+    def last_log(self) -> str:
+        return (self.root / f"run{self.runs}.log").read_text(encoding="utf-8", errors="replace")[-6000:]
+
+    # -- state ----------------------------------------------------------------------------------------------------
+    def store(self) -> Store:
+        assert all(p.poll() is not None for p in self._procs), "read state only when no workgang process runs"
+        return Store(self.repo / ".workgang" / "state.db")
+
+    def main_sha(self) -> str:
+        return git(self.repo, "rev-parse", "main")
+
+    # -- assertions -----------------------------------------------------------------------------------------------
+    def assert_consistent(self) -> None:
+        """What every scenario must leave behind, however it was interrupted."""
+        s = self.store()
+        try:
+            assert not s.merge_ops(open_only=True), "an operation is still open"
+            ops = {o["id"]: o for o in s.merge_ops()}
+            for t in s.tasks():
+                for ev in s.events(t.id, limit=100000):
+                    if ev["op_id"]:
+                        assert ev["op_id"] in ops, ev
+                    if ev["type"] == "status" and ev["prev_state"] and ev["prev_state"] != ev["new_state"]:
+                        assert Status(ev["new_state"]) in TRANSITIONS[Status(ev["prev_state"])], ev
+                landed = [o for o in s.merge_ops(t.id) if o["kind"] != "rollback" and o["state"] == "COMPLETED"]
+                assert len(landed) <= 1, f"{t.id} landed {len(landed)} times"
+                if t.status == Status.DONE and landed:
+                    assert git(self.repo, "merge-base", "--is-ancestor", landed[0]["landed_sha"], "main") == ""
+                    merged = [x for x in s.events(t.id, limit=100000) if x["type"] == "merged"]
+                    assert len(merged) == 1, f"{t.id} has {len(merged)} merged events"
+            for op in ops.values():
+                order = [ev["new_state"] for ev in s.merge_op_events(op["id"])
+                         if ev["type"] == "merge_step" and ev["new_state"]]
+                S = merge.OpState
+                for a, b in itertools.pairwise(order):
+                    assert b == a or S(b) in merge.OP_TRANSITIONS[S(a)], (op["id"], order)
+            if all(t.status in (Status.DONE, Status.CANCELLED) for t in s.tasks()):
+                worktrees = [ln for ln in git(self.repo, "worktree", "list", "--porcelain").splitlines()
+                             if ln.startswith("worktree ")]
+                assert len(worktrees) == 1, worktrees
+                assert git(self.repo, "branch", "--list", "workgang/*") == ""
+        finally:
+            s.db.close()
+        assert git(self.repo, "status", "--porcelain", "--untracked-files=no") == "", "checkout is not at main"
+        tests = subprocess.run(demos.gate_command(), shell=True, cwd=self.repo, capture_output=True, text=True)
+        assert tests.returncode == 0, f"the project's tests fail on main:\n{tests.stdout}{tests.stderr}"
+
+    # -- report ---------------------------------------------------------------------------------------------------
+    def report(self, name: str = "") -> dict:
+        """Write report.json and report.md under the run folder (and under $WORKGANG_E2E_REPORTS if set)."""
+        s = self.store()
+        try:
+            tasks = []
+            for t in s.tasks():
+                done = [o for o in s.merge_ops(t.id) if o["state"] == "COMPLETED" and o["kind"] != "rollback"]
+                evs = s.events(t.id, limit=100000)
+                tasks.append({
+                    "id": t.id, "title": t.title, "kind": str(t.kind), "status": str(t.status),
+                    "landed_sha": done[-1]["landed_sha"] if done else "",
+                    "evidence": [{"check": x["check_id"], "status": x["status"], "sha": x["sha"]}
+                                 for x in s.evidence(t.id)],
+                    "cost_usd": t.cost_usd, "fix_attempts": t.fix_attempts, "events": len(evs),
+                    "answers": sum(1 for i in s.inbox(open_only=False, task_id=t.id) if i.response),
+                })
+        finally:
+            s.db.close()
+        rep = {"scenario": self.scenario, "tier": "scripted", "workgang": __version__,
+               "platform": sys.platform, "python": sys.version.split()[0], "main": self.main_sha(),
+               "elapsed_s": round(time.time() - self.started, 2), "runs": self.runs, "kills": self.kills,
+               "human_interventions": sum(t["answers"] for t in tasks), "tasks": tasks}
+        md = [f"# {self.scenario} ({rep['tier']})", "",
+              f"Workgang {rep['workgang']}, {rep['platform']}, Python {rep['python']}; main at `{rep['main'][:12]}`; "
+              f"{rep['elapsed_s']} s; {rep['runs']} process run(s), {rep['kills']} kill(s); "
+              f"{rep['human_interventions']} human intervention(s).", "",
+              "| Task | Status | Landed | Evidence | Cost | Fix attempts |", "|---|---|---|---|---|---|"]
+        for t in tasks:
+            ev = ", ".join(f"{x['check']} {x['status']}" for x in t["evidence"]) or "none"
+            md.append(f"| {t['id']} {t['title']} | {t['status']} | `{t['landed_sha'][:12]}` | {ev} | "
+                      f"${t['cost_usd']:.2f} | {t['fix_attempts']} |")
+        out_dirs = [self.root]
+        if os.environ.get("WORKGANG_E2E_REPORTS"):
+            out_dirs.append(Path(os.environ["WORKGANG_E2E_REPORTS"]) / (name or self.scenario))
+        for d in out_dirs:
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "report.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+            (d / "report.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+        return rep

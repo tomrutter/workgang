@@ -590,6 +590,14 @@ def cmd_mcp(args: argparse.Namespace) -> None:
 def cmd_demo(args: argparse.Namespace) -> None:
     """Spin up a throwaway repo with the fake runner and sample tasks, then serve it."""
     root = Path(tempfile.mkdtemp(prefix="workgang-demo-"))
+    if args.scenario:   # an end-to-end demonstration scenario (.workgang/reviews/T82.md)
+        from . import demos
+        repo = demos.seed(root, args.scenario)
+        sc = demos.SCENARIOS[args.scenario]
+        print(f"Scenario {sc.name}: {sc.title}\n{sc.summary}\nDemo repo at {repo}")
+        cmd_serve(argparse.Namespace(repo=str(repo), host=args.host, port=args.port, token="", open=args.open,
+                                     fake=True))
+        return
     repo = root / "demo"
     repo.mkdir()
     for c in (["init", "-b", "main"], ["config", "user.email", "demo@example.com"], ["config", "user.name", "Demo"]):
@@ -643,6 +651,11 @@ def cmd_demo(args: argparse.Namespace) -> None:
     e.set_session_budget(1.5)
     print(f"Demo repo at {repo}")
     cmd_serve(argparse.Namespace(repo=str(repo), host=args.host, port=args.port, token="", open=args.open, fake=True))
+
+
+def _demo_names() -> list[str]:
+    from . import demos
+    return sorted(demos.SCENARIOS)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -772,6 +785,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--open", action="store_true")
+    p.add_argument("--scenario", default="", choices=["", *_demo_names()], metavar="NAME",
+                   help="serve an end-to-end demonstration scenario instead: " + ", ".join(_demo_names()))
     p.set_defaults(fn=cmd_demo)
 
     args = ap.parse_args(argv)
