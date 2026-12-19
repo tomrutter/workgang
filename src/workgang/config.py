@@ -165,6 +165,13 @@ DEFAULTS: dict[str, Any] = {
     # localhost, loopback and IP addresses are always allowed; "*" turns the check off.
     # require_key: `workgang serve` makes a fresh control key each run and puts it in the URL it prints and opens;
     # requests that change something must carry it (sessions never get it). false = any local program may.
+    # T101 (design T98): finished tasks' runtime data is pruned at `run`/`serve` start and daily, each category at
+    # its own age in days (0 = keep forever). Committed plans and tasks are never pruned.
+    "retention": {"transcripts_days": 30, "prompts_days": 90, "events_days": 0, "evidence_days": 90,
+                  "uploads_days": 90},
+    # auto: "daily" = a backup at `run`/`serve` start when none is a day old, or "off". Rotation keeps the newest
+    # `keep` automatic backups and any from the last `keep_days` days; other backups are never rotated.
+    "backup": {"auto": "daily", "keep": 10, "keep_days": 7},
     "server": {"host": "127.0.0.1", "port": 8765, "token": "", "allowed_hosts": [], "require_key": True,
                # T109: beyond loopback, only these clients (CIDRs) may connect; empty = private ranges + Tailscale
                "allowed_clients": [],
