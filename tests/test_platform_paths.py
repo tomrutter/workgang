@@ -49,8 +49,6 @@ def test_write_refusal_follows_the_filesystem(tmp_path, ci):
     assert not ok and "lib/app.py" in why
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Windows resolves Src to the real src folder (realpath), so a "
-                    "case-sensitive filesystem can't be simulated there")
 def test_write_refusal_on_a_case_sensitive_filesystem(tmp_path, cs):
     root = tmp_path / "wt"
     (root / "src").mkdir(parents=True)

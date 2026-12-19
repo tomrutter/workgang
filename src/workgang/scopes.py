@@ -169,6 +169,11 @@ def under(path: str, root: str, ci: bool | None = None) -> str | None:
             return None
     except ValueError:      # different drive on Windows
         return None
+    # The tail keeps the caller's spelling where only case differs: Windows' realpath returns the on-disk case
+    # ("Src" -> "src"), which would hide a wrong-case path on a case-sensitive folder.
+    given, given_root = nfc(os.path.abspath(p)), nfc(os.path.abspath(root))
+    if os.path.normcase(given) == os.path.normcase(real) and os.path.normcase(given_root) == os.path.normcase(base):
+        real, base = given, given_root
     tail = Path(real).parts[len(Path(base).parts):]   # by components: case folding can change a name's length
     return norm("/".join(tail))
 
