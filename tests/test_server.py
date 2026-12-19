@@ -307,7 +307,16 @@ def test_task_detail_and_board_show_acceptance_evidence_and_waivers(engine):
         looks = {x["id"]: x for x in r.json()["report"]["checks"]}["looks"]
         assert looks["state"] == "waived" and looks["waiver"]["by"] == "Tom"
         assert looks["waiver"]["reason"] == "eyeballed it" and looks["waiver"]["at"]
-        assert c.get("/api/state").json()["tasks"][0]["acceptance_summary"]["state"] == "passed"
+        # the waiver lets the merge carry on in the background: a decisions.md commit moves main, so the gate
+        # re-runs the checks on the rebased candidate and the badge reads "pending" until that evidence is in
+        deadline, state = time.monotonic() + 20, ""
+        while time.monotonic() < deadline:
+            board = {x["id"]: x for x in c.get("/api/state").json()["tasks"]}
+            state = board[t.id]["acceptance_summary"]["state"]
+            if state == "passed":
+                break
+            time.sleep(0.1)
+        assert state == "passed"
 
 
 def test_a_new_commit_makes_command_evidence_stale(engine):
