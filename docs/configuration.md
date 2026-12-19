@@ -101,6 +101,24 @@ Under every profile, a session's shell commands and `WebFetch` calls that name W
 
 A program that an allowed command starts runs as your user, so with enough effort it could still find the key (for example in your browser's history) or change `state.db` directly. Only the `sandboxed` profile will close that.
 
+## Retention and automatic backups
+
+```toml
+[retention]              # days; 0 = keep forever (finished tasks only)
+transcripts_days = 30
+prompts_days = 90
+events_days = 0
+evidence_days = 90
+uploads_days = 90
+
+[backup]
+auto = "daily"           # a backup at `run`/`serve` start when none is a day old; "off" to stop
+keep = 10                # rotation keeps the newest 10 automatic backups
+keep_days = 7            # and any from the last 7 days
+```
+
+Pruning runs once a day at `run` or `serve` start, and `workgang data prune` runs it on demand. Committed plans and tasks are never pruned. See [Your data](backup-and-data.md#backups-and-retention).
+
 ## The web server
 
 ```toml

@@ -19,7 +19,7 @@ The page is updated when a task on this list lands, and in full before each rele
 | [CI and pull-request recovery](#ci-and-pull-request-recovery) | Partial | T10, T58 |
 | [Windows, macOS and Linux](#windows-macos-and-linux) | Partial | T75–T81 |
 | [Upgrade compatibility](#upgrade-compatibility) | Done for `.workgang/` files | T51, T53 for the API |
-| [Data export and deletion](#data-export-and-deletion) | Not started | T12, T54, T98, T100, T101 |
+| [Data export and deletion](#data-export-and-deletion) | Partial | T12, T54, T98, T100, T101 |
 
 "Done" means the behaviour exists, is documented and has tests that exercise it. "Partial" means some of it exists, or it exists without tests for the parts that matter most. "Not started" means there is nothing yet beyond documentation of the gap.
 
@@ -137,8 +137,8 @@ What is not covered: fixtures exist only for files written by 0.1.0, and the HTT
 
 ## Data export and deletion
 
-**Not started.** There is no export command. Plans and tasks are markdown files in your repository, and the HTTP API returns tasks and their events as JSON, but nothing exports a task's full history, and nothing redacts it. There is no command to delete a project's runtime data: you remove `.workgang/state.db` yourself, and the backups that `workgang upgrade` leaves in `.git/workgang-backups/` stay until you delete them.
+**Partial.** `workgang data` inspects, exports, purges and resets runtime data ([Your data](backup-and-data.md)). Exports are redacted, and prompt bodies and transcripts are left out unless asked. Purge deletes by category and date for finished tasks, then checkpoints the WAL and vacuums, so deleted text doesn't stay in the database files. With `--backups` it also removes the backups that could still hold it. Reset removes all runtime state after confirmation, taking a backup first. `[retention]` settings prune finished tasks' data per category once a day at `run`/`serve` start, after a daily automatic backup with rotation. Still missing: `workgang backup`/`restore` (T99).
 
-- Tests: none.
-- Docs: none beyond [Compatibility and upgrades](compatibility.md), which says where backups are kept.
-- Changed by: T12 (task timeline, JSON export and redaction), T54 (export and automation hooks), T100 (`workgang data` inspect, export, purge and reset), T101 (retention settings).
+- Tests: `tests/test_data_commands.py`, including a canary string that, once purged, is found in no file under `.workgang/` or the backups folder (WAL included).
+- Docs: [Your data](backup-and-data.md), [Compatibility and upgrades](compatibility.md).
+- Changed by: T12 (task timeline, JSON export and redaction), T54 (export and automation hooks), T100 (`workgang data` inspect, export, purge and reset), T101 (retention settings, automatic backups and rotation).

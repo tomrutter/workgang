@@ -503,6 +503,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         sys.exit(_run_ci(args))
     e = _engine(args)
     e.recover()
+    e.housekeeping()   # T101: daily backup and retention, before anything starts
     if args.mode:
         e.set_mode(Mode(args.mode))
 
@@ -539,6 +540,7 @@ def _run_ci(args: argparse.Namespace) -> int:
         print(f"restored work in progress for {', '.join(restored) or 'no tasks'}; "
               f"{len(forgotten)} earlier session(s) can't be resumed here, those tasks get a full briefing")
     e.recover()
+    e.housekeeping(take_backup=False)   # retention keeps the cached state small; the cache is the backup here
     e.set_mode(mode)
     e.feedback_without_session = True
     before = ci.snapshot(e)
@@ -591,6 +593,67 @@ def cmd_state(args: argparse.Namespace) -> None:
         sys.exit(1)
     print(json.dumps(m, indent=2) if args.json else
           f"{args.action}: ok (Workgang {m['workgang']}, database version {m['db_version']}, {m['bytes']:,} bytes)")
+
+
+def cmd_data(args: argparse.Namespace) -> None:
+    """Inspect, export, purge or reset Workgang's runtime data (T100)."""
+    from . import datacmd
+    repo = Path(args.repo).resolve()
+    try:
+        if args.action == "inspect":
+            info = datacmd.inspect(repo)
+            print(json.dumps(info, indent=2) if args.json else datacmd.render_inspect(info))
+            return
+        if args.action == "export":
+            from .config import Config
+            from .redact import Redactor
+            if not args.out:
+                sys.exit("error: data export needs --out FOLDER")
+            out = datacmd.export(repo, Path(args.out).resolve(), transcripts=args.transcripts,
+                                 prompts=args.include_prompts, redactor=Redactor.from_env(cfg=Config.load(repo)))
+            print(json.dumps(out, indent=2) if args.json else
+                  f"exported {', '.join(out['files'])} to {out['dir']} (transcripts {out['transcripts']}, "
+                  f"prompts {out['prompts']})")
+            return
+        if args.action == "purge":
+            if not args.before:
+                sys.exit("error: data purge needs --before DATE (an ISO date, e.g. 2026-12-01)")
+            cats = [c.strip() for c in args.category.split(",") if c.strip()] if args.category else \
+                list(datacmd.CATEGORIES)
+            out = datacmd.purge(repo, datacmd.parse_date(args.before), cats, task=args.task, backups=args.backups,
+                                no_backup=args.no_backup)
+            if args.json:
+                print(json.dumps(out, indent=2))
+                return
+            d = out["deleted"]
+            print("purged: " + (", ".join(f"{k.replace('_', ' ')} {v}" for k, v in d.items()) or "nothing eligible")
+                  + f" (from {len(out.get('tasks', []))} finished task(s))")
+            if out.get("backup"):
+                print(f"backup first: {out['backup']}")
+            if out.get("backups_kept"):
+                print(f"{out['backups_kept']} backup(s) may still hold purged data; add --backups (and --no-backup) "
+                      "to delete them too")
+            return
+        if args.action == "prune":   # T101: the [retention] settings, now (run/serve do this daily)
+            from .config import Config
+            out = datacmd.prune(repo, Config.load(repo))
+            datacmd.record_retention(repo, out, reason="workgang data prune")
+            if args.json:
+                print(json.dumps(out, indent=2))
+                return
+            if not out["cutoffs"]:
+                print("retention keeps everything (every [retention] setting is 0)")
+                return
+            d = {k: v for k, v in out["deleted"].items() if v}
+            print("pruned: " + (", ".join(f"{k.replace('_', ' ')} {v}" for k, v in d.items()) or "nothing was due"))
+            return
+        out = datacmd.reset(repo, confirm=args.yes, no_backup=args.no_backup)
+        print(json.dumps(out, indent=2) if args.json else
+              f"reset: removed {len(out['removed'])} item(s) and {out['refs']} Workgang branch(es)"
+              + (f"; backup at {out['backup']}" if out.get("backup") else ""))
+    except datacmd.DataError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(2)
 
 
 def cmd_github(args: argparse.Namespace) -> None:
@@ -870,6 +933,19 @@ def main(argv: list[str] | None = None) -> None:
     p = add("github", cmd_github, "the inbox on GitHub issues: post new items, take answers from comments (for CI)")
     p.add_argument("action", choices=["sync-inbox", "respond"])
     p.add_argument("--issue", type=int, default=0, help="respond: only this issue (default: every open one)")
+    p = add("data", cmd_data, "inspect, export, purge or reset Workgang's runtime data (not your committed plans)")
+    p.add_argument("action", choices=["inspect", "export", "purge", "prune", "reset"])
+    p.add_argument("--out", default="", help="export: folder for the JSON files")
+    p.add_argument("--transcripts", action="store_true", help="export: include agent transcripts")
+    p.add_argument("--include-prompts", action="store_true", help="export: keep prompt bodies (default: size+hash)")
+    p.add_argument("--before", default="", help="purge: only data older than this ISO date")
+    p.add_argument("--category", default="", help="purge: comma-separated: transcripts,prompts,events,evidence,"
+                                                  "uploads (default: all)")
+    p.add_argument("--task", default="", help="purge: only this finished task")
+    p.add_argument("--backups", action="store_true", help="purge: also delete backups (they may hold the data)")
+    p.add_argument("--no-backup", action="store_true", help="purge/reset: don't take a backup first")
+    p.add_argument("--yes", action="store_true", help="reset: confirm")
+    p.add_argument("--json", action="store_true")
     p = add("state", cmd_state, "save, restore or check a state snapshot (keeps state between CI runs)")
     p.add_argument("action", choices=["save", "restore", "check"])
     p.add_argument("dir", help="snapshot folder (state.db + manifest.json)")

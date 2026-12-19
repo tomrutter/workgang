@@ -197,7 +197,7 @@ def test_revoking_a_grant_reaches_a_running_session_at_its_next_tool_call(engine
     g = engine.grant_permission(pattern="Bash(make clean*)", scope="project", by="Tom")
     p = engine.create_plan(engine.create_goal("G", "", auto_plan=False).id, "P", "", with_planner=False)
     t = engine.create_task(p.id, "Clean twice", "build",
-                           "fake: permission make clean\nfake: sleep 1.5\nfake: permission make clean -q")
+                           "fake: permission make clean\nfake: wait_mail 60\nfake: permission make clean -q")
     transport = httpx.ASGITransport(app=create_app(engine, start_engine=False))
 
     async def go():
@@ -215,6 +215,7 @@ def test_revoking_a_grant_reaches_a_running_session_at_its_next_tool_call(engine
             assert (await c.get("/api/grants")).json() == []
             (row,) = (await c.get("/api/grants", params={"all": "1"})).json()
             assert row["state"] == "revoked" and row["revoked_by"] == "Tom" and row["uses"] == 1
+        engine.send_message(t.id, "carry on")   # only now does the session make its next tool call
         await idle
 
     run(go())
