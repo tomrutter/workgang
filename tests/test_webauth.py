@@ -217,3 +217,17 @@ def test_terminal_refused_for_a_paired_device(engine, wa):
             with phone.websocket_connect(WS + "/ws/term/T1") as ws:
                 ws.receive_text()
         assert e.value.code == 4403
+
+
+def test_session_counts_as_the_control_key(engine, wa):
+    """With no token, changes need this run's control key (T34); a browser that opened the printed URL trades
+    it for a cookie, which then counts as the key. A session's own `curl` has neither."""
+    app = create_app(engine, start_engine=False, port=8765, control_key="k3y", webauth=wa)
+    with TestClient(app, base_url=LOCAL) as browser:
+        assert browser.put("/api/settings", json={"mode": "paused"}).status_code == 401
+        assert browser.post("/api/session", json={}).status_code == 401
+        r = browser.post("/api/session", json={}, headers={"x-workgang-token": "k3y"})
+        assert r.status_code == 200 and r.json()["device"]["kind"] == "browser"
+        assert browser.put("/api/settings", json={"mode": "paused"}).status_code == 200
+    with TestClient(app, base_url=LOCAL) as script:
+        assert script.put("/api/settings", json={"mode": "attended"}).status_code == 401
