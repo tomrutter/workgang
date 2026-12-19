@@ -20,6 +20,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import procs
+
 BRANCH_PREFIX = "workgang/"
 TAG_PREFIX = "workgang/pre-"
 TRAILER = "Workgang-Task"
@@ -276,8 +278,9 @@ class Git:
         log = []
         for cmd in commands:
             try:
-                p = subprocess.run(cmd, cwd=str(wt), shell=True, capture_output=True, text=True,
-                                   encoding="utf-8", errors="replace", timeout=timeout_s)
+                p = procs.run(cmd, cwd=str(wt), shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+                              timeout=timeout_s)
             except subprocess.TimeoutExpired:
                 return GateResult(False, "gate", "\n".join(log) + f"\n$ {cmd}\n[timed out after {timeout_s}s]")
             log.append(f"$ {cmd}\n{p.stdout}{p.stderr}".rstrip())

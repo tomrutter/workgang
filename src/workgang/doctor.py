@@ -245,6 +245,7 @@ def run_checks(repo: Path, config: Config | None = None) -> list[Check]:
     if sys.platform == "win32" and len(str(wt_root)) > 80:
         add(Check("Path length", "warn", f"worktree folder path is {len(str(wt_root))} characters",
                   "Long paths can break some tools on Windows; set git.worktree_root to a short path like C:\\wt."))
+    out.extend(posix_limit_checks(wt_root))
 
     runner = str(cfg.get("claude.runner", "claude"))
     if runner == "claude":
@@ -330,6 +331,44 @@ def run_checks(repo: Path, config: Config | None = None) -> list[Check]:
         node = _version(["node", "--version"])
         add(Check("Web UI", "warn", "not built" + ("" if node else "; Node.js not found"),
                   "Run `python scripts/build_frontend.py` (needs Node.js 20.19+), or install the wheel from CI."))
+    return out
+
+
+# ---- path length and open files on macOS and Linux (T77) ------------------------------------------------
+PATH_MAX_MAC, SOCKET_MAX_MAC = 1024, 104   # bytes; Linux allows 4096 and 108
+ROOT_HEADROOM = 300                        # what a worktree's own nesting (node_modules, build dirs) may need
+
+
+def posix_limit_checks(wt_root: Path, platform: str = sys.platform, nofile: Any = None) -> list[Check]:
+    """Warn when the worktree root leaves little room under macOS's path and socket-path limits, and when the
+    open-file limit is low and can't be raised. Probes are injectable for the tests."""
+    out: list[Check] = []
+    if platform == "win32":
+        return out
+    n = len(str(wt_root).encode("utf-8"))
+    path_max = PATH_MAX_MAC if platform == "darwin" else 4096
+    sock_max = SOCKET_MAX_MAC if platform == "darwin" else 108
+    if n > path_max - ROOT_HEADROOM:
+        out.append(Check("Path length", "warn", f"worktree folder path is {n} bytes; the limit is {path_max}",
+                         "Set git.worktree_root to a short path such as ~/wt."))
+    elif n > sock_max - 40:
+        out.append(Check("Socket path length", "warn",
+                         f"worktree folder path is {n} bytes; Unix socket paths are limited to {sock_max}",
+                         "Tools that create sockets inside a worktree (dev servers, language servers) may fail; "
+                         "a shorter git.worktree_root such as ~/wt avoids it."))
+    from . import procs
+    lim = procs.nofile_limit() if nofile is None else nofile
+    if lim is not None:
+        soft, hard = lim
+        unlimited = -1
+        best = procs.WANT_NOFILE if hard in (unlimited, 2 ** 63 - 1) else min(procs.WANT_NOFILE, hard)
+        if max(soft, best) < procs.LOW_NOFILE:
+            out.append(Check("Open-file limit", "warn", f"{soft} (hard limit {hard})",
+                             "Parallel sessions can run out of file handles: raise it (`ulimit -n 4096`, or "
+                             "`launchctl limit maxfiles` on macOS)."))
+        else:
+            out.append(Check("Open-file limit", "ok", f"{soft}" + (f", raised to {best} when Workgang starts"
+                                                                   if soft < best else "")))
     return out
 
 
