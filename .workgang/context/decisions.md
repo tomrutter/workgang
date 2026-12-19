@@ -85,3 +85,7 @@ Approved .workgang/reviews/T65.md (PR 22, merged by Tom) with every recommendati
 ## 2026-12-19 · T73 · When the GitHub Action is tried and released
 
 Tom chose to wait for the 0.3 release: no separate release for the action and no trial from main. The action ships with G1's 0.3 release (T62/T63), and T73 (trying it on a real repository, Marketplace decision) now depends on T63.
+
+## 2026-12-19 · T103 · Design phone access: sign-in, LAN exposure, HTTPS and push
+
+Tom approved .workgang/reviews/T103.md with every recommendation. (1) Phones sign in with a pairing link and QR code (single use, 10 minutes, plus a typed 8-character code) exchanged for a session cookie; the header token stays for scripts; passkeys wait for T114. (2) Sessions end after 14 days idle or 30 days in all. (3) Desktop-only, enforced by client address and session kind: terminal take-over, settings changes, raising or resetting caps, rollback of main, grants wider than the request. (4) Plain HTTP on the trusted home WiFi at stage 1; HTTPS only through Tailscale at stage 2. (5) `notify.detail` defaults to `none` on ntfy.sh, `full` elsewhere. (6) ntfy for pushes; no Web Push in G4, no Pushover. (7) A home-screen manifest and icons now, no service worker (dropped from T111 unless T110 shows a need). (8) `segno` for QR codes. Stage 1 was built to these answers in PR 33.

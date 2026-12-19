@@ -22,11 +22,12 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from . import auth, evidence, timeline
+from . import auth, evidence, lan, timeline
 from .config import redact
 from .engine import Engine
 from .models import InboxType, Mode, Status, normalise_sizing
 from .pty_bridge import PtySession, takeover_command
+from .webauth import COOKIE, WebAuth, clear_cookie_header, cookie_header, is_loopback, qr_svg
 
 log = logging.getLogger("workgang.server")
 STATIC = Path(__file__).parent / "static"
@@ -76,15 +77,24 @@ class RequestGuard:
       header must be the server's own origin (or the loopback origin of its port or the Vite dev server).
     - State-changing requests with a body must say `Content-Type: application/json`: a cross-site
       `text/plain` form or fetch, which needs no CORS preflight, is refused.
+    - Client address (T109), when Workgang listens beyond loopback: loopback, private ranges and Tailscale's
+      addresses only, or only `server.allowed_clients` when that is set.
     """
 
-    def __init__(self, app: ASGIApp, allowed_hosts: set[str], allow_any_host: bool, origin_ports: set[int]):
+    def __init__(self, app: ASGIApp, allowed_hosts: set[str], allow_any_host: bool, origin_ports: set[int],
+                 check_clients: bool = False, allowed_clients: list[Any] | None = None):
         self.app = app
         self.allowed_hosts = allowed_hosts
         self.allow_any_host = allow_any_host
         self.origin_ports = origin_ports
+        self.check_clients = check_clients          # T109: on whenever Workgang listens beyond loopback
+        self.allowed_clients = allowed_clients or []
 
     def problem(self, scope: Scope, headers: Headers) -> str | None:
+        if self.check_clients or self.allowed_clients:
+            client = scope.get("client")
+            if client and (why := lan.client_problem(str(client[0]), self.allowed_clients)):
+                return why
         host_header = headers.get("host", "")
         if host_header and not self.allow_any_host:
             hp = _host_port(host_header)
@@ -151,14 +161,64 @@ def guard_settings(engine: Engine, host: str = "", port: int = 0) -> dict[str, A
     allowed = {*LOOPBACK_NAMES, *(n for n in names if n != "*")}
     if host and host not in ("0.0.0.0", "::"):
         allowed.add(host.strip("[]").lower())
-    return {"allowed_hosts": allowed, "allow_any_host": "*" in names, "origin_ports": {port, VITE_DEV_PORT}}
+    return {"allowed_hosts": allowed, "allow_any_host": "*" in names, "origin_ports": {port, VITE_DEV_PORT},
+            "check_clients": not is_loopback(host.strip("[]") or "127.0.0.1"),
+            "allowed_clients": lan.parse_clients(engine.config.get("server.allowed_clients", []))}
+
+
+def make_webauth(engine: Engine) -> WebAuth:
+    """Device sessions kept in the project's state.db (T107)."""
+    return WebAuth(engine.store.path, idle_days=float(engine.config.get("server.session_idle_days", 14) or 14),
+                   max_days=float(engine.config.get("server.session_max_days", 30) or 30))
+
+
+def pairing_base_url(engine: Engine, host: str, port: int) -> str:
+    """The address a phone uses: ``server.public_url``, else the bind address, else this machine's LAN address."""
+    public = str(engine.config.get("server.public_url") or "").rstrip("/")
+    if public:
+        return public
+    port = int(port or engine.config.get("server.port", 8765) or 8765)
+    h = host or str(engine.config.get("server.host", "127.0.0.1") or "")
+    if h in ("0.0.0.0", "::", ""):
+        h = lan.primary_address() or "127.0.0.1"
+    if ":" in h and not h.startswith("["):
+        h = f"[{h}]"
+    return f"http://{h}:{port}"
+
+
+PAIR_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer">
+<title>Pair with Workgang</title><style>
+body{font:17px/1.5 system-ui,sans-serif;background:#EEF1EC;color:#1D2B36;margin:0;padding:1.5rem;max-width:30rem}
+h1{font-size:1.5rem;margin:0 0 .75rem}input{font:600 1.4rem/1 ui-monospace,monospace;letter-spacing:.15em;width:100%;
+padding:.7rem;border:1px solid #C9D1CB;border-radius:6px;text-transform:uppercase;box-sizing:border-box}
+button{font:600 1.05rem system-ui;margin-top:.75rem;width:100%;min-height:48px;border:0;border-radius:6px;
+background:#1D2B36;color:#F8FAF7}.err{color:#C2402B}.muted{color:#6B7A80;font-size:.9rem}</style></head><body>
+<h1>Pair this device with Workgang</h1>
+<p>On the computer running Workgang, open <b>Settings &rarr; Pair a phone</b> and scan the QR code, or type the
+8-character code here.</p>
+<p class="err" id="err">__ERROR__</p>
+<form id="f"><input id="code" autocomplete="one-time-code" autocapitalize="characters" maxlength="12"
+aria-label="Pairing code" placeholder="ABCD2345"><button>Pair</button></form>
+<p class="muted">Only pair on a network you trust. Plain HTTP on shared WiFi lets others read your traffic.</p>
+<script>
+document.getElementById('f').onsubmit = async (e) => {
+  e.preventDefault();
+  const r = await fetch('/pair', {method: 'POST', headers: {'content-type': 'application/json'},
+    body: JSON.stringify({code: document.getElementById('code').value})});
+  if (r.ok) { location.replace('/#/inbox'); return; }
+  let m = 'That code did not work.'; try { m = (await r.json()).error || m; } catch (_) {}
+  document.getElementById('err').textContent = m;
+};
+</script></body></html>"""
 
 
 def create_app(engine: Engine, token: str = "", start_engine: bool = True, host: str = "",
-               port: int = 0, control_key: str = "") -> Starlette:
+               port: int = 0, control_key: str = "", webauth: WebAuth | None = None) -> Starlette:
     """``token`` guards every API call. ``control_key`` (T34; ``workgang serve`` makes a fresh one each run and
     puts it in the URL it prints) guards the calls that change something and the terminal, so a session's own
-    commands can't approve its permission requests or waive its checks: sessions never get the key."""
+    commands can't approve its permission requests or waive its checks: sessions never get the key. A device
+    session cookie (T107) counts as both: only a person who paired, or opened the printed URL, has one."""
     subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
     loop_holder: dict[str, asyncio.AbstractEventLoop] = {}
 
@@ -180,26 +240,202 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         await engine.shutdown()
 
     # ---- auth -------------------------------------------------------------------------------
+    # With a token, every API call needs it (header, or ?token= for one more release) or a device session
+    # cookie (T107). Pairing and the pairing page are open: the code is the credential.
+    wa = webauth or make_webauth(engine)
+    wa.on_lockout = lambda address: engine.store.emit("pairing_lockout", {"address": address})
+
+    def on_new_device(sess: Any) -> None:
+        """A new device signed in: an event, and a push to your other devices (T108)."""
+        engine.store.emit("device_paired", {"session": sess.id, "name": sess.name, "address": sess.last_address})
+        if engine.notifier.enabled():
+            engine.notifier.notify("device", "", {}, head=f"Workgang: new device signed in ({sess.name})",
+                                   detail=f"From {sess.last_address}. Not you? Sign it out in Settings.")
+
+    wa.on_new_device = on_new_device
+    OPEN_PATHS = {"/api/pair"}
+
+    def client_address(conn: Request | WebSocket) -> str:
+        return conn.client.host if conn.client else ""
+
+    def session_of(conn: Request | WebSocket) -> Any:
+        return wa.check(conn.cookies.get(COOKIE, ""), client_address(conn))
+
+    def is_desktop(conn: Request | WebSocket) -> bool:
+        """The computer running Workgang: a loopback client that isn't a paired device (T103 section 2)."""
+        sess = getattr(conn.state, "session", None) if hasattr(conn, "state") else None
+        if sess is None:
+            sess = session_of(conn)
+        return is_loopback(client_address(conn)) and (sess is None or sess.kind != "paired")
+
+    def token_ok(supplied: str) -> bool:
+        return bool(token and supplied and secrets.compare_digest(supplied, token))
+
     class TokenAuth(BaseHTTPMiddleware):
         async def dispatch(self, request: Request, call_next):
-            if token and request.url.path.startswith("/api"):
+            request.state.session = session_of(request)
+            if token and request.url.path.startswith("/api") and request.url.path not in OPEN_PATHS:
                 supplied = request.headers.get("x-workgang-token") or request.query_params.get("token") \
                     or request.cookies.get("workgang_token")
-                if not supplied or not secrets.compare_digest(supplied, token):
+                if request.state.session is None and not token_ok(supplied or ""):
                     return JSONResponse({"error": "unauthorised"}, status_code=401)
-            elif control_key and request.url.path.startswith("/api") and request.method not in SAFE_METHODS:
+            elif control_key and request.url.path.startswith("/api") and request.method not in SAFE_METHODS \
+                    and request.state.session is None and request.url.path not in OPEN_PATHS:
                 supplied = request.headers.get("x-workgang-token") or request.query_params.get("token") or ""
                 if not supplied or not secrets.compare_digest(supplied, control_key):
                     return JSONResponse({"error": "this request needs the control key in the URL `workgang serve` "
                                                   "printed: open that URL (the page then sends it)"}, status_code=401)
             return await call_next(request)
 
-    def ws_ok(ws: WebSocket, changes: bool = False) -> bool:
+    def ws_session(ws: WebSocket, changes: bool = False) -> tuple[bool, Any]:
+        sess = session_of(ws)
+        if sess is not None:
+            return True, sess
         key = token or (control_key if changes else "")
         if not key:
-            return True
+            return True, None
         supplied = ws.query_params.get("token") or (ws.cookies.get("workgang_token") if token else "") or ""
-        return secrets.compare_digest(supplied, key)
+        return bool(supplied) and secrets.compare_digest(supplied, key), None
+
+    def ws_ok(ws: WebSocket, changes: bool = False) -> bool:
+        return ws_session(ws, changes)[0]
+
+    def secure(r: Request) -> bool:
+        return r.url.scheme == "https"
+
+    def session_response(data: dict[str, Any], secret: str, r: Request, status: int = 200) -> JSONResponse:
+        resp = JSONResponse(data, status_code=status)
+        resp.headers["set-cookie"] = cookie_header(secret, wa.max_s, secure(r))
+        resp.headers["cache-control"] = "no-store"
+        return resp
+
+    def revoked(session_id: str) -> None:
+        """Close the event streams of a revoked session (they re-check nothing on their own)."""
+        loop = loop_holder.get("loop")
+        for q in list(subscribers):
+            if loop:
+                loop.call_soon_threadsafe(q.put_nowait, {"type": "_revoked", "session": session_id})
+
+    async def pair(r: Request) -> Response:
+        """GET /pair?code=… (the QR link) or POST /pair {"code"} (the typed code): a device session."""
+        addr, ua = client_address(r), r.headers.get("user-agent", "")
+        if r.method == "GET":
+            code = r.query_params.get("code", "")
+            if not code:
+                return pair_page("")
+        else:
+            try:
+                code = str((await r.json()).get("code") or "")
+            except (ValueError, AttributeError):
+                code = ""
+        try:
+            got = wa.redeem(code, addr, ua)
+        except PermissionError as e:
+            return pair_page(str(e), 429) if r.method == "GET" else _err(e, 429)
+        if got is None:
+            msg = "That pairing code is wrong, used or expired. Make a new one on the computer running Workgang."
+            return pair_page(msg, 403) if r.method == "GET" else _err(ValueError(msg), 403)
+        secret, sess = got
+        if r.method == "GET":       # leave the address bar (and history) with a clean URL
+            resp: Response = Response(status_code=303, headers={"location": "/#/inbox"})
+            resp.headers["set-cookie"] = cookie_header(secret, wa.max_s, secure(r))
+            resp.headers["cache-control"] = "no-store"
+            resp.headers["referrer-policy"] = "no-referrer"
+            return resp
+        return session_response({"ok": True, "device": sess.to_dict()}, secret, r)
+
+    def pair_page(error: str, status: int = 200) -> HTMLResponse:
+        import html as _html
+        return HTMLResponse(PAIR_PAGE.replace("__ERROR__", _html.escape(error)), status_code=status,
+                            headers={"cache-control": "no-store", "referrer-policy": "no-referrer"})
+
+    async def new_pairing(r: Request) -> Response:
+        if not is_desktop(r):
+            return _err(PermissionError("Pairing a new device is only possible on the computer running Workgang."),
+                        403)
+        p = wa.new_pairing()
+        url = f"{pairing_base_url(engine, host, port)}/pair?code={p.code}"
+        bind = host or str(engine.config.get("server.host", "127.0.0.1") or "")
+        reachable = bool(engine.config.get("server.public_url")) or not is_loopback(bind or "127.0.0.1")
+        return JSONResponse({"url": url, "short": p.short, "expires_at": p.expires_at, "qr_svg": qr_svg(url),
+                             "pair_page": f"{pairing_base_url(engine, host, port)}/pair", "reachable": reachable},
+                            headers={"cache-control": "no-store"})
+
+    async def browser_session(r: Request) -> Response:
+        """Exchange the server token (header) for a cookie, so a page opened with ?token= can drop it."""
+        supplied = r.headers.get("x-workgang-token") or ""
+        key_ok = bool(control_key and supplied and secrets.compare_digest(supplied, control_key))
+        if not (token_ok(supplied) or key_ok):
+            return _err(PermissionError("send the server token in X-Workgang-Token"), 401)
+        current = r.state.session
+        if current is not None:
+            return JSONResponse({"ok": True, "device": current.to_dict()})
+        secret, sess = wa.create_session("paired" if not is_loopback(client_address(r)) else "browser",
+                                         client_address(r), r.headers.get("user-agent", ""))
+        return session_response({"ok": True, "device": sess.to_dict()}, secret, r)
+
+    async def devices(r: Request) -> Response:
+        cur = r.state.session
+        return _json({"current": cur.id if cur else "", "desktop": is_desktop(r),
+                      "devices": [x.to_dict() for x in wa.sessions()], "lockouts": wa.lockouts[-10:]})
+
+    async def device_action(r: Request) -> Response:
+        sid, action = r.path_params["id"], r.path_params["action"]
+        cur = r.state.session
+        own = cur is not None and cur.id == sid
+        if not own and not is_desktop(r):
+            return _err(PermissionError("Other devices can only be changed on the computer running Workgang."), 403)
+        if action == "revoke":
+            if not wa.revoke(sid):
+                return _err(KeyError(f"no signed-in device {sid}"), 404)
+            revoked(sid)
+            engine.store.emit("device_revoked", {"session": sid})
+            resp = JSONResponse({"ok": True})
+            if own:
+                resp.headers["set-cookie"] = clear_cookie_header(secure(r))
+            return resp
+        if action == "rename":
+            try:
+                ok = wa.rename(sid, (await r.json()).get("name", ""))
+            except ValueError as e:
+                return _err(e)
+            return _json({"ok": ok}) if ok else _err(KeyError(sid), 404)
+        return _err(ValueError(f"unknown action {action}"), 404)
+
+    async def revoke_others(r: Request) -> Response:
+        if not is_desktop(r) and r.state.session is None:
+            return _err(PermissionError("not signed in"), 403)
+        keep = r.state.session.id if r.state.session else ""
+        gone = [x.id for x in wa.sessions() if x.id != keep]
+        n = wa.revoke_all_except(keep)
+        for sid in gone:
+            revoked(sid)
+        engine.store.emit("device_revoked", {"sessions": gone})
+        return _json({"ok": True, "revoked": n})
+
+    # ---- who answered, and what stays on the desktop (T108, T103 section 2) ---------------------
+    def device(r: Request) -> Any:
+        """The paired device making this request, or None (the desktop, a desktop browser, a script)."""
+        sess = r.state.session
+        return sess if sess is not None and sess.kind == "paired" else None
+
+    def stamp(r: Request, body: dict[str, Any], action: str, task_id: str = "", item: int | None = None) -> None:
+        """Record the device on an answer: ``by`` says "<person> from <device>", and a ``device_action`` event
+        puts it on the task's timeline."""
+        dev = device(r)
+        if dev is None:
+            return
+        body["by"] = f"{engine._person(body.get('by'))} from {dev.name}"
+        body["device"] = {"id": dev.id, "name": dev.name}
+        engine.store.emit("device_action", {"action": action, "device": dev.name, "session": dev.id,
+                                            **({"item": item} if item is not None else {})},
+                          task_id=task_id or None, actor="user")
+
+    def desktop_only(r: Request, what: str) -> Response | None:
+        """Refuse ``what`` for a paired device. The desktop, its browsers and scripts holding the token keep it."""
+        if device(r) is None:
+            return None
+        return _err(PermissionError(f"{what} is only available on the computer running Workgang."), 403)
 
     # ---- state ------------------------------------------------------------------------------
     # ---- agent capabilities (T42: the UI shows unavailable features rather than silently degrading) -----------
@@ -358,6 +594,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
 
     async def task_action(r: Request) -> Response:
         b = await r.json()
+        stamp(r, b, f"task {b.get('action', '')}", task_id=r.path_params["id"])
         try:
             t = await engine.task_action(r.path_params["id"], b["action"], b.get("text", ""))
         except (KeyError, ValueError) as e:
@@ -367,6 +604,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
     async def waive_check(r: Request) -> Response:
         """A person waives one acceptance check (T16): ``{"reason": "...", "by": "..."}``; the reason is mandatory."""
         b = await r.json()
+        stamp(r, b, f"waived check {r.path_params['check']}", task_id=r.path_params["id"])
         try:
             row = await engine.waive_check(r.path_params["id"], r.path_params["check"], str(b.get("reason", "")),
                                            by=b.get("by", ""))
@@ -412,9 +650,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         return _json(engine.store.add_comment(r.path_params["id"], b.get("body", ""), b.get("quote", "")), 201)
 
     # ---- inbox ------------------------------------------------------------------------------
-    async def inbox(r: Request) -> Response:
-        open_only = r.query_params.get("all") is None
-        items = engine.store.inbox(open_only=open_only)
+    def inbox_rows(items: list[Any]) -> list[dict[str, Any]]:
         tasks = {t.id: t for t in engine.store.tasks()}
         triage = engine.inbox_triage()
         groups = engine.store.inbox_link_groups()
@@ -435,7 +671,19 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
                                     for dt in (tasks.get(x) for x in i.payload["drafts"])
                                     if dt is not None and dt.status == Status.DRAFT]
             out.append(d)
-        return _json(out)
+        return out
+
+    async def inbox(r: Request) -> Response:
+        open_only = r.query_params.get("all") is None
+        return _json(inbox_rows(engine.store.inbox(open_only=open_only)))
+
+    async def inbox_item(r: Request) -> Response:
+        """One item, open or answered: what a phone opens from a notification (`#/inbox/<id>`, T105)."""
+        iid = int(r.path_params["id"])
+        item = engine.store.inbox_item(iid)
+        if item is None:
+            return _err(KeyError(f"no inbox item {iid}"), 404)
+        return _json(inbox_rows([item])[0])
 
     async def link_inbox(r: Request) -> Response:
         b = await r.json()
@@ -458,8 +706,15 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         # context/standing.md) ride along with the answer; the rest of the body is the response.
         apply_to = b.pop("apply_to", None) or []
         standing = str(b.pop("standing", "") or "")
+        iid = int(r.path_params["id"])
+        item = engine.store.inbox_item(iid)
+        if item is not None and str(item.type) == "permission" and b.get("decision") == "always" \
+                and b.get("scope") != "task" and (refused := desktop_only(r, "A grant beyond this task")):
+            return refused
+        if item is not None:
+            stamp(r, b, f"answered {item.type} #{iid}", task_id=item.task_id, item=iid)
         try:
-            out = await engine.respond(int(r.path_params["id"]), b, apply_to=[int(x) for x in apply_to],
+            out = await engine.respond(iid, b, apply_to=[int(x) for x in apply_to],
                                        standing=standing)
         except (KeyError, ValueError, TypeError) as e:
             return _err(e)
@@ -469,7 +724,10 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
     async def settings(r: Request) -> Response:
         if r.method == "PUT":
             b = await r.json()
+            if "max_parallel" in b and (refused := desktop_only(r, "Changing parallel sessions")):
+                return refused
             if "mode" in b:
+                stamp(r, {}, f"mode {b['mode']}")
                 engine.set_mode(Mode(b["mode"]))
             if "max_parallel" in b:
                 engine.set_max_parallel(int(b["max_parallel"]))
@@ -496,6 +754,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
 
     async def revoke_grant(r: Request) -> Response:
         b = await r.json() if await r.body() else {}
+        stamp(r, b, f"revoked grant {r.path_params['id']}")
         try:
             g = engine.revoke_grant(int(r.path_params["id"]), by=str(b.get("by", "")), reason=str(b.get("reason", "")))
         except KeyError as e:
@@ -506,6 +765,8 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         return _json(await asyncio.to_thread(engine.git.rollback_tags))
 
     async def rollback(r: Request) -> Response:
+        if refused := desktop_only(r, "Rolling back main"):
+            return refused
         b = await r.json()
         try:
             reopened = await engine.rollback(b["task_id"])
@@ -522,6 +783,8 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
 
     async def caps(r: Request) -> Response:
         if r.method == "PUT":
+            if refused := desktop_only(r, "Changing spending caps"):
+                return refused
             b = await r.json()
             try:
                 if "mode" in b:
@@ -534,6 +797,8 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
                       "session_budget_usd": engine.session_budget_usd})
 
     async def caps_reset(r: Request) -> Response:
+        if refused := desktop_only(r, "Resetting spending caps"):
+            return refused
         b = await r.json()
         try:
             engine.reset_caps(b["mode"])
@@ -564,7 +829,8 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
 
     # ---- websockets -------------------------------------------------------------------------
     async def ws_events(ws: WebSocket) -> None:
-        if not ws_ok(ws):
+        ok, sess = ws_session(ws)
+        if not ok:
             await ws.close(code=4401)
             return
         await ws.accept()
@@ -574,6 +840,11 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
             await ws.send_text(json.dumps({"type": "hello", "data": snapshot()}, default=str))
             while True:
                 msg = await q.get()
+                if msg.get("type") == "_revoked":
+                    if sess is not None and msg.get("session") == sess.id:
+                        await ws.close(code=4401)
+                        return
+                    continue
                 await ws.send_text(json.dumps(msg, default=str))
         except (WebSocketDisconnect, RuntimeError):
             pass
@@ -583,6 +854,9 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
     async def ws_term(ws: WebSocket) -> None:
         if not ws_ok(ws, changes=True):     # a terminal in the worktree: as powerful as any change
             await ws.close(code=4401)
+            return
+        if not is_desktop(ws):      # terminal take-over is desktop-only (T103 section 2)
+            await ws.close(code=4403, reason="Terminal take-over is only available on the computer running Workgang.")
             return
         tid = ws.path_params["id"]
         await ws.accept()
@@ -643,6 +917,8 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         # the task stays 'taken over' until the user picks an action (POST /api/tasks/{id}/takeover_end)
 
     async def takeover_end(r: Request) -> Response:
+        if refused := desktop_only(r, "Terminal take-over"):
+            return refused
         b = await r.json()
         try:
             t = await engine.takeover_end(r.path_params["id"], b.get("action", "resume"), b.get("text", ""))
@@ -684,6 +960,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         Route("/api/prs/poll", poll_prs, methods=["POST"]),
         Route("/api/tasks/{id}/takeover_end", takeover_end, methods=["POST"]),
         Route("/api/inbox", inbox),
+        Route("/api/inbox/{id:int}", inbox_item),
         Route("/api/inbox/{id:int}/respond", respond, methods=["POST"]),
         Route("/api/inbox/link", link_inbox, methods=["POST"]),
         Route("/api/inbox/{id:int}/unlink", unlink_inbox, methods=["POST"]),
@@ -698,11 +975,23 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         Route("/api/caps/reset", caps_reset, methods=["POST"]),
         Route("/api/docs", docs_tree),
         Route("/api/docs/file", docs_file),
+        Route("/pair", pair, methods=["GET", "POST"]),
+        Route("/api/pair", pair, methods=["POST"]),
+        Route("/api/pairing", new_pairing, methods=["POST"]),
+        Route("/api/session", browser_session, methods=["POST"]),
+        Route("/api/devices", devices),
+        Route("/api/devices/revoke_others", revoke_others, methods=["POST"]),
+        Route("/api/devices/{id}/{action}", device_action, methods=["POST"]),
         WebSocketRoute("/ws/events", ws_events),
         WebSocketRoute("/ws/term/{id}", ws_term),
     ]
     if (STATIC / "assets").exists():
         routes.append(Mount("/assets", StaticFiles(directory=STATIC / "assets"), name="assets"))
+    if (STATIC / "icons").exists():          # home-screen web app (T106): manifest and icons, no service worker
+        routes.append(Mount("/icons", StaticFiles(directory=STATIC / "icons"), name="icons"))
+    if (STATIC / "manifest.webmanifest").exists():
+        routes.append(Route("/manifest.webmanifest", lambda _r: FileResponse(
+            STATIC / "manifest.webmanifest", media_type="application/manifest+json")))
     routes.append(Route("/{path:path}", spa))
     # RequestGuard is outermost: it runs before the token check and for every route, WebSockets included.
     return Starlette(routes=routes, lifespan=lifespan,

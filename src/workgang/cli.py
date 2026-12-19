@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -68,26 +69,46 @@ def cmd_init(args: argparse.Namespace) -> None:
 def cmd_serve(args: argparse.Namespace) -> None:
     import uvicorn
 
-    from .server import create_app
+    from .server import create_app, make_webauth, pairing_base_url
+    from .webauth import qr_terminal
 
     e = _engine(args)
     e.recover()
     host = args.host or e.config.get("server.host", "127.0.0.1")
     port = args.port or int(e.config.get("server.port", 8765))
+    if getattr(args, "lan", False):
+        host = _lan_host(args.host)
     e.config.data.setdefault("server", {})["port"] = port   # sessions' commands may not reach it (profiles)
     token = args.token or e.config.get("server.token", "")
-    if host not in ("127.0.0.1", "localhost", "::1") and not token:
+    beyond = host not in ("127.0.0.1", "localhost", "::1")
+    if beyond and not token:
         token = secrets.token_urlsafe(16)
-        print(f"Listening beyond localhost: generated access token {token}")
+        print("Listening beyond localhost: generated an access token for scripts (X-Workgang-Token).")
     # T34: without a token, changes need a fresh per-run control key that only this URL carries (never a
     # session's environment), so a session's `curl` can't approve its own permission requests
     key = "" if token or e.config.get("server.require_key", True) is False else secrets.token_urlsafe(24)
     shown = token or key
     url = f"http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}/" + (f"?token={shown}" if shown else "")
     print(f"Workgang {__version__} · {e.repo} · {url}")
+    webauth = make_webauth(e)
+    if beyond:
+        # a phone pairs with a short-lived, single-use code (T107); the token stays off the phone
+        p = webauth.new_pairing()
+        link = f"{pairing_base_url(e, host, port)}/pair?code={p.code}"
+        print(f"\nPair a phone (valid 10 minutes, once): scan the QR code or open\n  {link}\n"
+              f"or type {p.short} at {pairing_base_url(e, host, port)}/pair\n"
+              "More codes: Settings → Pair a phone in the web UI on this computer.")
+        if art := qr_terminal(link):
+            print(art)
     if host in ("0.0.0.0", "::") and not e.config.get("server.allowed_hosts"):
         print("Reaching it by a host name rather than an IP address (e.g. a Tailscale name)? "
               "Add the name to server.allowed_hosts.")
+    if getattr(args, "lan", False):
+        print("\nSame-WiFi mode: plain HTTP on your local network. Anyone on this network can read the traffic,\n"
+              "including a phone's sign-in cookie, so use it only on a network you trust (home), never on public\n"
+              "or shared WiFi. Only private addresses may connect (server.allowed_clients narrows that).\n"
+              "If your phone can't connect, allow Python through the firewall for private networks "
+              "(`workgang doctor` shows how).")
     for w in e.warnings:
         print(f"warning: {w}")
     if problem := e.auth_problem():
@@ -96,8 +117,29 @@ def cmd_serve(args: argparse.Namespace) -> None:
         webbrowser.open(url)
     if key:
         print("Open this URL: it carries this run's control key. A page opened without it can look but not act.")
-    uvicorn.run(create_app(e, token=token, host=host, port=port, control_key=key), host=host, port=port,
+    uvicorn.run(create_app(e, token=token, host=host, port=port, control_key=key, webauth=webauth), host=host, port=port,
                 log_level="warning")
+
+
+def _lan_host(requested: str) -> str:
+    """The private address `serve --lan` binds to (T109): ``--host`` if given, else the default-route interface's.
+    Never 0.0.0.0, and never a public or loopback address."""
+    from . import lan
+
+    addr = (requested or lan.primary_address()).strip("[]")
+    if requested in ("0.0.0.0", "::"):
+        sys.exit("--lan binds to one address, not every interface: pass --host <your LAN address> or leave it out")
+    if not lan.is_private(addr):
+        others = ", ".join(lan.candidate_addresses()) or "none found"
+        hint = (" That is a Tailscale address: Tailscale access comes in a later release; until then use "
+                "`workgang serve --host 0.0.0.0`." if addr and ipaddress.ip_address(addr.split("%")[0]) in lan.CGNAT
+                else "")
+        sys.exit(f"--lan needs a private address (192.168.x.x, 10.x.x.x, 172.16-31.x.x or fd..::), not {addr or 'none'}."
+                 f"{hint} Private addresses on this machine: {others}. Pick one with --host.")
+    others = [a for a in lan.candidate_addresses() if a != addr]
+    if others and not requested:
+        print(f"Using {addr}. Other private addresses here: {', '.join(others)} (choose with --host).")
+    return addr
 
 
 def cmd_goal(args: argparse.Namespace) -> None:
@@ -242,6 +284,28 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     else:
         print(render(checks))
     if any(c.status == "fail" for c in checks):
+        sys.exit(1)
+
+
+def cmd_notify(args: argparse.Namespace) -> None:
+    """`workgang notify --test` sends one notification now; `--init` suggests a private ntfy.sh topic."""
+    from . import notify
+    from .config import Config
+
+    if args.init:
+        url = notify.random_topic_url()
+        print("A random ntfy.sh topic (the name is its only password, so keep it private):\n"
+              f"  {url}\n\nSubscribe to it in the ntfy app on your phone, keep the URL out of config.toml:\n"
+              f"  export WORKGANG_WEBHOOK={url}      # PowerShell: $env:WORKGANG_WEBHOOK = \"{url}\"\n\n"
+              "and add to .workgang/config.toml:\n"
+              "  [notify]\n  webhook_url_env = \"WORKGANG_WEBHOOK\"\n  format = \"ntfy\"\n"
+              "  base_url = \"http://<this machine's address>:8765\"   # links open the item on your phone")
+        return
+    cfg = Config.load(Path(args.repo))
+    n = notify.Notifier(cfg, lambda _t: "")
+    result = n.test()
+    print(result)
+    if "failed" in result or "HTTP 4" in result or "HTTP 5" in result or "are off" in result:
         sys.exit(1)
 
 
@@ -665,7 +729,8 @@ def cmd_demo(args: argparse.Namespace) -> None:
     e.set_caps("unattended", max_tasks=10, max_usd=5.0)
     e.set_session_budget(1.5)
     print(f"Demo repo at {repo}")
-    cmd_serve(argparse.Namespace(repo=str(repo), host=args.host, port=args.port, token="", open=args.open, fake=True))
+    cmd_serve(argparse.Namespace(repo=str(repo), host=args.host, port=args.port, token="", open=args.open, fake=True,
+                                 lan=args.lan))
 
 
 def _demo_names() -> list[str]:
@@ -692,6 +757,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--token", default="")
     p.add_argument("--open", action="store_true", help="open the browser")
     p.add_argument("--fake", action="store_true", help="use the fake runner (no Claude)")
+    p.add_argument("--lan", action="store_true",
+                   help="same-WiFi mode: listen on this machine's private LAN address so a phone can pair (plain HTTP)")
     p = add("goal", cmd_goal, "create a goal (with a planning task)")
     p.add_argument("title")
     p.add_argument("--body", default="")
@@ -718,6 +785,10 @@ def main(argv: list[str] | None = None) -> None:
     p = add("status", cmd_status, "print plans and tasks")
     p.add_argument("--json", action="store_true")
     add("inbox", cmd_inbox, "list items waiting on you")
+    p = add("notify", cmd_notify, "send a test notification, or suggest a private ntfy topic")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--test", action="store_true", help="send one notification now and print the result")
+    g.add_argument("--init", action="store_true", help="print a random ntfy.sh topic and the settings to use it")
     for name, help_ in (("checks", "show a task's acceptance checks: state, evidence, waivers"),
                         ("show", "show a task: status, why it waits, and its acceptance checks")):
         p = add(name, cmd_checks, help_)
@@ -801,7 +872,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--dry-run", action="store_true", help="show exactly what would change; write nothing")
     p = add("mcp", cmd_mcp, "serve Workgang's tools to Claude Code over stdio (MCP)")
     p = sub.add_parser("demo", help="serve a throwaway demo repo using the fake runner")
-    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--host", default="")
+    p.add_argument("--lan", action="store_true", help="same-WiFi mode, to try Workgang from a phone")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--open", action="store_true")
     p.add_argument("--scenario", default="", choices=["", *_demo_names()], metavar="NAME",

@@ -152,6 +152,51 @@ def backend_checks(cfg: Any) -> list[Check]:
     return out
 
 
+def firewall_hint(port: int, platform: str = sys.platform) -> str:
+    """How to let a phone on the same WiFi reach `workgang serve --lan` through this OS's firewall (T109)."""
+    if platform == "win32":
+        return ("Windows asks to allow Python the first time: tick Private networks only. Or, in an admin "
+                f"PowerShell: New-NetFirewallRule -DisplayName Workgang -Direction Inbound -Protocol TCP "
+                f"-LocalPort {port} -Profile Private -Action Allow. Your WiFi must be a Private network "
+                "(Settings > Network > Wi-Fi > Network profile type).")
+    if platform == "darwin":
+        return ("macOS asks whether Python may accept incoming connections: choose Allow. Check under System "
+                "Settings > Network > Firewall > Options.")
+    return (f"If a firewall is on (ufw: `sudo ufw status`), allow the port from your network, for example "
+            f"`sudo ufw allow from 192.168.0.0/16 to any port {port} proto tcp`.")
+
+
+def phone_checks(cfg: Config, platform: str = sys.platform) -> list[Check]:
+    """Reaching Workgang from a phone (G4): guard settings that weaken it, and what `serve --lan` would use."""
+    from . import lan
+
+    out: list[Check] = []
+    hosts = cfg.get("server.allowed_hosts", []) or []
+    if "*" in ([hosts] if isinstance(hosts, str) else hosts):
+        out.append(Check("Allowed hosts", "warn", 'server.allowed_hosts = ["*"] turns off the DNS-rebinding check',
+                         "List the names you use instead, e.g. your Tailscale MagicDNS name."))
+    try:
+        clients = lan.parse_clients(cfg.get("server.allowed_clients", []))
+    except ValueError as e:
+        out.append(Check("Allowed clients", "fail", str(e), "Use addresses or CIDR ranges, e.g. 192.168.1.0/24."))
+        clients = []
+    from .ci import in_ci
+    if in_ci():
+        return out
+    port = int(cfg.get("server.port", 8765) or 8765)
+    addr = lan.primary_address()
+    if addr and lan.is_private(addr):
+        limit = f"; only {', '.join(map(str, clients))} may connect" if clients else ""
+        out.append(Check("Phone on the same WiFi", "ok",
+                         f"`workgang serve --lan` would listen on http://{addr}:{port}{limit}. "
+                         + firewall_hint(port, platform)))
+    else:
+        out.append(Check("Phone on the same WiFi", "warn",
+                         f"no private network address found ({addr or 'no default route'})",
+                         "Connect to your home WiFi, or pass `--host <address>` to `workgang serve --lan`."))
+    return out
+
+
 def run_checks(repo: Path, config: Config | None = None) -> list[Check]:
     repo = Path(repo).resolve()
     out: list[Check] = []
@@ -255,6 +300,8 @@ def run_checks(repo: Path, config: Config | None = None) -> list[Check]:
         add(Check("Remote", "ok" if url else "fail", url or f"no remote named {remote}",
                   "" if url else f"git remote add {remote} <url>"))
 
+    out.extend(phone_checks(cfg))
+
     if cfg.get("notify.desktop") or cfg.get("notify.webhook_url") or cfg.get("notify.webhook_url_env"):
         env = str(cfg.get("notify.webhook_url_env") or "")
         if env and not os.environ.get(env):
@@ -263,6 +310,13 @@ def run_checks(repo: Path, config: Config | None = None) -> list[Check]:
             add(Check("Notifications", "ok", ", ".join(x for x in (
                 "webhook" if (cfg.get("notify.webhook_url") or env) else "",
                 "desktop" if cfg.get("notify.desktop") else "") if x)))
+        from .notify import topic_problem
+        url = (os.environ.get(env, "") if env else "") or str(cfg.get("notify.webhook_url") or "")
+        tenv = str(cfg.get("notify.ntfy_token_env") or "")
+        if url and (why := topic_problem(url, os.environ.get(tenv, "") if tenv else "")):
+            add(Check("Notification topic", "warn", why,
+                      "Use a long random topic (`workgang notify --init`) or an ntfy access token "
+                      "(notify.ntfy_token_env)."))
 
     from .ci import in_ci
     if in_ci():   # the optional GitHub Action sets WORKGANG_CI (docs/github-actions.md)

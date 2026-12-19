@@ -1,14 +1,25 @@
-// Thin fetch wrapper. A token in the page URL (?token=) is remembered for API and WebSocket calls.
+// Thin fetch wrapper. A token in the page URL (?token=) is traded for a session cookie and dropped from the
+// address bar (T107); until then it is kept in memory only, never in storage.
 
 const params = new URLSearchParams(window.location.search);
-const urlToken = params.get("token");
-if (urlToken) {
-  try { sessionStorage.setItem("workgang_token", urlToken); } catch { /* storage unavailable */ }
-}
+const urlToken = params.get("token") || "";
+try { sessionStorage.removeItem("workgang_token"); } catch { /* storage unavailable */ }
 
 export function token(): string {
-  try { return urlToken || sessionStorage.getItem("workgang_token") || ""; } catch { return urlToken || ""; }
+  return urlToken;
 }
+
+/** Resolves once a ?token= in the URL has been exchanged for a cookie (or there was none). */
+export const tokenExchanged: Promise<void> = urlToken
+  ? fetch("/api/session", { method: "POST", headers: { "content-type": "application/json", "x-workgang-token": urlToken }, body: "{}" })
+    .then((r) => {
+      if (!r.ok) return;
+      params.delete("token");
+      const q = params.toString();
+      window.history.replaceState(null, "", `${window.location.pathname}${q ? `?${q}` : ""}${window.location.hash}`);
+    })
+    .catch(() => undefined)
+  : Promise.resolve();
 
 function headers(json = false): HeadersInit {
   const h: Record<string, string> = {};
