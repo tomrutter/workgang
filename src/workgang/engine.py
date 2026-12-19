@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from . import context as ctxmod
-from . import auth, contracts, dag, evidence, faults, integration, ledger, merge, permissions, planlint, profiles, redact, scopes, specs
+from . import auth, contracts, dag, evidence, faults, integration, ledger, merge, permissions, planlint, procs, profiles, redact, scopes, specs
 from .config import DEFAULT_TOML, Config
 from .gitops import Git, GitError
 from .models import (ACTIVE, HUMAN_KINDS, TERMINAL, Goal, InboxType, Kind, Mode, Plan, Status, Task)
@@ -125,6 +125,7 @@ class Engine:
         self.repo = Path(repo).resolve()
         self.fdir = self.repo / ".workgang"
         self.fdir.mkdir(parents=True, exist_ok=True)
+        procs.raise_nofile()   # T77: macOS starts processes with 256 open files; parallel sessions need more
         self.config = config or Config.load(self.repo)
         wt_root = self.config.get("git.worktree_root") or None
         self.git = Git(self.repo, self.config.get("git.main_branch", "main"), Path(wt_root) if wt_root else None)

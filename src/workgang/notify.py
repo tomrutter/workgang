@@ -121,7 +121,8 @@ def build_request(fmt: str, url: str, head: str, detail: str, link: str,
 
 def desktop(head: str, detail: str) -> None:
     """Best-effort desktop notification. Text goes through environment variables, never a shell."""
-    env = {**os.environ, "WG_TITLE": head, "WG_BODY": detail}
+    # a NUL can't go into the environment (ValueError); anything else is passed through as data, never as code
+    env = {**os.environ, "WG_TITLE": head.replace("\0", ""), "WG_BODY": detail.replace("\0", "")}
     if sys.platform == "win32":
         ps = shutil.which("powershell") or shutil.which("pwsh")
         if not ps:
