@@ -120,12 +120,19 @@ class Demo:
         assert r.returncode == 0, f"workgang {' '.join(args)} exited {r.returncode}:\n{r.stdout}{r.stderr}"
         return r.stdout
 
-    def hold(self, point: str, timeout: float = 120) -> subprocess.Popen:
-        """Start a run that stops at ``point`` (``name`` or ``name@N``) and return it once it is there."""
+    def hold(self, point: str, timeout: float = 120, runs: int = 3) -> subprocess.Popen:
+        """Start a run that stops at ``point`` (``name`` or ``name@N``) and return it once it is there. A run that
+        ends cleanly first (idle, for example waiting on a pull request it will check next time) is followed by
+        another, up to ``runs``, as a person would start Workgang again."""
         p = self.start(holds=(point,))
         deadline = time.time() + timeout
         while not self.marker(point).exists():
             if p.poll() is not None:
+                p.log.close()  # type: ignore[attr-defined]
+                runs -= 1
+                if p.returncode == 0 and runs > 0:
+                    p = self.start(holds=(point,))
+                    continue
                 raise AssertionError(f"workgang exited {p.returncode} before reaching {point}:\n{self.last_log()}")
             if time.time() > deadline:
                 self.kill(p)
