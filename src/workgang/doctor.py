@@ -273,6 +273,8 @@ def run_checks(repo: Path, config: Config | None = None) -> list[Check]:
                   "" if exe else "Install that CLI and sign it in, or fix the profile's `command`."))
 
     out.extend(backend_checks(cfg))
+    if sys.platform == "darwin":
+        out.extend(macos_checks(cfg))
 
     cmds = [str(c) for c in (cfg.get("gate.commands") or [])]
     cmds += [str(c) for g in (cfg.get("gate.scoped") or []) for c in (g.get("commands") or [])]
@@ -328,6 +330,85 @@ def run_checks(repo: Path, config: Config | None = None) -> list[Check]:
         node = _version(["node", "--version"])
         add(Check("Web UI", "warn", "not built" + ("" if node else "; Node.js not found"),
                   "Run `python scripts/build_frontend.py` (needs Node.js 20.19+), or install the wheel from CI."))
+    return out
+
+
+# ---- macOS (T78) ----------------------------------------------------------------------------------------
+GIT_MIN = (2, 30)   # worktree add/remove/prune, rebase --exec and the merge machinery used here are all older
+# where agent CLIs land on a Mac, but that a launcher's PATH (not the login shell's) often lacks
+MAC_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "~/.local/bin", "~/.npm-global/bin", "~/.claude/local",
+                "~/.volta/bin", "~/.bun/bin")
+
+
+def _git_version(text: str) -> tuple[int, ...] | None:
+    import re
+    m = re.search(r"git version (\d+)\.(\d+)", text or "")
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def macos_checks(cfg: Config, *, which: Any = shutil.which, run: Any = None, machine: str | None = None,
+                 exists: Any = os.path.isfile) -> list[Check]:
+    """Checks that matter on a Mac. Every probe is injectable, so the tests run on any OS."""
+    import platform as _platform
+
+    def _run(argv: list[str]) -> tuple[int, str]:
+        try:
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=20, check=False)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return 1, str(e)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+
+    run = run or _run
+    out: list[Check] = []
+
+    git = which("git")
+    if git:
+        code, text = run([git, "--version"])
+        if "xcrun: error" in text or "developer tools" in text.lower():
+            out.append(Check("git (macOS)", "fail", "the Xcode Command Line Tools are not installed",
+                             "Run `xcode-select --install`, or `brew install git`."))
+        else:
+            v = _git_version(text)
+            src = "Homebrew" if "/homebrew/" in git or git.startswith("/usr/local/") else (
+                "Xcode Command Line Tools" if git == "/usr/bin/git" else git)
+            if v is None or v < GIT_MIN:
+                out.append(Check("git (macOS)", "warn", f"{text.strip() or 'unknown version'} ({src})",
+                                 f"Workgang needs git {GIT_MIN[0]}.{GIT_MIN[1]} or newer: `brew install git`, or "
+                                 "update the Command Line Tools (`softwareupdate --install -a`)."))
+            else:
+                out.append(Check("git (macOS)", "ok", f"{v[0]}.{v[1]} from {src}"))
+
+    names = []
+    if str(cfg.get("claude.runner", "claude")) == "claude" and not cfg.get("claude.cli_path"):
+        names.append(("claude.cli_path", "claude"))
+    for name, prof in (cfg.get("agents") or {}).items():
+        if isinstance(prof, dict) and str(prof.get("type") or "") == "cli":
+            from .runner.cli import profile
+            cmd = list(profile(prof).get("command") or [])
+            if cmd and os.sep not in cmd[0] and "/" not in cmd[0]:
+                names.append((f"agents.{name}.command", cmd[0]))
+    for key, exe in names:
+        if which(exe):
+            continue
+        found = next((str(Path(d).expanduser() / exe) for d in MAC_BIN_DIRS
+                      if exists(str(Path(d).expanduser() / exe))), "")
+        if found:
+            out.append(Check(f"PATH: {exe}", "warn", f"`{exe}` is at {found}, which isn't on this process's PATH "
+                                                    "(started from a launcher or service?)",
+                             f"Set {key} to {found}, or add {Path(found).parent} to PATH for the app that starts "
+                             "Workgang (for example in ~/.zprofile, then start it from a login shell)."))
+
+    arch = machine if machine is not None else _platform.machine()
+    if arch == "x86_64":
+        code, text = run(["sysctl", "-n", "sysctl.proc_translated"])
+        if code == 0 and text.strip() == "1":
+            out.append(Check("Python architecture", "warn", "x86_64 Python running under Rosetta on Apple silicon",
+                             "It works, but slower: install an arm64 Python (`brew install python` or "
+                             "`uv python install`) and reinstall Workgang with it."))
+        else:
+            out.append(Check("Python architecture", "ok", arch))
+    elif arch:
+        out.append(Check("Python architecture", "ok", arch))
     return out
 
 

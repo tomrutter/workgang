@@ -5,6 +5,7 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 ## [Unreleased]
 
 ### Added
+- `workgang doctor` on macOS checks git (Command Line Tools or Homebrew, 2.30+), finds agent CLIs that are installed but missing from a launcher's PATH and names the setting to fix, and warns about an x86_64 Python under Rosetta (T78). The installation guide has a macOS section.
 - The fake agent gains `fake: sh <command>` and `fake: complete` (finish now; a later run, such as gate feedback, continues with the next lines), so scripted demos can repair their own work.
 - Integration candidates are reproducible and say who is blamed and why (T94): cherry-picks keep the source commit's committer date, so the same tasks on the same main give the same candidate; the candidate records each task's validated, base and applied commits; a failure blames a task only when it fails alone, with the reason in its feedback, and a batch failure blames no one.
 - A consumer's briefing now shows each contract it builds on, as it is on main, with its producer.
