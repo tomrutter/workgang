@@ -15,14 +15,49 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
+import unicodedata
 from functools import lru_cache
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 DEFAULT_ALWAYS = [".workgang/reviews/**"]
 
 
+def nfc(text: str) -> str:
+    """Unicode NFC: macOS hands out file names decomposed (NFD), git and agents usually send them composed."""
+    return unicodedata.normalize("NFC", text)
+
+
+@lru_cache(maxsize=64)
+def _probe_case_insensitive(root: str) -> bool:
+    try:
+        with tempfile.NamedTemporaryFile(prefix=".wgCaseProbe", dir=root) as f:
+            name = Path(f.name)
+            return name.with_name(name.name.swapcase()).exists()
+    except OSError:
+        return False
+
+
+def case_insensitive(root: str | os.PathLike[str] | None) -> bool:
+    """Does the filesystem holding ``root`` treat ``A`` and ``a`` as one file? Probed once per folder (a temporary
+    file), on every OS: APFS and NTFS usually do, ext4 doesn't, and any of them can be set up the other way.
+    ``WORKGANG_CASE_FOLD=1``/``0`` overrides it (tests use this to simulate the other kind)."""
+    forced = os.environ.get("WORKGANG_CASE_FOLD", "")
+    if forced in ("0", "1"):
+        return forced == "1"
+    if not root or not os.path.isdir(root):
+        return False
+    return _probe_case_insensitive(os.path.realpath(root))
+
+
+def fold(text: str, ci: bool) -> str:
+    """The form two paths are compared in: NFC, and case-folded on a case-insensitive filesystem."""
+    text = nfc(text)
+    return text.casefold() if ci else text
+
+
 def norm(path: str) -> str:
-    p = path.replace("\\", "/").strip()
+    p = nfc(path).replace("\\", "/").strip()
     while p.startswith("./"):
         p = p[2:]
     return p.lstrip("/")
@@ -69,22 +104,23 @@ def _regex(pattern: str) -> re.Pattern[str]:
     return re.compile("^" + "".join(out) + "$")
 
 
-def matches(path: str, pattern: str) -> bool:
-    path, pattern = norm(path), norm(pattern)
+def matches(path: str, pattern: str, ci: bool = False) -> bool:
+    """Does ``path`` fall under ``pattern``? ``ci``: the filesystem is case-insensitive, so case doesn't count."""
+    path, pattern = fold(norm(path), ci), fold(norm(pattern), ci)
     if _regex(pattern).match(path):
         return True
     # a bare directory name covers everything beneath it
     return not any(ch in pattern for ch in "*?") and path.startswith(pattern.rstrip("/") + "/")
 
 
-def in_scope(path: str, scope: list[str], always: list[str] | None = None) -> bool:
+def in_scope(path: str, scope: list[str], always: list[str] | None = None, ci: bool = False) -> bool:
     if not scope:
         return True
-    return any(matches(path, p) for p in [*scope, *(always or [])])
+    return any(matches(path, p, ci) for p in [*scope, *(always or [])])
 
 
-def outside(paths: list[str], scope: list[str], always: list[str] | None = None) -> list[str]:
-    return [p for p in paths if not in_scope(p, scope, always)]
+def outside(paths: list[str], scope: list[str], always: list[str] | None = None, ci: bool = False) -> list[str]:
+    return [p for p in paths if not in_scope(p, scope, always, ci)]
 
 
 def static_prefix(pattern: str) -> str:
@@ -117,15 +153,27 @@ def suggest(path: str) -> str:
     return f"{d}/**" if d else norm(path)
 
 
-def relative(path: str, root: str) -> str | None:
-    """Repo-relative path for a tool argument (absolute or relative to the worktree), or None if outside."""
-    p = path
-    if not os.path.isabs(p):
-        p = os.path.join(root, p)
+def under(path: str, root: str, ci: bool | None = None) -> str | None:
+    """``path`` (absolute, or relative to ``root``) relative to ``root`` after resolving symlinks on both sides
+    (macOS: ``/var`` is ``/private/var``), NFC-normalised, and ignoring case when the filesystem does; None when
+    it is outside ``root``. ``ci`` None: probe ``root``'s filesystem."""
+    p = path if os.path.isabs(path) else os.path.join(root, path)
+    real, base = nfc(os.path.realpath(p)), nfc(os.path.realpath(root))
+    if ci is None:
+        ci = case_insensitive(root)
+    a, b = (real.casefold(), base.casefold()) if ci else (real, base)
+    if os.name == "nt":
+        a, b = os.path.normcase(a), os.path.normcase(b)
     try:
-        rel = os.path.relpath(os.path.realpath(p), os.path.realpath(root))
+        if os.path.commonpath([a, b]) != b:
+            return None
     except ValueError:      # different drive on Windows
         return None
-    if rel.startswith(".."):
-        return None
-    return norm(rel)
+    tail = Path(real).parts[len(Path(base).parts):]   # by components: case folding can change a name's length
+    return norm("/".join(tail))
+
+
+def relative(path: str, root: str, ci: bool | None = None) -> str | None:
+    """Repo-relative path for a tool argument (absolute or relative to the worktree), or None if outside."""
+    rel = under(path, root, ci)
+    return None if rel is None else norm(rel)
