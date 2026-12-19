@@ -232,3 +232,141 @@ def test_refused_change_goes_back_and_approval_messages_a_waiting_consumer(engin
     assert change[-1]["notified"] == {cons.id: "queued"}
     item = next(i for i in engine.store.inbox(open_only=False, task_id=prod.id) if i.type == InboxType.REVIEW)
     assert item.payload["changes"][0]["old"] == item.payload["changes"][0]["consumers"][0]["pinned"]
+
+
+# ==== T95: a changed contract reaches every consumer ==========================================
+def _blob(repo, ref, path):
+    return git(repo, "rev-parse", f"{ref}:{path}").strip()
+
+
+def _change_contract(engine, prod):
+    """Answer the producer's question so it writes v2, and approve the resulting contract change."""
+    async def go():
+        (q,) = engine.store.inbox(task_id=prod.id)
+        await engine.respond(q.id, {"answers": {"q1": "yes"}})
+        await engine.wait_idle()
+        (item,) = engine.store.inbox(task_id=prod.id)
+        assert item.payload["kind"] == contracts.CHANGE_KIND
+        await engine.respond(item.id, {"verdict": "approve"})
+        await engine.wait_idle()
+    return go()
+
+
+PRODUCER = "fake: write api/a.md v1\nfake: ask Finish?\nfake: write api/a.md v2\nfake: commit v2"
+
+
+def test_unstarted_consumer_starts_from_the_new_version(engine, repo):
+    p = plan_of(engine)
+    prod = engine.create_task(p.id, "API", "build", PRODUCER, scope=["api/**"], produces=["api/a.md"])
+    gate = engine.create_task(p.id, "Gate", "build", "fake: ask Go?", scope=["gate/**"])
+    cons = engine.create_task(p.id, "Client", "build", "fake: write src/c.py x\nfake: commit c", scope=["src/**"],
+                              consumes=["api/a.md"], depends_on=[gate.id])
+
+    async def go():
+        await engine.wait_idle()
+        await engine.publish_contract(prod.id)
+        (q,) = engine.store.inbox(task_id=prod.id)
+        await engine.respond(q.id, {"answers": {"q1": "yes"}})
+        await engine.wait_idle()
+        # nobody built on v1 yet, so v2 lands without a decision
+        assert engine.store.task(prod.id).status == Status.DONE
+        (g,) = engine.store.inbox(task_id=gate.id)
+        await engine.respond(g.id, {"answers": {"q1": "go"}})
+        await engine.wait_idle()
+
+    run(go())
+    assert engine.store.task(cons.id).status == Status.DONE
+    assert contracts.pins(engine, cons.id) == {"api/a.md": _blob(repo, "main", "api/a.md")}
+    assert not [e for e in engine.store.events(cons.id) if e["type"] == "contract_recheck"]
+
+
+def test_started_consumer_goes_back_to_recheck_against_the_new_version(engine, repo):
+    p = plan_of(engine)
+    prod = engine.create_task(p.id, "API", "build", PRODUCER, scope=["api/**"], produces=["api/a.md"])
+    cons = engine.create_task(p.id, "Client", "build", "fake: ask Which client?\nfake: write src/c.py x\n"
+                              "fake: commit c", scope=["src/**"], consumes=["api/a.md"])
+
+    async def go():
+        await engine.wait_idle()
+        await engine.publish_contract(prod.id)
+        engine.poke()
+        await engine.wait_idle()
+        v1 = _blob(repo, "main", "api/a.md")
+        assert contracts.pins(engine, cons.id) == {"api/a.md": v1}
+        await _change_contract(engine, prod)
+        assert engine.store.task(prod.id).status == Status.DONE
+        (q,) = engine.store.inbox(task_id=cons.id)
+        await engine.respond(q.id, {"answers": {"q1": "web"}})   # it finishes on a branch that still has v1
+        await engine.wait_idle()
+        return v1
+
+    v1 = run(go())
+    v2 = _blob(repo, "main", "api/a.md")
+    assert engine.store.task(cons.id).status == Status.DONE
+    (rc,) = [e for e in engine.store.events(cons.id) if e["type"] == "contract_recheck"]
+    assert rc["data"]["changes"] == [{"path": "api/a.md", "pinned": v1, "new": v2}]
+    assert rc["data"]["by"] == [prod.id]
+    resumed = [e["data"]["message"] for e in engine.store.events(cons.id) if e["type"] == "run_start"][-1]
+    assert "api/a.md you consume changed on main" in resumed and f"changed by {prod.id}" in resumed
+    # sent back once, then landed; the gate's record names the contract version it validated with
+    (ver,) = [e for e in engine.store.events(cons.id) if e["type"] == "contract_versions"]
+    assert ver["data"]["contracts"] == {"api/a.md": v2}
+    steps = [e for op in engine.store.merge_ops(cons.id) for e in engine.store.merge_op_events(op["id"])]
+    assert any(e["type"] == "merge_step" and e["data"].get("contracts") == {"api/a.md": v2} for e in steps)
+    assert (repo / "src/c.py").exists()
+
+
+def test_consumer_that_rebased_itself_is_not_sent_back(engine, repo):
+    p = plan_of(engine)
+    prod = engine.create_task(p.id, "API", "build", PRODUCER, scope=["api/**"], produces=["api/a.md"])
+    cons = engine.create_task(p.id, "Client", "build", "fake: ask Which client?\nfake: write src/c.py x\n"
+                              "fake: commit c", scope=["src/**"], consumes=["api/a.md"])
+
+    async def go():
+        await engine.wait_idle()
+        await engine.publish_contract(prod.id)
+        engine.poke()
+        await engine.wait_idle()
+        await _change_contract(engine, prod)
+        wt = engine.git.worktree_path(cons.id)
+        git(wt, "rebase", "main")   # what the message asks it to do
+        (q,) = engine.store.inbox(task_id=cons.id)
+        await engine.respond(q.id, {"answers": {"q1": "web"}})
+        await engine.wait_idle()
+
+    run(go())
+    assert engine.store.task(cons.id).status == Status.DONE
+    assert not [e for e in engine.store.events(cons.id) if e["type"] == "contract_recheck"]
+
+
+def test_landed_consumer_raises_an_inbox_item_a_person_acknowledges(engine, repo):
+    p = plan_of(engine)
+    prod = engine.create_task(p.id, "API", "build", PRODUCER, scope=["api/**"], produces=["api/a.md"])
+    cons = engine.create_task(p.id, "Client", "build", "fake: write src/c.py x\nfake: commit c", scope=["src/**"],
+                              consumes=["api/a.md"])
+
+    async def go():
+        await engine.wait_idle()
+        await engine.publish_contract(prod.id)
+        engine.poke()
+        await engine.wait_idle()
+        assert engine.store.task(cons.id).status == Status.DONE
+        await _change_contract(engine, prod)
+        (item,) = engine.store.inbox(task_id=cons.id)
+        assert item.type == InboxType.REVIEW and item.payload["kind"] == contracts.STALE_KIND
+        assert item.payload["paths"] == ["api/a.md"] and item.payload["by"] == prod.id
+        assert cons.id in item.payload["summary"] and prod.id in item.payload["summary"]
+        with pytest.raises(ValueError, match="only a person"):
+            await engine.respond(item.id, {"text": "fine"}, actor="agent")
+        await engine.respond(item.id, {"text": "still fits; no follow-up"})
+        assert not engine.store.inbox(task_id=cons.id)
+
+    run(go())
+    change = [e["data"] for e in engine.store.events(prod.id) if e["type"] == "contract_change"][-1]
+    assert change["notified"] == {cons.id: "flagged"}
+    ack = [e["data"] for e in engine.store.events(cons.id) if e["type"] == "contract_stale"]
+    assert ack and ack[-1]["state"] == "acknowledged"
+    decisions = (repo / ".workgang/context/decisions.md").read_text()
+    assert f"Checked {cons.id}, already landed, against the contract api/a.md as changed by {prod.id}." in decisions
+    assert "still fits; no follow-up" in decisions
+    assert engine.store.task(cons.id).status == Status.DONE

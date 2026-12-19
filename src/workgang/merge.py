@@ -482,6 +482,13 @@ class MergeOps:
                 data: dict[str, Any] = {"verdict": "passed", "tail": tail} if ran else {"verdict": "skipped"}
                 if results:
                     data["checks"] = results
+                if t is not None and t.consumes:   # T95: which contract versions this candidate was validated with
+                    from . import contracts
+                    vers = contracts.blobs(g, rebased, t.consumes)
+                    data["contracts"] = {pth: vers.get(pth, "") for pth in t.consumes}
+                    self.store.emit("contract_versions", {"contracts": data["contracts"], "op": op["id"]},
+                                    task_id=task_id, actor="git", commit_sha=rebased,
+                                    reason=f"validated {rebased[:12]} with these versions of its consumed contracts")
                 bad = [k for k, v in results.items() if v != evidence.PASSED]
                 op = self.observe(op, validated_sha=validated, data=data,
                                   reason=(f"gate passed on {validated[:12]}" if ran else "no gate commands to run")
