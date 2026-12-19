@@ -58,6 +58,13 @@ def command_version(cmd: str) -> str:
     return hashlib.sha256(" ".join(cmd.split()).encode("utf-8")).hexdigest()
 
 
+def constituents(applied: list[tuple[dict[str, Any], str, str]]) -> list[dict[str, str]]:
+    """Each task in a candidate, in order (T94): the commit its own gate validated, the main it was validated on,
+    and the candidate commit after its changes were applied."""
+    return [{"task": r["task_id"], "validated": r["validated_sha"], "onto": r["onto_sha"], "tip": tip}
+            for r, _pre, tip in applied]
+
+
 def _slug(cmd: str) -> str:
     return (re.sub(r"[^A-Za-z0-9]+", "-", cmd).strip("-")[:40] or "check").lower()
 
@@ -351,7 +358,7 @@ class Integrator:
                 g.run("checkout", "--force", "--detach", to, cwd=wt)
                 new = to
             else:
-                res = g.cherry_pick(wt, frm, to)
+                res = g.cherry_pick(wt, frm, to, deterministic=True)
                 if not res.ok:
                     self.store.update_op_task(op["id"], r["task_id"], status="dropped")
                     self._emit(op, "task_dropped_conflict", f"{r['task_id']} conflicts with the candidate so far; "
@@ -386,10 +393,12 @@ class Integrator:
         cand = applied[-1][2]
         branch = g.integration_branch(op["id"])
         g.run("branch", "-f", branch, cand)
+        parts = constituents(applied)
         op = self.m.observe(op, candidate_sha=cand, candidate_branch=branch, commit_sha=cand,
-                            data={"candidate": cand, "tasks": [r["task_id"] for r, _p, _t in applied]},
+                            data={"candidate": cand, "tasks": [r["task_id"] for r, _p, _t in applied],
+                                  "constituents": parts, "tree": g.out("rev-parse", f"{cand}^{{tree}}")},
                             reason=f"candidate {cand[:12]} built on {main[:12]} ({len(applied)} task(s))")
-        self._emit(op, "candidate_built", f"candidate {cand[:12]} built", candidate=cand)
+        self._emit(op, "candidate_built", f"candidate {cand[:12]} built", candidate=cand, constituents=parts)
         return True
 
     # ---- validate -------------------------------------------------------------------------
@@ -397,8 +406,10 @@ class Integrator:
         """Run the integration commands on the candidate. Returns the failing checks (empty: passed)."""
         cand = op["candidate_sha"]
         cmds = self.commands()
+        parts = [{"task": r["task_id"], "validated": r["validated_sha"], "onto": r["onto_sha"], "tip": r["tip_sha"]}
+                 for r in self._rows(op)]
         op = self._step(op, S.VALIDATING, guard=True, gate_digest=hashlib.sha256("\n".join(cmds).encode()).hexdigest()[:16],
-                        data={"candidate": cand, "commands": len(cmds)},
+                        data={"candidate": cand, "commands": len(cmds), "constituents": parts},
                         reason=f"running {len(cmds)} integration check(s) on {cand[:12]}")
         wt = self.git.integration_path()
         if not (wt / ".git").exists() or self.git.out("rev-parse", "HEAD", cwd=wt) != cand:
@@ -529,6 +540,10 @@ class Integrator:
             parent = (top or {}).get("parent_op") or ""
             if parent:
                 text += self._batch_note(parent, r["task_id"])
+            blame = {"task": r["task_id"], "basis": "alone", "main": main,
+                     "evidence": f"{r['task_id']} failed the integration checks on its own, on a verified "
+                                 f"{self.git.main} at {main[:12]}" + (f" (split out of batch {parent})" if parent else "")}
+            text += f"\n\nWhy this task: {blame['evidence']}."
             text += ("\n\nFix the failures on top of the current main (rebase onto it first), commit, and call "
                      "complete_task again.")
             with self.store.transaction():
@@ -543,7 +558,8 @@ class Integrator:
                 self.e._gate_failed_now(r["task_id"], "integration", text,
                                         extra={"checks": ids, "branch": op["candidate_branch"]})
             self._emit(op, "integration_failed", f"integration checks failed on candidate {op['id']}; "
-                                                 f"{r['task_id']} goes back for repair", outcome="returned", **info)
+                                                 f"{r['task_id']} goes back for repair", outcome="returned",
+                       blame=blame, **info)
             self._notify(op, tasks, ids, f"{r['task_id']} goes back for repair")
             return
         ask = str(self.e.config.get("gate.integration_on_batch_failure") or "split") == "ask"
@@ -562,18 +578,20 @@ class Integrator:
                 self.store.update_op_task(op["id"], r["task_id"], status="requeued")
             if ask:
                 self.store.add_inbox(tasks[0], InboxType.ERROR, {
-                    "kind": "integration_batch", "op_id": op["id"], "tasks": tasks, **info,
+                    "kind": "integration_batch", "op_id": op["id"], "tasks": tasks, **info, "blame": None,
                     "options": ["split", "return", "retry"],
-                    "reason": (f"The integration checks failed on candidate {op['id']} ({', '.join(tasks)}). Choose: "
+                    "reason": (f"The integration checks failed on candidate {op['id']} ({', '.join(tasks)}). No task "
+                               "is blamed: a failing batch doesn't say which change caused it. The candidate branch "
+                               f"{info['branch']} and its logs ({info['log_dir']}) are kept. Choose: "
                                "split (try each task alone, in order), return chosen tasks for repair "
                                '({"action": "return", "tasks": [...]}) or retry the same batch.\n\n' + text)[:8000]})
         self._emit(op, "batch_split" if not ask else "integration_failed",
                    f"integration checks failed on batch {op['id']}; " + ("held for a decision" if ask else
                                                                          "split into single-task candidates"),
-                   outcome="held" if ask else "split", **info)
+                   outcome="held" if ask else "split", blame=None, **info)
         if not ask:
             self._emit(op, "integration_failed", f"integration checks failed on batch {op['id']}", outcome="split",
-                       **info)
+                       blame=None, **info)
         self._notify(op, tasks, ids, "held for your decision" if ask else "split; each task is retried alone")
 
     def _batch_note(self, parent: str, task_id: str) -> str:
@@ -605,7 +623,7 @@ class Integrator:
                            "integration queue is paused and no task was returned. Fix main, then answer this item "
                            "(or move main) to resume.\n\n" + text)[:8000]})
         self._emit(op, "integration_failed", f"{self.git.main} fails its integration checks; queue paused",
-                   outcome="main_red", main=main, **info)
+                   outcome="main_red", main=main, blame=None, **info)
         self._notify(op, [r["task_id"] for r in rows], [x["check_id"] for x in red],
                      f"{self.git.main} itself fails; the queue is paused")
 

@@ -5,6 +5,7 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 ## [Unreleased]
 
 ### Added
+- Integration candidates are reproducible and say who is blamed and why (T94): cherry-picks keep the source commit's committer date, so the same tasks on the same main give the same candidate; the candidate records each task's validated, base and applied commits; a failure blames a task only when it fails alone, with the reason in its feedback, and a batch failure blames no one.
 - A consumer's briefing now shows each contract it builds on, as it is on main, with its producer.
 - Contracts reach every consumer when they change (T95): a started consumer goes back once to re-check against the new version before it lands, a landed one raises an inbox item a person acknowledges, and the merge gate records which contract versions it validated.
 
