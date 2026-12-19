@@ -11,10 +11,16 @@ from workgang.config import Config  # noqa: E402
 from workgang.engine import Engine  # noqa: E402
 from workgang.runner.fake import FakeRunner  # noqa: E402
 
-# The end-to-end sample projects (.workgang/reviews/T82.md) are copied into temporary repositories by the scenarios;
-# their own tests are not part of Workgang's suite. (No conftest.py under tests/e2e: the test modules import this one
-# as ``conftest``, and a second module of that name would shadow it.)
-collect_ignore_glob = ["e2e/projects/*"]
+# End-to-end demonstrations (tests/e2e, design .workgang/reviews/T82.md) start real `workgang` processes and take
+# longer, so they run only when selected with `-m e2e`. (No conftest.py under tests/e2e: test modules import this
+# one as ``conftest``, and a second module of that name would shadow it.)
+def pytest_collection_modifyitems(config, items):
+    if "e2e" in (config.getoption("-m") or ""):
+        return
+    skip = pytest.mark.skip(reason="end-to-end demonstration; run with -m e2e")
+    for item in items:
+        if "e2e" in item.keywords:
+            item.add_marker(skip)
 
 
 def git(cwd, *args):
