@@ -83,6 +83,8 @@ def summary(r: dict[str, Any]) -> str:
         return "reviewer started" if p.get("state") == "start" else f"reviewer: {p.get('verdict', '?')}"
     if typ == "pr":
         return f"pull request {p.get('state', '')}".strip()
+    if typ == "device_action":   # T108: what a paired phone did
+        return f"{p.get('action', 'action')} from {p.get('device', 'a device')}"
     if typ in ("error", "warning"):
         return str(p.get("error") or p.get("text") or typ)[:200]
     return typ.replace("_", " ")

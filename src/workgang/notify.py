@@ -32,9 +32,9 @@ TITLES = {
 
 
 # ntfy priority (1 min .. 5 max) and tags (emoji short codes shown on the phone) per kind (T112, T103 section 5)
-PRIORITY = {"permission": "high", "error": "high", "urgent": "urgent", "question": "default", "review": "default",
+PRIORITY = {"device": "high", "permission": "high", "error": "high", "urgent": "urgent", "question": "default", "review": "default",
             "external": "low", "pr": "low"}
-TAGS = {"permission": "lock", "error": "warning", "urgent": "rotating_light", "question": "question",
+TAGS = {"device": "iphone", "permission": "lock", "error": "warning", "urgent": "rotating_light", "question": "question",
         "review": "eyes", "external": "inbox_tray", "pr": "white_check_mark"}
 DETAIL_LEVELS = ("full", "title", "none")
 PUBLIC_NTFY = {"ntfy.sh"}
@@ -228,6 +228,8 @@ class Notifier:
         base = str(self.config.get("notify.base_url") or "").rstrip("/")
         if not base:
             return ""
+        if kind == "device":
+            return f"{base}/#/settings"
         return f"{base}/#/inbox/{item_id}" if item_id not in (None, "") else f"{base}/#/inbox"
 
     def test(self) -> str:

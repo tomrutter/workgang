@@ -233,8 +233,15 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
     # cookie (T107). Pairing and the pairing page are open: the code is the credential.
     wa = webauth or make_webauth(engine)
     wa.on_lockout = lambda address: engine.store.emit("pairing_lockout", {"address": address})
-    wa.on_new_device = lambda sess: engine.store.emit("device_paired", {"session": sess.id, "name": sess.name,
-                                                                        "address": sess.last_address})
+
+    def on_new_device(sess: Any) -> None:
+        """A new device signed in: an event, and a push to your other devices (T108)."""
+        engine.store.emit("device_paired", {"session": sess.id, "name": sess.name, "address": sess.last_address})
+        if engine.notifier.enabled():
+            engine.notifier.notify("device", "", {}, head=f"Workgang: new device signed in ({sess.name})",
+                                   detail=f"From {sess.last_address}. Not you? Sign it out in Settings.")
+
+    wa.on_new_device = on_new_device
     OPEN_PATHS = {"/api/pair"}
 
     def client_address(conn: Request | WebSocket) -> str:
@@ -395,6 +402,30 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         engine.store.emit("device_revoked", {"sessions": gone})
         return _json({"ok": True, "revoked": n})
 
+    # ---- who answered, and what stays on the desktop (T108, T103 section 2) ---------------------
+    def device(r: Request) -> Any:
+        """The paired device making this request, or None (the desktop, a desktop browser, a script)."""
+        sess = r.state.session
+        return sess if sess is not None and sess.kind == "paired" else None
+
+    def stamp(r: Request, body: dict[str, Any], action: str, task_id: str = "", item: int | None = None) -> None:
+        """Record the device on an answer: ``by`` says "<person> from <device>", and a ``device_action`` event
+        puts it on the task's timeline."""
+        dev = device(r)
+        if dev is None:
+            return
+        body["by"] = f"{engine._person(body.get('by'))} from {dev.name}"
+        body["device"] = {"id": dev.id, "name": dev.name}
+        engine.store.emit("device_action", {"action": action, "device": dev.name, "session": dev.id,
+                                            **({"item": item} if item is not None else {})},
+                          task_id=task_id or None, actor="user")
+
+    def desktop_only(r: Request, what: str) -> Response | None:
+        """Refuse ``what`` for a paired device. The desktop, its browsers and scripts holding the token keep it."""
+        if device(r) is None:
+            return None
+        return _err(PermissionError(f"{what} is only available on the computer running Workgang."), 403)
+
     # ---- state ------------------------------------------------------------------------------
     # ---- agent capabilities (T42: the UI shows unavailable features rather than silently degrading) -----------
     def caps_view(caps: Any) -> dict[str, Any] | None:
@@ -552,6 +583,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
 
     async def task_action(r: Request) -> Response:
         b = await r.json()
+        stamp(r, b, f"task {b.get('action', '')}", task_id=r.path_params["id"])
         try:
             t = await engine.task_action(r.path_params["id"], b["action"], b.get("text", ""))
         except (KeyError, ValueError) as e:
@@ -561,6 +593,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
     async def waive_check(r: Request) -> Response:
         """A person waives one acceptance check (T16): ``{"reason": "...", "by": "..."}``; the reason is mandatory."""
         b = await r.json()
+        stamp(r, b, f"waived check {r.path_params['check']}", task_id=r.path_params["id"])
         try:
             row = await engine.waive_check(r.path_params["id"], r.path_params["check"], str(b.get("reason", "")),
                                            by=b.get("by", ""))
@@ -662,8 +695,15 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         # context/standing.md) ride along with the answer; the rest of the body is the response.
         apply_to = b.pop("apply_to", None) or []
         standing = str(b.pop("standing", "") or "")
+        iid = int(r.path_params["id"])
+        item = engine.store.inbox_item(iid)
+        if item is not None and str(item.type) == "permission" and b.get("decision") == "always" \
+                and b.get("scope") != "task" and (refused := desktop_only(r, "A grant beyond this task")):
+            return refused
+        if item is not None:
+            stamp(r, b, f"answered {item.type} #{iid}", task_id=item.task_id, item=iid)
         try:
-            out = await engine.respond(int(r.path_params["id"]), b, apply_to=[int(x) for x in apply_to],
+            out = await engine.respond(iid, b, apply_to=[int(x) for x in apply_to],
                                        standing=standing)
         except (KeyError, ValueError, TypeError) as e:
             return _err(e)
@@ -673,7 +713,10 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
     async def settings(r: Request) -> Response:
         if r.method == "PUT":
             b = await r.json()
+            if "max_parallel" in b and (refused := desktop_only(r, "Changing parallel sessions")):
+                return refused
             if "mode" in b:
+                stamp(r, {}, f"mode {b['mode']}")
                 engine.set_mode(Mode(b["mode"]))
             if "max_parallel" in b:
                 engine.set_max_parallel(int(b["max_parallel"]))
@@ -700,6 +743,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
 
     async def revoke_grant(r: Request) -> Response:
         b = await r.json() if await r.body() else {}
+        stamp(r, b, f"revoked grant {r.path_params['id']}")
         try:
             g = engine.revoke_grant(int(r.path_params["id"]), by=str(b.get("by", "")), reason=str(b.get("reason", "")))
         except KeyError as e:
@@ -710,6 +754,8 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         return _json(await asyncio.to_thread(engine.git.rollback_tags))
 
     async def rollback(r: Request) -> Response:
+        if refused := desktop_only(r, "Rolling back main"):
+            return refused
         b = await r.json()
         try:
             reopened = await engine.rollback(b["task_id"])
@@ -726,6 +772,8 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
 
     async def caps(r: Request) -> Response:
         if r.method == "PUT":
+            if refused := desktop_only(r, "Changing spending caps"):
+                return refused
             b = await r.json()
             try:
                 if "mode" in b:
@@ -738,6 +786,8 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
                       "session_budget_usd": engine.session_budget_usd})
 
     async def caps_reset(r: Request) -> Response:
+        if refused := desktop_only(r, "Resetting spending caps"):
+            return refused
         b = await r.json()
         try:
             engine.reset_caps(b["mode"])
@@ -856,6 +906,8 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         # the task stays 'taken over' until the user picks an action (POST /api/tasks/{id}/takeover_end)
 
     async def takeover_end(r: Request) -> Response:
+        if refused := desktop_only(r, "Terminal take-over"):
+            return refused
         b = await r.json()
         try:
             t = await engine.takeover_end(r.path_params["id"], b.get("action", "resume"), b.get("text", ""))
