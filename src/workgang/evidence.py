@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import procs
 from .models import check_version
 
 INLINE_MAX = 20_000        # bytes of output kept in the row (the tail)
@@ -67,8 +68,8 @@ def run_command(command: str, cwd: Path, timeout_s: int) -> CheckRun:
     started = time.time()
     with tempfile.TemporaryFile() as out:
         try:
-            p = subprocess.run(command, cwd=str(cwd), shell=True, stdin=subprocess.DEVNULL, stdout=out,
-                               stderr=subprocess.STDOUT, timeout=timeout_s, check=False)
+            p = procs.run(command, cwd=str(cwd), shell=True, stdin=subprocess.DEVNULL, stdout=out,
+                          stderr=subprocess.STDOUT, timeout=timeout_s)   # a timeout stops the whole group (T77)
             status, code = (PASSED if p.returncode == 0 else FAILED), p.returncode
             note = b""
         except subprocess.TimeoutExpired:

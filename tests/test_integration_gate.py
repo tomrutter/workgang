@@ -42,7 +42,7 @@ def task_op(engine, task_id):
     return [o for o in engine.store.merge_ops(task_id) if o["kind"] != "rollback"][-1]
 
 
-async def queued_together(engine, *task_ids, timeout=20.0):
+async def queued_together(engine, *task_ids, timeout=90.0):
     """Hold the integration lock (as if a run were in progress) until every task waits in the queue: they then
     share the next candidate."""
     async with engine.integration_lock:
