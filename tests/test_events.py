@@ -78,11 +78,12 @@ def test_events_are_append_only(tmp_path):
         s.db.execute("DELETE FROM events")
     (e,) = s.events("T1")
     assert (e["actor"], e["reason"], e["data"]) == ("agent", "shared a note", {"text": "hello"})
-    # no code path writes to events other than by INSERT
+    # no code path writes to events other than by INSERT, except the one-off backfill in store.py and the user's
+    # own `workgang data purge` (datacmd.py, decision T98), which restores the triggers in the same transaction
     for f in SRC.rglob("*.py"):
         text = f.read_text(encoding="utf-8").upper()
-        assert "UPDATE EVENTS SET" not in text or f.name == "store.py", f   # store: the one-off backfill
-        assert "DELETE FROM EVENTS" not in text, f
+        assert "UPDATE EVENTS SET" not in text or f.name in ("store.py", "datacmd.py"), f
+        assert "DELETE FROM EVENTS" not in text or f.name == "datacmd.py", f
         assert "INSERT OR REPLACE INTO EVENTS" not in text, f
 
 
