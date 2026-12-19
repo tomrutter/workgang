@@ -1250,19 +1250,26 @@ class Engine:
         event with counts. Never raises: housekeeping must not stop the scheduler."""
         from . import datacmd
         now = time.time()
-        last = float(self.store.get_setting("housekeeping:last", 0) or 0)
-        if not force and now - last < self.HOUSEKEEPING_EVERY:
-            return None
         if self.running or self.inflight:
             return None
-        self.store.set_setting("housekeeping:last", now)
+        try:
+            last = float(self.store.get_setting("housekeeping:last", 0) or 0)
+            if not force and now - last < self.HOUSEKEEPING_EVERY:
+                return None
+            self.store.set_setting("housekeeping:last", now)
+        except Exception:  # noqa: BLE001 - a locked database: not marked done, so the next tick tries again
+            log.exception("housekeeping could not read its schedule")
+            return None
         try:
             out = datacmd.housekeeping(self.repo, self.config, now=now, take_backup=take_backup)
+            self.store.emit("retention", datacmd.summary(out), reason="housekeeping")
         except Exception as e:  # noqa: BLE001 - a locked database or a full disk: try again tomorrow
             log.exception("housekeeping failed")
-            self.store.emit("retention", {"error": str(e)}, reason="housekeeping")
+            try:
+                self.store.emit("retention", {"error": str(e)}, reason="housekeeping")
+            except Exception:  # noqa: BLE001
+                pass
             return None
-        self.store.emit("retention", datacmd.summary(out), reason="housekeeping")
         return out
 
     async def loop(self, interval: float = 2.0) -> None:
@@ -1271,7 +1278,10 @@ class Engine:
                 await self.tick()
             except Exception:  # never let the scheduler die
                 log.exception("tick failed")
-            self.housekeeping()   # at `serve` start (the first idle tick) and then daily
+            try:
+                self.housekeeping()   # at `serve` start (the first idle tick) and then daily
+            except Exception:  # a locked database: try again on the next tick
+                log.exception("housekeeping failed")
             try:
                 await asyncio.wait_for(self.wake.wait(), timeout=interval)
             except asyncio.TimeoutError:
