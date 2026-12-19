@@ -5,6 +5,7 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 ## [Unreleased]
 
 ### Added
+- A consumer's briefing now shows each contract it builds on, as it is on main, with its producer.
 - Contracts reach every consumer when they change (T95): a started consumer goes back once to re-check against the new version before it lands, a landed one raises an inbox item a person acknowledges, and the merge gate records which contract versions it validated.
 
 - Structured acceptance checks. A task's front matter can list `acceptance:` checks, each with an `id`, `kind` (`command`, `human`, or advisory `review`), `command`, `description` and `required`. They round-trip through task files, `POST`/`PATCH /api/tasks`, the MCP `create_task`/`edit_task` tools and planner proposals. Invalid checks are refused with a message naming the check; a build task without a command check is accepted with a warning (`acceptance_warnings`). Running the checks in the merge gate comes later. See [Concepts](https://tomrutter.github.io/workgang/concepts/#acceptance-checks).

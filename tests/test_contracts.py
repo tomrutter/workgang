@@ -4,7 +4,7 @@ import sys
 import pytest
 from conftest import git, run
 
-from workgang import contracts, dag, planlint, specs
+from workgang import context, contracts, dag, planlint, specs
 from workgang.models import InboxType, Kind, Status, Task
 
 FAIL = f'"{sys.executable}" -c "import sys; sys.exit(3)"'
@@ -277,6 +277,9 @@ def test_unstarted_consumer_starts_from_the_new_version(engine, repo):
     run(go())
     assert engine.store.task(cons.id).status == Status.DONE
     assert contracts.pins(engine, cons.id) == {"api/a.md": _blob(repo, "main", "api/a.md")}
+    brief = context.build_prompt(repo, engine.store, engine.store.task(cons.id), engine.config)
+    assert "## Contracts you build on" in brief and f"### `api/a.md` (produced by {prod.id})" in brief
+    assert "```\nv2\n```" in brief
     assert not [e for e in engine.store.events(cons.id) if e["type"] == "contract_recheck"]
 
 

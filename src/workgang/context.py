@@ -234,6 +234,8 @@ def build_prompt(repo: Path, store: Store, task: Task, config: Any = None,
     if dep_lines:
         parts.append("## Outcomes of the tasks this one depends on\n\n" + "\n\n".join(dep_lines))
     parts.append(f"## This task\n\n{task.body or '(no description)'}")
+    if task.consumes:
+        parts.append(_contracts_section(repo, store, task))
     scope = task.scope or (plan.scope if plan else [])
     always = list(config.get("scope.always", [])) if config else [".workgang/reviews/**"]
     if scope:
@@ -270,6 +272,26 @@ def build_prompt(repo: Path, store: Store, task: Task, config: Any = None,
                          f"Since then:\n\n{now.strip()}")
         parts.append(f"Your task id is `{task.id}`. " + ("Continue the task." if now else "Begin."))
     return "\n\n".join(parts)
+
+
+def _contracts_section(repo: Path, store: Store, task: Task, limit: int = 6000) -> str:
+    """The contracts a consumer builds on (T26/T95): each consumed file as it is on main, with its producer."""
+    by: dict[str, list[str]] = {}
+    for t in store.tasks():
+        for e in t.produces:
+            if t.id != task.id:
+                by.setdefault(str(e.get("path")), []).append(t.id)
+    blocks = []
+    for path in task.consumes:
+        try:
+            text = _read(repo / path, limit).strip()
+        except (OSError, UnicodeDecodeError):
+            text = ""
+        head = f"### `{path}`" + (f" (produced by {', '.join(by[path])})" if by.get(path) else "")
+        blocks.append(f"{head}\n\n" + (f"```\n{text}\n```" if text else "_Not on main yet._"))
+    return ("## Contracts you build on\n\nOther tasks hand you these files. Build against them as they are on main "
+            "(shown below), and don't change them. If one changes while you work you are told, and your work is "
+            "checked against the new version before it lands.\n\n" + "\n\n".join(blocks))
 
 
 def relevant_notes(store: Store, task: Task, budget: int) -> str:

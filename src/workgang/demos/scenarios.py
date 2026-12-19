@@ -108,3 +108,60 @@ def approval(e: Engine) -> None:
                   acceptance=tests_check() + [{"id": "signoff", "kind": "human",
                                                "description": "The warehouse lead agrees the low-stock threshold "
                                                               "and the report's output."}])
+
+
+MOVEMENT_V1 = 'def movement(sku, delta): return {"sku": sku, "delta": int(delta)}'
+MOVEMENT_V2 = 'def movement(sku, delta, reason=""): return {"sku": sku, "delta": int(delta), "reason": str(reason)}'
+MOVEMENT_TEST = ('def test_movement(): from inventory.movement import movement; '
+                 'assert movement("A1", "-2", "sold") == {"sku": "A1", "delta": -2, "reason": "sold"}')
+LEDGER = ('def record(log, sku, delta): from inventory.movement import movement; log.append(movement(sku, delta)); '
+          'return log[-1]')
+LEDGER_TEST = ('def test_record(): from inventory.ledger import record; log = []; record(log, "A1", 3); '
+               'assert log[0]["sku"] == "A1" and log[0]["delta"] == 3')
+SUMMARY = ('def net(moves): from inventory.movement import movement; out = {}; '
+           '[out.__setitem__(m["sku"], out.get(m["sku"], 0) + m["delta"]) for m in moves]; return out')
+SUMMARY_TEST = ('def test_net(): from inventory.movement import movement; from inventory.summary import net; '
+                'assert net([movement("A1", 3), movement("A1", -1), movement("B2", 2)]) == {"A1": 2, "B2": 2}')
+
+
+@scenario("contracts", "Demonstration 2: tasks that share an API contract",
+          "One task produces `inventory/movement.py`, the stock-movement contract; two tasks consume it and wait "
+          "until it is published. The producer then changes it: a person approves the change, the consumer that "
+          "already landed is flagged, and the one still in progress re-checks against the new version.",
+          max_tasks=6, config="[limits]\nmax_parallel = 2\n")
+def contracts(e: Engine) -> None:
+    g = e.create_goal("Track stock movements", "Record and summarise stock movements.", auto_plan=False)
+    p = e.create_plan(g.id, "Movements", "A shared contract and two features built on it.", with_planner=False,
+                      scope=["inventory/**", "tests/**"])
+    prod = e.create_task(
+        p.id, "Define the stock-movement contract", "build",
+        "Add `inventory/movement.py` with `movement(sku, delta)`, the record every movement feature exchanges. "
+        "Publish it as soon as it is written so the features can start, then ask whether movements need a reason; "
+        "if they do, add `reason` and a test.\n\n"
+        f"fake: write inventory/movement.py {MOVEMENT_V1}\n"
+        "fake: commit Add the stock-movement contract\n"
+        "fake: ask Do movements need a reason (sold, damaged, restocked)?\n"
+        f"fake: write inventory/movement.py {MOVEMENT_V2}\n"
+        f"fake: write tests/test_movement.py {MOVEMENT_TEST}\n"
+        "fake: commit Movements carry a reason",
+        scope=["inventory/movement.py", "tests/test_movement.py"], produces=["inventory/movement.py"],
+        acceptance=tests_check())
+    e.create_task(
+        p.id, "Record movements in a ledger", "build",
+        "Add `inventory/ledger.py` with `record(log, sku, delta)`, appending a movement built with the contract. "
+        "Ask which log the warehouse uses first.\n\n"
+        "fake: ask Keep the ledger in memory or in a file?\n"
+        f"fake: write inventory/ledger.py {LEDGER}\n"
+        f"fake: write tests/test_ledger.py {LEDGER_TEST}\n"
+        "fake: commit Add a movement ledger",
+        scope=["inventory/ledger.py", "tests/test_ledger.py"], consumes=["inventory/movement.py"],
+        acceptance=tests_check())
+    e.create_task(
+        p.id, "Summarise net movements", "build",
+        "Add `inventory/summary.py` with `net(moves)`: the net quantity moved per SKU.\n\n"
+        f"fake: write inventory/summary.py {SUMMARY}\n"
+        f"fake: write tests/test_summary.py {SUMMARY_TEST}\n"
+        "fake: commit Add a net movement summary",
+        scope=["inventory/summary.py", "tests/test_summary.py"], consumes=["inventory/movement.py"],
+        acceptance=tests_check())
+    assert prod.id == "T1"
