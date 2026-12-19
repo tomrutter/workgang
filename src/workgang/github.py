@@ -45,6 +45,8 @@ class GitHubCli:
                                encoding="utf-8", errors="replace", env=env, timeout=timeout)
         except FileNotFoundError as e:
             raise GitHubError("the GitHub CLI (gh) is not installed or not on PATH") from e
+        except subprocess.TimeoutExpired as e:
+            raise GitHubError(f"gh {' '.join(args[:3])} timed out after {timeout:g}s") from e
         if p.returncode != 0:
             raise GitHubError(f"gh {' '.join(args[:3])} failed: {(p.stderr or p.stdout).strip()[:2000]}")
         return p.stdout

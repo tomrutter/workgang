@@ -58,7 +58,7 @@ acceptance:
 | `description` | What the check shows; needed for `human` and `review` checks |
 | `required` | Default `true` (`false` for review checks) |
 
-Invalid checks (an unknown key, a duplicate id, a command check without a command, a required review check, ...) are refused with a message naming the task file and the check, whether they come from a file, the API, MCP or a planner's proposal. Every build task should have at least one `command` check: one without is accepted, but the task carries a warning (`acceptance_warnings` in the API) and a planner proposing it is told. A check's *version* is a SHA-256 of its definition without the description, so rewording a description doesn't change it while changing the command does. The merge gate runs each `command` check in the task's worktree after the rebase, on the candidate commit, once `gate.commands` pass (with `gate.timeout_s`). Each run is stored as *evidence*: the check id and version, the command, start and finish times, exit status, the tested commit SHA, the session and merge operation, and whether the check is required. The last 20 KB of output is kept in `state.db` and the full log (up to 1 MB) in `.workgang/evidence/<task>/`, which is gitignored. Evidence is never changed or deleted, and it counts only for the commit it tested: a new or amended commit on the branch, or an edited command, makes it stale. Re-running the gate on the same commit reuses a passing result instead of running the check again.
+Invalid checks (an unknown key, a duplicate id, a command check without a command, a required review check, ...) are refused with a message naming the task file and the check, whether they come from a file, the API, MCP or a planner's proposal. Every build task should have at least one `command` check: one without is accepted, but the task carries a warning (`acceptance_warnings` in the API) and a planner proposing it is told. A check's *version* is a SHA-256 of its definition without the description, so rewording a description doesn't change it while changing the command does. The merge gate runs each `command` check in the task's worktree after the rebase, on the candidate commit, once `gate.commands` pass (with `gate.timeout_s`). Each run is stored as *evidence*: the check id and version, the command, start and finish times, exit status, the tested commit SHA, the session and merge operation, and whether the check is required. The last 20 KB of output is kept in `state.db` and the full log (up to 1 MB) in `.workgang/evidence/<task>/`, which is gitignored. Evidence is never changed or deleted, and it counts only for the commit it tested: a new or amended commit on the branch, or an edited command, makes it stale. Re-running the gate on the same commit reuses a passing result instead of running the check again. Evidence rows carry a `stage`: `task` for the task's own gate and acceptance checks, `integration` for the optional [integration checks](review-and-pull-requests.md#integration-checks-before-main-moves) run on the candidate that lands, so the two never mix.
 
 #### Evidence before merge, human checks and waivers
 
@@ -91,7 +91,35 @@ consumes:
 - `GET /api/tasks/<id>` returns a `contracts` section: each produced contract with its consumers and whether they built on an older version, and each consumed contract with its producer, the pinned and current versions.
 - Plan lint reports a consumed path that no task produces, a path with several producers, a produced path outside the producer's write scope and a task consuming its own contract, all as errors.
 
+### Sizing and uncertainty
+
+A task can say how big and how risky it looks, next to its relative `estimate`. All four keys are optional:
+
+```yaml
+estimate: 1.5
+size: m                 # xs, s, m, l or xl
+uncertainty: high       # low, medium or high: how unsure the approach is
+risk: medium            # low, medium or high: the cost of getting it wrong
+expected_files:         # paths or globs it should change (a forecast, not a limit)
+- src/parser/**
+- tests/test_parser.py
+```
+
+Planners pass the same keys to `propose_tasks`; `POST`/`PATCH /api/tasks` and the MCP `create_task`/`edit_task` tools take them as a `sizing` object (`POST` also accepts them flat). Plan lint warns about a size above `[lint] max_size` (default `m`, so `l` and `xl` warn), a high-uncertainty build task with no spike before it (an ancestor that is a `grill` or `review` task, or whose title says "spike"), a high-risk build task without a `human` or `review` acceptance check, more `expected_files` than `[lint] max_expected_files` (default 20), and expected files outside the write scope.
+
+To accept a warning for one task, add a `Lint allow:` line to its body (`lint_allow` in `propose_tasks`) with the rule ids or families and, after a colon, why: `Lint allow: size.large: one atomic migration`. The listed warnings are left out for that task. Errors can't be allowed this way; they still need an explicit override when the plan is approved.
+
+When a task finishes, Workgang records what it actually took next to the estimate, under `actual:` in the task file and as `actuals` in the API: `duration_s` (the run time of its sessions), `cost_usd` and `files_changed` (distinct files its merge changed; left out when unknown, as for a pull request merged on GitHub).
+
 **Statuses:** `draft`, `blocked`, `ready`, `running`, `needs_input`, `waiting_external`, `merging`, `pr_open`, `done`, `rejected`, `error`, `cancelled`.
+
+### Plan critique
+
+Optionally (`[plan] critique = true`, off by default), a second opinion reads each proposal before you do. After a planner proposes its drafts, Workgang starts a fresh session with a critic's briefing (and optionally another agent or model, `critique_agent` and `critique_model`; see [Configuration](configuration.md#plan-critique)). It gets the planner's brief, the drafts and the lint findings, can read the repository, and looks for missing migration or compatibility work, missing tests, unclear interfaces between tasks, hidden shared files, tasks too big or too small, and unstated assumptions.
+
+The critic is read-only: it runs with the reviewer's permissions and can't write files. It never edits, approves or rejects the plan. Its objections go on the plan review in the inbox, as advisory `critique` entries beside the lint findings (and under `critique` in the item and in `GET /api/tasks/<id>`); they never block approval. If the critic fails, or can't run (no budget left, or in unattended mode an agent that reports no cost while a dollar cap is set), the review arrives anyway with a note saying so.
+
+The cost is one extra session for every proposal, including revised ones, and the review waits until the critic finishes.
 
 ## Modes
 

@@ -375,8 +375,131 @@ def test_crash_during_reconciliation_with_two_open_ops(engine, repo, tmp_path):
     assert "landed" in codes and "main_moved" in codes
 
 
+# ==== integration candidates (T19; .workgang/reviews/T18.md, section 9) =========================================
+INT_FEATURE = "fake: write src/f.txt feature\nfake: commit add f"
+INT_OTHER = "fake: write src/o.txt other\nfake: commit add o"
+
+
+def setup_integration(c: Ctx):
+    """Two tasks that share one integration candidate (batch of 2), with a passing integration check."""
+    _gate(c)
+    c.engine.config.data["gate"]["integration_commands"] = [f'"{sys.executable}" -c "print(3)"']
+    c.engine.config.data["gate"]["integration_batch_max"] = 2
+    p = plan_of(c.engine)
+    c.tasks = [c.engine.create_task(p.id, "Feature", "build", INT_FEATURE),
+               c.engine.create_task(p.id, "Other", "build", INT_OTHER)]
+
+
+def drive_integration(c: Ctx):
+    import asyncio
+    import time
+
+    async def go():
+        e = c.engine
+        async with e.integration_lock:   # both tasks queue up while a run is "in progress"
+            end = time.monotonic() + 30
+            while time.monotonic() < end:
+                await e.tick()
+                ops = [e.store.open_merge_op(t.id) for t in c.tasks]
+                if all(o is not None and o["state"] == "AWAITING_INTEGRATION" for o in ops):
+                    break
+                await asyncio.sleep(0.05)
+        await e.wait_idle()
+
+    run(go())
+
+
+def assert_integration_end_state(e, c: Ctx):
+    from workgang.integration import INTEGRATION_ID
+    repo = c.repo
+    assert git(repo, "status", "--porcelain") == ""
+    assert not e.store.merge_ops(open_only=True)
+    assert [i for i in e.store.inbox() if i.open] == []
+    assert_events_legal(e)
+    ops = [o for o in e.store.merge_ops(INTEGRATION_ID) if o["kind"] == "integration"]
+    assert ops[-1]["state"] == "COMPLETED" and all(o["state"] == "ABORTED" for o in ops[:-1])
+    iop = ops[-1]
+    assert iop["landed_sha"] == iop["candidate_sha"] and e.git.is_ancestor(iop["candidate_sha"], "main")
+    assert not e.git.ref_exists(f"refs/heads/{iop['candidate_branch']}")
+    rows = e.store.op_tasks(iop["id"])
+    assert [r["status"] for r in rows] == ["landed", "landed"]
+    assert tag(repo, rows[0]["task_id"]) == iop["expected_old"] and tag(repo, rows[1]["task_id"]) == rows[0]["tip_sha"]
+    log = git(repo, "log", "--format=%s", "main").splitlines()
+    for t, f, content, subject in ((c.tasks[0], "src/f.txt", "feature", "add f"),
+                                   (c.tasks[1], "src/o.txt", "other", "add o")):
+        task = e.store.task(t.id)
+        assert task.status == Status.DONE and task.fix_attempts == 0
+        assert (repo / f).read_text().strip() == content
+        assert log.count(subject) == 1
+        assert sum(1 for s in log if s.startswith(f"workgang: {t.id} done")) == 1
+        assert [x["subject"] for x in e.store.commits(task_id=t.id)].count(subject) == 1
+        evs = e.store.events(t.id)
+        assert sum(1 for x in evs if x["type"] == "merged") == 1
+        assert sum(1 for x in evs if x["type"] == "status" and x["new_state"] == "done") == 1
+        assert not e.git.worktree_exists(t.id) and not branch_exists(repo, t.id)
+        top = [o for o in e.store.merge_ops(t.id)][-1]
+        assert top["state"] == "COMPLETED"
+
+
+INT_CASES = [
+    ("integration.after_build", {}, "rebuild"),
+    ("integration.gate.during", {"kill": True}, "revalidate"),
+    ("integration.after_tags", {}, "land"),
+    ("integration.after_cas", {}, "landed"),
+    ("integration.after_task_finish", {}, "finish"),
+]
+
+
+@pytest.mark.parametrize("point,arm,first", INT_CASES, ids=[x[0] for x in INT_CASES])
+def test_crash_during_integration_then_restart(engine, repo, tmp_path, point, arm, first):
+    """Crash at each integration point, restart with a reconciliation that itself crashes after its first step,
+    then reconcile twice and run on: both tasks land once, from one candidate, in the recorded order."""
+    from workgang.integration import INTEGRATION_ID
+    c = Ctx(engine, repo, tmp_path)
+    setup_integration(c)
+    faults.disarm()
+    with faults.armed(point, **arm):
+        drive_integration(c)
+    assert faults.fired == [point], f"{point} was never reached"
+    assert engine.store.merge_ops(open_only=True)
+    order = [r["task_id"] for r in engine.store.op_tasks(engine.store.open_merge_op(INTEGRATION_ID)["id"])]
+    e = restart(engine)
+    with faults.armed("reconcile.after_step"), pytest.raises(SimulatedCrash):
+        e.recover()
+    e = restart(e)
+    e.recover()
+    e.recover()
+    run(e.wait_idle())
+    assert_integration_end_state(e, c)
+    iop = [o for o in e.store.merge_ops(INTEGRATION_ID) if o["kind"] == "integration"][-1]
+    assert [r["task_id"] for r in e.store.op_tasks(iop["id"])] == order       # the same recorded order
+    codes = [x["data"]["code"] for x in e.store.events(INTEGRATION_ID) if x["type"] == "reconcile"]
+    assert codes and codes[0] == first, codes
+
+
+def test_uncrashed_integration_reaches_the_same_end_state(engine, repo, tmp_path):
+    c = Ctx(engine, repo, tmp_path)
+    setup_integration(c)
+    drive_integration(c)
+    assert_integration_end_state(engine, c)
+
+
+def test_crash_during_candidate_cleanup_is_finished_on_restart(engine, repo, tmp_path):
+    from test_integration_gate import _failed_op
+    op_id = _failed_op(engine, repo, 30)
+    with faults.armed("integration.cleanup.during"), pytest.raises(SimulatedCrash):
+        engine.integrator.prune(all_=True)
+    assert not engine.git.ref_exists(f"refs/heads/workgang/int/{op_id}")
+    assert engine.integrator.log_dir(op_id).exists()                  # the crash came before the logs went
+    e = restart(engine)
+    e.config.data["gate"]["integration_keep_failed"] = 0
+    e.recover()                                                       # start-up runs the cleanup again
+    assert not e.integrator.log_dir(op_id).exists()
+
+
 def test_every_fault_point_has_a_crash_test():
     covered = {p for p, _s, _a in CASES} | {"reconcile.after_step"}   # crashed in every case, and in the test above
+    covered |= {p for p, _a, _f in INT_CASES} | {"integration.cleanup.during"}
     assert covered == set(faults.POINTS)
 
 

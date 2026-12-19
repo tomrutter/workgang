@@ -32,7 +32,8 @@ extra = ["Bash(cargo test*)", "Bash(dotnet test*)"]
 | Section | What it controls |
 |---|---|
 | `[git]` | Main branch name, worktree location, optional push after each merge, `land = "merge"` or `"pr"` |
-| `[gate]` | Merge-gate commands, timeouts, fix attempts, the optional `reviewer`, and [`[[gate.scoped]]`](write-scopes.md#per-package-gate-checks) per-package checks |
+| `[gate]` | Merge-gate commands, timeouts, fix attempts, the optional `reviewer`, [`[[gate.scoped]]`](write-scopes.md#per-package-gate-checks) per-package checks, and the optional [integration checks](review-and-pull-requests.md#integration-checks-before-main-moves) (`integration_commands`, `integration_batch_max`, `integration_timeout_s`, `integration_on_batch_failure`, `integration_keep_days`, `integration_keep_failed`) |
+| `[plan]` | The optional [plan critique](concepts.md#plan-critique) (`critique`, `critique_agent`, `critique_model`) |
 | `[scope]` | Paths every task may write, and whether overlapping scopes may run together |
 | `[limits]` | Concurrency, watchdogs and USD caps; `reserve_for_unblockers` keeps a slot for short tasks that unblock others (see [Concepts](concepts.md#modes)) |
 | `[caps.attended]`, `[caps.unattended]` | Starting caps per mode; see [Ledger and caps](ledger-and-caps.md) |
@@ -49,7 +50,56 @@ extra = ["Bash(cargo test*)", "Bash(dotnet test*)"]
 
 Run `workgang doctor` after editing: it checks the gate commands, agent CLIs, `gh` for PR mode and notification settings.
 
+### Plan critique
+
+```toml
+[plan]
+critique = true            # off by default
+critique_agent = ""        # "" = gate.reviewer_agent, else the default agent
+critique_model = "opus"    # "" = the planner's own model
+```
+
+With `critique = true`, every time a planner proposes tasks Workgang starts one more session: a fresh, read-only critic that reads the drafts and lists objections before the review reaches your inbox (see [Concepts](concepts.md#plan-critique)). It costs one extra session per proposal, including each revised proposal after you request changes, and the review appears only once the critic has finished. The critic's spending counts against the planning task's budget and the caps. `critique_agent` must name an agent that can act as a reviewer; Workgang refuses to start otherwise. A cheaper or stronger `critique_model` than the planner's is a common choice.
+
 Permission patterns are `"Tool"` or `"Tool(glob)"`, where the glob matches a Bash command or a file path.
+
+## Security profiles
+
+```toml
+[security]
+profile = "restricted"          # or "trusted-local"
+env = ["DATABASE_URL"]          # extra environment variable names restricted sessions get
+network = true                  # false: turn the network tools off (restricted only)
+
+[security.kinds]                # optional: per task kind
+review = "trusted-local"
+
+[security.tasks]                # optional: per task id; wins over the kind and the project
+T12 = "trusted-local"
+```
+
+`workgang init` writes `profile = "restricted"`. A config without `security.profile` runs as `trusted-local` and prints a warning at start-up. An unknown name, here or under `kinds` or `tasks`, stops Workgang at start-up. `sandboxed` is a known name, but it is not available yet (T36), so asking for it also stops Workgang at start-up.
+
+| | `trusted-local` | `restricted` |
+|---|---|---|
+| Tools | Your allowlists and grants. Claude Code's own read and coordination tools (`Read`, `Glob`, `Grep`, `Task`...) run without a check. | Every tool call is checked against the allowlist, the read tools included, so a tool that isn't listed is refused (or raises a permission request). Only coordination built-ins that touch nothing outside the session (`TodoWrite`, `ToolSearch`, its own background shells and sub-tasks, plan mode) run without an entry. Permission rules in the repository's `.claude/settings.json` don't count under either profile. |
+| Reads | Anywhere your user can read | Anywhere your user can read |
+| Writes | File tools only inside the worktree | File tools only inside the worktree. Shell commands that visibly write outside it are refused too: redirections (`> file`), `rm`, `cp`, `mv`, `mkdir`, `tee`, `New-Item` and similar with an outside path, `git -C <outside dir>` for a writing git command, and `cd` out of the worktree. |
+| Environment | Workgang's whole environment | Only `PATH`, `HOME`, `USERPROFILE`, `TEMP`, `TMP`, `TMPDIR`, `LANG`, on Windows also `SYSTEMROOT`, `COMSPEC`, `PATHEXT`, `APPDATA`, `LOCALAPPDATA`; the agent's credentials (`ANTHROPIC_API_KEY` in `api_key` mode, `CLAUDE_CODE_OAUTH_TOKEN` and `CLAUDE_CONFIG_DIR` for a claude.ai login; `endpoint` and `local` set their own); and the names in `security.env`. Behind a proxy, list `HTTPS_PROXY`, `NO_PROXY` and any CA bundle variable there. |
+| Network | On | On by default. With `network = false`, `WebFetch`, `WebSearch`, MCP servers other than Workgang's, network clients (`curl`, `wget`, `ssh`, `scp`, `Invoke-WebRequest`...) and remote git commands (`clone`, `fetch`, `pull`, `push`) are refused. |
+| Other agent CLIs | Run with their own flags | Refused unless the `[agents.<name>]` profile sets `restricted_command` (and `restricted_resume_command` to resume) using the CLI's own limits, for example `["codex", "exec", "--sandbox", "workspace-write", "{prompt}"]`. The CLI gets the restricted environment plus the names in the profile's `pass_env` and the values in its `env` table. |
+
+What the profile refuses, it refuses outright: no permission request, and no grant can lift it.
+
+**What `restricted` doesn't do.** It checks what a tool call says, not what the program it starts does. A test suite, a build script or `python -c` started by an allowed command can still read your files, write anywhere your user can and reach the network, with the restricted environment. Only an OS sandbox enforces those limits; that is the `sandboxed` profile (T36). There is no sandbox on native Windows in this version.
+
+The write-scope check is a separate policy and applies under every profile: at merge time, the branch's diff must stay inside the task's write scope.
+
+### Sessions can't act as you through the API
+
+Under every profile, a session's shell commands and `WebFetch` calls that name Workgang's port (`127.0.0.1:8765`, `localhost:8765`, `("127.0.0.1", 8765)`, any `host:8765`), and commands that run the `workgang` CLI, are refused, so a session can't approve its own permission requests or waive its own checks with `curl`. The server backs this up: `workgang serve` makes a fresh **control key** on every start and puts it in the URL it prints and opens (`?token=...`). Requests that change something (anything but `GET`) and the take-over terminal need that key; reading doesn't. The key lives only in the server's memory and that URL. It is never written to disk or passed to a session. A page you opened without the key can look but not act: open the printed URL again. With `server.token` set, the token guards everything instead. `server.require_key = false` turns the key off, which lets any program on your machine, sessions included, change things through the API.
+
+A program that an allowed command starts runs as your user, so with enough effort it could still find the key (for example in your browser's history) or change `state.db` directly. Only the `sandboxed` profile will close that.
 
 ## The web server
 
@@ -59,11 +109,12 @@ host = "127.0.0.1"
 port = 8765
 token = ""                       # set one, or let `workgang serve` generate one off localhost
 allowed_hosts = ["mybox.tailnet.ts.net"]
+require_key = true               # changes need this run's control key (see Security profiles)
 ```
 
 The server answers only to host names it knows, so a web page can't reach it through DNS rebinding: `localhost`, any IP address (such as `127.0.0.1` or a Tailscale address), the configured `host`, and the names in `allowed_hosts`. If you open Workgang by another name, such as a Tailscale MagicDNS name, add that name to `allowed_hosts`; otherwise requests get a 403 that says so. `allowed_hosts = ["*"]` turns the check off.
 
-Requests that change something (anything but `GET`) are also refused with a 403 when they come from another web origin (the `Origin` header) or carry a body that isn't `Content-Type: application/json`, so a page you visit can't drive the API, with or without a token. Scripts and `curl` work as long as they send JSON with that content type. `GET /api/settings` hides secrets such as `server.token` and webhook URLs.
+Requests that change something (anything but `GET`) are also refused with a 403 when they come from another web origin (the `Origin` header) or carry a body that isn't `Content-Type: application/json`, so a page you visit can't drive the API, with or without a token. Scripts and `curl` work as long as they send JSON with that content type and the control key (`X-Workgang-Token` header) from the URL `workgang serve` printed. `GET /api/settings` hides secrets such as `server.token` and webhook URLs.
 
 ## Authentication
 

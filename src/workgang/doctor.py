@@ -7,7 +7,7 @@ import shlex
 import shutil
 import subprocess
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +23,7 @@ class Check:
     status: str      # "ok" | "warn" | "fail"
     detail: str = ""
     fix: str = ""
+    lines: list[str] = field(default_factory=list)   # extra detail lines (a backend's capabilities)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -45,6 +46,110 @@ def _first_word(command: str) -> str:
     except ValueError:
         words = command.split()
     return words[0].strip('"') if words else ""
+
+
+# ---- agent backends and their capabilities (T40 declares them; T42 shows them) ----------------------------
+# The value each capability needs for the feature it drives to work in full; anything else is "limited". `interrupt`
+# (kill is fine) and `security_profiles` (only trusted-local exists so far) are not features the user loses.
+_FULL: dict[str, Any] = {"live_messages": "tool_boundary", "workgang_tools": "native", "tool_gating": "per_call",
+                         "transcript": "structured"}
+_SKIP = {"interrupt", "security_profiles", "worktree"}
+
+
+def capability_gaps(caps: Any) -> list[dict[str, Any]]:
+    """The features a backend lacks or only partly has: ``capability``, its ``value``, what it ``means`` and what
+    Workgang does without it (``effect``), from the documented matrix (``runner.capabilities.FIELDS``)."""
+    from .runner.capabilities import FIELDS, cell
+    out: list[dict[str, Any]] = []
+    for name, (meaning, effect) in FIELDS.items():
+        if name in _SKIP:
+            continue
+        value = getattr(caps, name)
+        if name == "usage":     # only the figures a feature depends on (token counts arrive with T43)
+            missing = [u for u in ("cost", "context") if u not in value]
+            gap, shown = bool(missing), "no " + ", ".join(missing)
+            effect = "; ".join(x for x in (
+                "spending is unknown, so unattended mode with a USD cap won't start it" if "cost" in missing else "",
+                "no handoff to a fresh session when the context fills up" if "context" in missing else "") if x)
+        elif name == "efforts":
+            gap, shown = not value, "ignored"
+        elif name in ("budget_enforcement", "session_identity"):
+            gap, shown = value == "none", "none"
+        elif isinstance(value, bool):
+            gap, shown = not value, "no"
+        else:
+            gap, shown = value != _FULL.get(name, value), str(value)
+        if gap:
+            out.append({"capability": name, "value": shown or cell(value), "meaning": meaning.replace("**", ""),
+                        "effect": effect})
+    return out
+
+
+def capability_lines(caps: Any) -> list[str]:
+    """Two lines for `workgang doctor`: what the backend has, and what it lacks with the consequence."""
+    from .runner.capabilities import FIELDS, cell
+    gaps = {g["capability"]: g for g in capability_gaps(caps)}
+    has = []
+    for name in FIELDS:
+        if name in gaps:
+            continue
+        value = getattr(caps, name)
+        has.append(name if value is True else f"{name}={cell(value).strip('`')}")
+    out = ["has: " + ", ".join(has)]
+    out += [f"lacks {g['capability']} ({g['value']}): {g['effect'].replace('`', '')}" for g in gaps.values()]
+    return out
+
+
+def configured_backends(cfg: Any) -> list[dict[str, Any]]:
+    """Each configured agent: the default backend, every ``[agents.<name>]`` profile, and ``gate.reviewer_agent``
+    when it names a backend that isn't a profile. Keys: ``name``, ``type``, ``roles``, ``capabilities``
+    (a ``Capabilities``, or None when the profile is broken) and ``error``."""
+    from .runner import default_backend_name, make_backend, profile_backend
+    default = default_backend_name(cfg)
+    reviewer = str(cfg.get("gate.reviewer_agent") or "").strip() or default
+    profiles = {n: p for n, p in (cfg.get("agents") or {}).items() if isinstance(p, dict)}
+    out: list[dict[str, Any]] = []
+
+    def entry(name: str, kind: str, build: Any) -> None:
+        roles = [r for r, on in (("default", name == default), ("reviewer", name == reviewer and
+                                                                bool(cfg.get("gate.reviewer") or
+                                                                     cfg.get("gate.reviewer_agent")))) if on]
+        try:
+            caps, error = build().capabilities(), ""
+        except (ValueError, TypeError, KeyError) as e:   # a broken profile: show it, don't crash the doctor
+            caps, error = None, str(e)
+        out.append({"name": name, "type": kind, "roles": roles, "capabilities": caps, "error": error})
+
+    def default_backend() -> Any:
+        return (profile_backend(default, profiles[default], cfg) if default in profiles else None) or \
+            make_backend(default if default in ("fake", "claude") else "claude", cfg)
+
+    if default not in profiles:
+        entry(default, default if default in ("fake", "claude") else "?", default_backend)
+    for name, prof in profiles.items():
+        entry(name, str(prof.get("type") or "claude"),
+              lambda n=name, p=prof: profile_backend(n, dict(p), cfg) or default_backend())
+    if reviewer not in profiles and reviewer != default:
+        entry(reviewer, reviewer, lambda: make_backend(reviewer, cfg))
+    return out
+
+
+def backend_checks(cfg: Any) -> list[Check]:
+    """One check per configured backend, listing its capabilities; a reviewer that can't review fails."""
+    out = []
+    for b in configured_backends(cfg):
+        label = f"Backend '{b['name']}'"
+        about = ", ".join([f"type {b['type']}", *b["roles"]])
+        if b["capabilities"] is None:
+            out.append(Check(label, "fail", f"{about}: {b['error']}", "Fix the profile in config.toml."))
+            continue
+        caps = b["capabilities"]
+        bad_reviewer = "reviewer" in b["roles"] and not caps.reviewer
+        out.append(Check(label, "fail" if bad_reviewer else "ok",
+                         about + (" (lacks the reviewer capability)" if bad_reviewer else ""),
+                         "Set gate.reviewer_agent to an agent that can review." if bad_reviewer else "",
+                         capability_lines(caps)))
+    return out
 
 
 def run_checks(repo: Path, config: Config | None = None) -> list[Check]:
@@ -121,6 +226,8 @@ def run_checks(repo: Path, config: Config | None = None) -> list[Check]:
         exe = shutil.which(cmd[0]) if cmd else None
         add(Check(f"Agent '{name}'", "ok" if exe else "fail", exe or f"`{cmd[0] if cmd else '?'}` not found",
                   "" if exe else "Install that CLI and sign it in, or fix the profile's `command`."))
+
+    out.extend(backend_checks(cfg))
 
     cmds = [str(c) for c in (cfg.get("gate.commands") or [])]
     cmds += [str(c) for g in (cfg.get("gate.scoped") or []) for c in (g.get("commands") or [])]
@@ -206,6 +313,7 @@ def render(checks: list[Check]) -> str:
     lines = []
     for c in checks:
         lines.append(f"[{marks.get(c.status, c.status)}] {c.name}: {c.detail}")
+        lines.extend(f"       {x}" for x in c.lines)
         if c.fix and c.status != "ok":
             lines.append(f"       fix: {c.fix}")
     fails = sum(c.status == "fail" for c in checks)

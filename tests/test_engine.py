@@ -1,5 +1,6 @@
 import json
 import pytest
+import sys
 import time
 
 from conftest import git, run
@@ -1887,6 +1888,276 @@ def test_contract_readiness_and_approved_change_flags_consumers(engine, repo):
     assert report["consumes"][0]["stale"] is True
     assert "Approved a change to the published contract `api/users.md`" in \
         (repo / ".workgang/context/decisions.md").read_text()
+
+
+# ---- integration candidates (T19) ----------------------------------------------------------------
+def test_integration_gate_keeps_a_combined_break_off_main(engine, repo, tmp_path):
+    """End to end with the fake runner: two tasks each pass their own gate, but main + both fails the project-level
+    integration check. The first lands through its candidate; the second is checked on top of it, fails, and goes
+    back for repair (stage ``integration``) until its fix attempts run out. Main never holds the second change."""
+    script = tmp_path / "together.py"
+    script.write_text("import pathlib, sys\n"
+                      "sys.exit(1 if pathlib.Path('x.txt').exists() and pathlib.Path('y.txt').exists() else 0)\n",
+                      newline="\n")
+    engine.config.data["gate"]["integration_commands"] = [f'"{sys.executable}" "{script}"']
+    p = plan_of(engine)
+    a = engine.create_task(p.id, "X", "build", "fake: write x.txt x\nfake: commit add x")
+    b = engine.create_task(p.id, "Y", "build", "fake: write y.txt y\nfake: commit add y")
+    run(engine.wait_idle())
+    files = git(repo, "ls-tree", "-r", "--name-only", "main").splitlines()
+    assert "x.txt" in files and "y.txt" not in files
+    done, broken = sorted([engine.store.task(a.id), engine.store.task(b.id)], key=lambda t: t.status != Status.DONE)
+    assert done.status == Status.DONE and broken.status == Status.ERROR
+    stages = {e["data"]["stage"] for e in engine.store.events(broken.id) if e["type"] == "gate_failed"}
+    assert stages == {"integration"}
+    item = next(i for i in engine.store.inbox() if i.task_id == broken.id)
+    assert item.payload.get("stage") == "integration" and item.payload.get("branch", "").startswith("workgang/int/")
+
+
+# ---- plan critique (T22) -------------------------------------------------------------------------
+_CRITIQUED = [{"key": "a", "title": "Schema", "kind": "build", "scope": ["db/**"],
+               "description": "Add a column.\n\nAcceptance criteria:\n- migrated",
+               "acceptance": [{"id": "t", "kind": "command", "command": "pytest -q"}]},
+              {"key": "b", "title": "API", "kind": "build", "scope": ["api/**"], "depends_on": ["a"],
+               "acceptance": [{"id": "ok", "kind": "human", "description": "endpoint answers"}]}]
+
+
+def _critiqued_planner(engine, extra=""):
+    p = plan_of(engine)
+    return engine.create_task(p.id, "Plan", "plan", f"fake: propose {json.dumps(_CRITIQUED)}\n"
+                              "fake: review .workgang/reviews/plan.md\n" + extra)
+
+
+def _draft_snapshot(engine, planner_id):
+    return [(t.id, t.title, t.kind, t.body, t.scope, t.depends_on, t.acceptance, t.status)
+            for t in (engine.store.task(i) for i in engine._drafts_of(planner_id))]
+
+
+def test_plan_critique_objections_join_the_review_and_leave_the_drafts_alone(engine):
+    """T22: with [plan] critique on, a fresh read-only session critiques the proposal before the review reaches the
+    inbox. Its objections sit on the review item beside the lint findings; the drafts are untouched and nothing is
+    approved or rejected for the person."""
+    from workgang.runner.fake import FakeBackend
+
+    class Spy(FakeBackend):
+        seen: list = []
+
+        async def start(self, spec, host):
+            self.seen.append((spec, host))
+            return await super().start(spec, host)
+
+    engine.runner = Spy()
+    engine.config.data["plan"].update(critique=True, critique_model="opus")
+    snapshots = []
+    real = engine._critique
+
+    async def critique_after_snapshot(planner, lint):
+        snapshots.append(_draft_snapshot(engine, planner.id))
+        return await real(planner, lint)
+
+    engine._critique = critique_after_snapshot
+    planner = _critiqued_planner(engine, "fake: reviewer changes T-b: no migration for old rows; API has no tests")
+
+    async def go():
+        await engine.wait_idle()
+        (item,) = engine.store.inbox()
+        assert item.type == InboxType.REVIEW and item.open
+        crit = item.payload["critique"]
+        assert crit["state"] == "done" and crit["verdict"] == "objections"
+        assert "no migration for old rows" in crit["objections"] and crit["model"] == "opus"
+        assert crit["drafts"] == item.payload["drafts"]
+        # shown wherever lint findings are listed, as advisory warnings that never block approval
+        (shown,) = [f for f in item.payload["lint"]["findings"] if f["rule"] == "critique"]
+        assert shown["severity"] == "warning" and "no migration" in shown["message"]
+        assert item.payload["lint"]["errors"] == 0
+        # the drafts are exactly what the planner proposed, still waiting for the person
+        assert _draft_snapshot(engine, planner.id) == snapshots[0]
+        assert all(t.status == Status.DRAFT for t in (engine.store.task(i) for i in item.payload["drafts"]))
+        assert engine.store.task(planner.id).status == Status.NEEDS_INPUT
+        assert engine.task_detail(planner.id)["critique"]["objections"] == crit["objections"]
+        # a separate session: reviewer role, a critic's briefing naming every draft, no planner session resumed
+        critic = [c for c in engine.runner.calls if c["role"] == "reviewer"]
+        assert len(critic) == 1 and critic[0]["model"] == "opus"
+        assert "independent plan critic" in critic[0]["message"]
+        assert all(i in critic[0]["message"] for i in item.payload["drafts"])
+        spec, host = next((s, h) for s, h in Spy.seen if s.role == "reviewer")
+        assert not any(p.split("(")[0] in ("Edit", "Write", "MultiEdit") for p in spec.allow)
+        assert not host.check_tool("Write", {"file_path": str(spec.cwd / ".workgang/reviews/x.md"),
+                                             "content": "x"}).allowed
+        assert host.check_tool("Read", {"file_path": str(spec.cwd / "README.md")}).allowed
+        # the person still decides
+        await engine.respond(item.id, {"verdict": "approve"})
+        assert all(engine.store.task(i).status != Status.DRAFT for i in item.payload["drafts"])
+
+    run(go())
+    evs = [e["data"]["state"] for e in engine.store.events(planner.id) if e["type"] == "critique"]
+    assert evs == ["start", "done"]
+
+
+def test_plan_critique_is_off_by_default_and_never_blocks_the_review(engine):
+    assert engine.config.get("plan.critique") is False
+    planner = _critiqued_planner(engine)
+    run(engine.wait_idle())
+    (item,) = engine.store.inbox()
+    assert "critique" not in item.payload and not [c for c in engine.runner.calls if c["role"] == "reviewer"]
+    engine.store.resolve_inbox(item.id, {"closed": "test"})
+
+    # a critic with nothing to say, then a critic that fails: the review still arrives
+    engine.config.data["plan"]["critique"] = True
+    quiet = _critiqued_planner(engine, "fake: reviewer approve")
+    broken = _critiqued_planner(engine, "fake: reviewer fail model overloaded")
+    run(engine.wait_idle())
+    by_task = {i.task_id: i for i in engine.store.inbox() if i.open}
+    assert by_task[quiet.id].payload["critique"]["verdict"] == "none"
+    assert by_task[quiet.id].payload["critique"]["objections"] == ""
+    assert not [f for f in by_task[quiet.id].payload["lint"]["findings"] if f["rule"] == "critique"]
+    crit = by_task[broken.id].payload["critique"]
+    assert any(f["rule"] == "critique" and "failed" in f["message"] for f in by_task[broken.id].payload["lint"]["findings"])
+    assert crit["state"] == "failed" and "without giving its objections" in crit["reason"]
+    assert engine.store.task(broken.id).status == Status.NEEDS_INPUT and planner.id
+
+
+def test_plan_critic_must_be_able_to_review_and_respects_cost_caps(engine, repo):
+    """T38 decision 4: the critic agent needs the reviewer capability; decision 3: unattended mode doesn't start
+    a critic that reports no cost while a dollar cap is set (the review goes ahead without a critique)."""
+    from workgang.config import Config
+    _reload(engine, repo, '[agents.lite]\ntype = "fake"\ncapabilities = { reviewer = false }\n'
+                          '[agents.blind]\ntype = "fake"\ncapabilities = { usage = ["turns"] }\n')
+    cfg = Config.load(repo)
+    cfg.data["plan"].update(critique=True, critique_agent="lite")
+    with pytest.raises(ValueError, match="plan.critique_agent.*can't review"):
+        Engine(repo, runner=FakeRunner(), config=cfg)
+    cfg.data["plan"]["critique_agent"] = ""
+    cfg.data["gate"]["reviewer_agent"] = "lite"      # an unset critic follows the reviewer agent
+    with pytest.raises(ValueError, match="can't review"):
+        Engine(repo, runner=FakeRunner(), config=cfg)
+
+    engine.config.data["plan"].update(critique=True, critique_agent="blind")
+    engine.config.data["limits"]["task_budget_usd"] = 5.0
+    engine.set_mode(Mode.UNATTENDED)
+    planner = _critiqued_planner(engine, "fake: reviewer changes should not run")
+    run(engine.wait_idle())
+    (item,) = engine.store.inbox(task_id=planner.id)
+    crit = item.payload["critique"]
+    assert crit["state"] == "skipped" and "reports no cost" in crit["reason"]
+    assert not [c for c in engine._agent_backend("blind").calls if c["role"] == "reviewer"]
+
+
+# ---- per-draft decisions on a plan review (T23) ------------------------------------------------------
+_FOUR = [{"key": "keep", "title": "Keep", "kind": "build", "scope": ["fake/**"],
+          "description": "Acceptance criteria:\n- it builds"},
+         {"key": "drop", "title": "Drop", "kind": "build", "scope": ["fake/**"],
+          "description": "Acceptance criteria:\n- it builds"},
+         {"key": "after", "title": "After drop", "kind": "build", "depends_on": ["drop"], "scope": ["fake/**"],
+          "description": "Acceptance criteria:\n- it builds"},
+         {"key": "edit", "title": "Edit me", "kind": "build", "scope": ["fake/**"],
+          "description": "Acceptance criteria:\n- it builds"}]
+
+
+def _four_drafts(engine):
+    p = plan_of(engine)
+    planner = engine.create_task(p.id, "Plan", "plan", f"fake: propose {json.dumps(_FOUR)}\n"
+                                 "fake: review .workgang/reviews/plan.md")
+    return planner
+
+
+def _approve_with_one_rejected(engine, planner):
+    async def go():
+        await engine.wait_idle()
+        (item,) = engine.store.inbox(task_id=planner.id)
+        ids = {engine.store.task(i).title: i for i in item.payload["drafts"]}
+        # bad decisions are refused and change nothing
+        with pytest.raises(ValueError, match="not one of"):
+            await engine.respond(item.id, {"verdict": "approve", "drafts": {"T999": "reject"}})
+        with pytest.raises(ValueError, match="unknown action"):
+            await engine.respond(item.id, {"verdict": "approve", "drafts": {ids["Keep"]: "maybe"}})
+        with pytest.raises(ValueError, match="cycle|itself"):
+            await engine.respond(item.id, {"verdict": "approve", "drafts": {
+                ids["Keep"]: {"action": "edit", "fields": {"depends_on": [ids["Keep"]]}}}})
+        with pytest.raises(ValueError, match="only a person"):
+            await engine.respond(item.id, {"verdict": "approve", "drafts": {ids["Drop"]: "reject"}}, actor="agent")
+        assert engine.store.inbox_item(item.id).open
+        assert all(engine.store.task(i).status == Status.DRAFT for i in ids.values())
+        await engine.respond(item.id, {"verdict": "approve", "drafts": {
+            ids["Keep"]: "accept",
+            ids["Drop"]: {"action": "reject", "reason": "not needed yet"},
+            ids["Edit me"]: {"action": "edit", "fields": {"title": "Edited", "estimate": 0.5}}}})
+        await engine.wait_idle()
+        return ids
+
+    return run(go())
+
+
+def test_approve_with_one_draft_rejected_only_the_others_go_live(engine, repo):
+    """T23: the review response rejects one draft and edits another; only the others go live, the rejected one is
+    `rejected`, its dependant is flagged, and the approval event lists the approved ids and the main SHA of the
+    committed specs."""
+    planner = _four_drafts(engine)
+    ids = _approve_with_one_rejected(engine, planner)
+    keep, drop, after, edit = ids["Keep"], ids["Drop"], ids["After drop"], ids["Edit me"]
+    assert engine.store.task(planner.id).status == Status.DONE
+    assert engine.store.task(drop).status == Status.REJECTED
+    assert engine.store.task(keep).status == Status.DONE and engine.store.task(edit).status == Status.DONE
+    assert engine.store.task(edit).title == "Edited" and engine.store.task(edit).estimate == 0.5
+    assert engine.store.task(after).status == Status.BLOCKED      # waits on a rejected task
+    assert engine.schedule_reason(after) and drop in json.dumps(engine.schedule_reason(after))
+    assert any(e["type"] == "warning" and drop in e["data"]["text"] for e in engine.store.events(after))
+
+    (ev,) = [e for e in engine.store.events(planner.id) if e["type"] == "plan_approved"]
+    assert sorted(ev["data"]["approved"]) == sorted([keep, after, edit])
+    assert ev["data"]["rejected"] == [drop] and ev["data"]["rejected_reasons"][drop] == "not needed yet"
+    assert ev["data"]["edited"] == [edit] and ev["data"]["flagged"] == [after]
+    sha = ev["data"]["main_sha"]
+    assert sha and ev["commit_sha"] == sha
+    committed = git(repo, "ls-tree", "-r", "--name-only", sha)
+    for tid in (keep, after, edit):
+        assert f"/tasks/{tid}.md" in committed
+    assert f"/tasks/{drop}.md" not in committed
+    assert "title: Edited" in git(repo, "show", f"{sha}:.workgang/plans/{planner.plan_id}/tasks/{edit}.md")
+    decisions = (repo / ".workgang/context/decisions.md").read_text(encoding="utf-8")
+    assert f"Rejected proposed tasks: {drop} (Drop): not needed yet" in decisions
+
+
+def test_rejected_draft_is_not_rescheduled_unless_reopened(engine, repo):
+    planner = _four_drafts(engine)
+    ids = _approve_with_one_rejected(engine, planner)
+    drop, after = ids["Drop"], ids["After drop"]
+
+    async def idle_again():
+        for _ in range(3):
+            engine.refresh()
+            await engine.wait_idle()
+
+    run(idle_again())
+    t = engine.store.task(drop)
+    assert t.status == Status.REJECTED and t.session_id is None
+    assert drop not in [c.id for c in engine.candidates()]
+    assert engine.schedule_reason(drop)["rule"] == "finished"
+    assert engine.store.task(after).status == Status.BLOCKED
+
+    async def reopen():
+        await engine.task_action(drop, "reopen")
+        await engine.wait_idle()
+
+    run(reopen())
+    assert engine.store.task(drop).status == Status.DONE
+    assert engine.store.task(after).status == Status.DONE        # its dependant follows once it is done
+    assert (repo / ".workgang/plans" / planner.plan_id / "tasks" / f"{drop}.md").exists()
+
+
+def test_plain_approve_still_approves_every_draft_and_records_it(engine):
+    planner = _four_drafts(engine)
+
+    async def go():
+        await engine.wait_idle()
+        (item,) = engine.store.inbox(task_id=planner.id)
+        await engine.respond(item.id, {"verdict": "approve"})
+        return item.payload["drafts"]
+
+    drafts = run(go())
+    (ev,) = [e for e in engine.store.events(planner.id) if e["type"] == "plan_approved"]
+    assert sorted(ev["data"]["approved"]) == sorted(drafts) and ev["data"]["rejected"] == []
+    assert all(engine.store.task(i).status not in (Status.DRAFT, Status.REJECTED) for i in drafts)
 
 
 # ---- pull requests followed up from CI (G2, T68) --------------------------------------------------------

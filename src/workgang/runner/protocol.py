@@ -228,7 +228,7 @@ class SessionSpec:
     scope_always: list[str] = field(default_factory=list)
     allow: list[str] = field(default_factory=list)     # canonical tool patterns (permissions.py vocabulary)
     timeouts: Timeouts = field(default_factory=Timeouts)
-    security: dict[str, Any] = field(default_factory=dict)   # T33 profile, resolved by the engine (later)
+    security: dict[str, Any] = field(default_factory=dict)   # profiles.SecurityProfile.as_dict(), from the engine
     task: Task | None = None             # read-only snapshot, for scripted backends (fake: lines)
 
 

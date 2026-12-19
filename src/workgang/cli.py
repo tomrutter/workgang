@@ -74,11 +74,16 @@ def cmd_serve(args: argparse.Namespace) -> None:
     e.recover()
     host = args.host or e.config.get("server.host", "127.0.0.1")
     port = args.port or int(e.config.get("server.port", 8765))
+    e.config.data.setdefault("server", {})["port"] = port   # sessions' commands may not reach it (profiles)
     token = args.token or e.config.get("server.token", "")
     if host not in ("127.0.0.1", "localhost", "::1") and not token:
         token = secrets.token_urlsafe(16)
         print(f"Listening beyond localhost: generated access token {token}")
-    url = f"http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}/" + (f"?token={token}" if token else "")
+    # T34: without a token, changes need a fresh per-run control key that only this URL carries (never a
+    # session's environment), so a session's `curl` can't approve its own permission requests
+    key = "" if token or e.config.get("server.require_key", True) is False else secrets.token_urlsafe(24)
+    shown = token or key
+    url = f"http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}/" + (f"?token={shown}" if shown else "")
     print(f"Workgang {__version__} · {e.repo} · {url}")
     if host in ("0.0.0.0", "::") and not e.config.get("server.allowed_hosts"):
         print("Reaching it by a host name rather than an IP address (e.g. a Tailscale name)? "
@@ -89,7 +94,10 @@ def cmd_serve(args: argparse.Namespace) -> None:
         print(f"warning: {problem}")
     if args.open:
         webbrowser.open(url)
-    uvicorn.run(create_app(e, token=token, host=host, port=port), host=host, port=port, log_level="warning")
+    if key:
+        print("Open this URL: it carries this run's control key. A page opened without it can look but not act.")
+    uvicorn.run(create_app(e, token=token, host=host, port=port, control_key=key), host=host, port=port,
+                log_level="warning")
 
 
 def cmd_goal(args: argparse.Namespace) -> None:
@@ -216,6 +224,13 @@ def cmd_checks(args: argparse.Namespace) -> None:
             print(f"  error: {t.error.strip()[-500:]}")
         print()
     print(render_checks(report, args.lines))
+
+
+def cmd_integration(args: argparse.Namespace) -> None:
+    """`workgang integration prune [--all]`: delete kept failed integration candidates (branch and logs)."""
+    e = _engine(args)
+    pruned = e.integrator.prune(all_=args.all)
+    print(f"pruned {len(pruned)} integration candidate(s)" + (f": {', '.join(pruned)}" if pruned else ""))
 
 
 def cmd_doctor(args: argparse.Namespace) -> None:
@@ -725,6 +740,10 @@ def main(argv: list[str] | None = None) -> None:
                    help="a plan (P3), goal (G1: all its plans), task, or planning task (its drafts); default: all")
     p.add_argument("--json", action="store_true")
     p.add_argument("--errors-only", action="store_true", help="leave warnings out")
+    p = add("integration", cmd_integration, "manage integration candidates (gate.integration_commands)")
+    p.add_argument("action", choices=["prune"])
+    p.add_argument("--all", action="store_true",
+                   help="delete every finished candidate's branch and logs, whatever its age (never an open one)")
     p = add("mode", cmd_mode, "set attended / unattended / paused")
     p.add_argument("mode", choices=[m.value for m in Mode])
     p = add("run", cmd_run, "headless: run until idle")

@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api, taskAction } from "../api";
 import { live, useLiveMessages } from "../live";
-import type { Comment, Task, TaskDetail, TaskEvent, TimelineEvent } from "../types";
+import type { Capabilities, Comment, Task, TaskDetail, TaskEvent, TimelineEvent } from "../types";
 import { KindTag, ScopeChips, StatusMark, TaskLink, WhyNot, ago, go, money } from "../components/bits";
 import { Markdown } from "../components/Markdown";
 import { AcceptancePanel } from "../components/Acceptance";
 import { Terminal } from "../components/Terminal";
+import { CapabilityStrip, agentLabel, missingWhy } from "../components/Capabilities";
 import { Item } from "./Inbox";
 import { RunsTable } from "./Ledger";
 
@@ -19,12 +20,13 @@ export function TaskView({ id, tab }: { id: string; tab?: string }) {
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
   const [termEnded, setTermEnded] = useState(false);
+  const [plainShell, setPlainShell] = useState(false);
   const current: Tab = (TABS as readonly string[]).includes(tab || "") ? (tab as Tab) : "activity";
 
   const load = useCallback(() => {
     api.get<TaskDetail>(`/api/tasks/${id}`).then((x) => { setD(x); setErr(""); }).catch((e) => setErr(String(e.message)));
   }, [id]);
-  useEffect(() => { load(); setTermEnded(false); }, [load]);
+  useEffect(() => { load(); setTermEnded(false); setPlainShell(false); }, [load]);
   useLiveMessages((m) => {
     if (m.task_id !== id) return;
     if (["task", "inbox", "status", "comment", "takeover", "proposal", "note", "mail_queued", "evidence", "waiver"].includes(m.type)) load();
@@ -48,6 +50,8 @@ export function TaskView({ id, tab }: { id: string; tab?: string }) {
     load();
   };
   const tabs = TABS.filter((x) => x !== "review" || review);
+  const caps = d.capabilities;
+  const noTakeover = missingWhy(caps, "takeover", t.agent);
 
   return (
     <div className="taskview">
@@ -71,12 +75,14 @@ export function TaskView({ id, tab }: { id: string; tab?: string }) {
           {["error", "needs_input", "ready"].includes(t.status) && t.session_id &&
             <button className="quiet" disabled={busy} onClick={() => act("restart")}>Restart with a fresh session</button>}
           {!["done", "rejected", "cancelled"].includes(t.status) &&
-            <button className="quiet" disabled={busy} onClick={() => go(`task/${id}/terminal`)}>Take over</button>}
+            <button className="quiet" disabled={busy || !!noTakeover} title={noTakeover || undefined}
+              onClick={() => go(`task/${id}/terminal`)}>Take over</button>}
           {["rejected", "cancelled"].includes(t.status) && <button className="quiet" disabled={busy} onClick={() => act("reopen")}>Reopen</button>}
           {!["done", "rejected", "cancelled"].includes(t.status) &&
             <button className="danger" disabled={busy} onClick={() => confirm(`Reject ${t.id}? Its worktree will be deleted.`) && act("reject")}>Reject</button>}
         </div>
-        <ModelEditor t={t} onSaved={load} />
+        <ModelEditor t={t} onSaved={load} caps={caps} />
+        <CapabilityStrip caps={caps} agent={t.agent} />
         <ScopeEditor id={t.id} own={t.scope} effective={t.effective_scope ?? []} inherited={!!t.scope_inherited}
           planId={t.plan_id} onSaved={load} />
         {t.error && t.status === "error" && <pre className="code error-log">{t.error.slice(-3000)}</pre>}
@@ -88,13 +94,16 @@ export function TaskView({ id, tab }: { id: string; tab?: string }) {
 
       <nav className="tabs" role="tablist">
         {tabs.map((x) => (
-          <a key={x} role="tab" aria-selected={current === x} className={current === x ? "on" : ""}
+          <a key={x} role="tab" aria-selected={current === x}
+             className={[current === x ? "on" : "", x === "terminal" && noTakeover ? "muted" : ""].join(" ").trim()}
+             title={x === "terminal" ? noTakeover || undefined : undefined}
              href={`#/task/${id}${x === "activity" ? "" : `/${x}`}`}>{TAB_LABEL[x]}</a>
         ))}
       </nav>
 
       {current === "activity" && <Activity events={d.events} taskId={id} running={t.status === "running"} queued={d.queued_mail}
-        canMessage={["needs_input", "error", "ready", "running"].includes(t.status)} onSend={(text) => act("message", text)} />}
+        canMessage={["needs_input", "error", "ready", "running"].includes(t.status)} onSend={(text) => act("message", text)}
+        liveNote={missingWhy(caps, "live_messages", t.agent)} />}
       {current === "timeline" && <Timeline id={id} status={t.status} />}
       {current === "review" && review && <ReviewDoc taskId={id} path={review.payload.path} comments={d.comments} reload={load} open={review.open} />}
       {current === "spec" && (
@@ -122,12 +131,22 @@ export function TaskView({ id, tab }: { id: string; tab?: string }) {
           )}
         </div>
       )}
-      {current === "terminal" && (
+      {current === "terminal" && noTakeover && !plainShell && (
+        <div className="cap-note">
+          <p className="warn">Take over isn't available: {agentLabel(t.agent)} lacks the <code>takeover</code> capability, so its
+            session can't be resumed in a terminal.</p>
+          {!["done", "rejected", "cancelled"].includes(t.status) && <>
+            <p className="muted">You can still open a plain shell in the task's worktree. This pauses the task the same way take-over does.</p>
+            <button className="quiet" onClick={() => setPlainShell(true)}>Open a shell in the worktree</button>
+          </>}
+        </div>
+      )}
+      {current === "terminal" && (!noTakeover || plainShell) && (
         <div>
           <Terminal taskId={id} onExit={() => setTermEnded(true)} />
           <div className="row wrap takeover-end">
             <span className="muted">{termEnded ? "Session ended." : "Automation is paused while you're in here."} When you're finished:</span>
-            <button onClick={() => endTakeover("resume")}>Hand back to Claude</button>
+            <button onClick={() => endTakeover("resume")}>Hand back to {t.agent ? t.agent : "the agent"}</button>
             <button className="quiet" onClick={() => endTakeover("done")}>Mark done and merge</button>
             <button className="danger" onClick={() => endTakeover("error")}>Mark as error</button>
           </div>
@@ -137,7 +156,7 @@ export function TaskView({ id, tab }: { id: string; tab?: string }) {
   );
 }
 
-function ModelEditor({ t, onSaved }: { t: Task; onSaved: () => void }) {
+function ModelEditor({ t, onSaved, caps }: { t: Task; onSaved: () => void; caps?: Capabilities | null }) {
   const snap = live.snapshot;
   const [editing, setEditing] = useState(false);
   const [model, setModel] = useState(t.model);
@@ -150,17 +169,22 @@ function ModelEditor({ t, onSaved }: { t: Task; onSaved: () => void }) {
       setEditing(false); setErr(""); onSaved();
     } catch (e) { setErr(String((e as Error).message)); }
   };
+  // the current agent's limits; a different agent picked here is checked by the server on save
+  const sameAgent = agent === t.agent;
+  const noModel = sameAgent ? missingWhy(caps, "model_selection", t.agent) : "";
+  const noEffort = sameAgent ? missingWhy(caps, "efforts", t.agent) : "";
+  const efforts = sameAgent && caps?.efforts.length ? caps.efforts : ["low", "medium", "high", "xhigh", "max"];
   if (editing) {
     return (
       <div className="model-edit">
-        <label>Model<input value={model} onChange={(e) => setModel(e.target.value)} list="wg-tiers-task"
-          placeholder="default" /></label>
+        <label title={noModel || undefined}>Model<input value={model} onChange={(e) => setModel(e.target.value)} list="wg-tiers-task"
+          placeholder="default" disabled={!!noModel && !model} /></label>
         <datalist id="wg-tiers-task">{(snap?.config.tiers ?? []).map((x) => <option key={x} value={x} />)}</datalist>
-        <label>Effort<select value={effort} onChange={(e) => setEffort(e.target.value)}>
-          {["", "low", "medium", "high", "xhigh", "max"].map((x) => <option key={x} value={x}>{x || "default"}</option>)}
+        <label title={noEffort || undefined}>Effort<select value={effort} onChange={(e) => setEffort(e.target.value)} disabled={!!noEffort && !effort}>
+          {["", ...efforts].map((x) => <option key={x} value={x}>{x || "default"}</option>)}
         </select></label>
         {(snap?.config.agents.length ?? 0) > 0 && <label>Agent<select value={agent} onChange={(e) => setAgent(e.target.value)}>
-          <option value="">Claude (default)</option>
+          <option value="">{snap?.config.runner || "Claude"} (default)</option>
           {snap!.config.agents.map((x) => <option key={x} value={x}>{x}</option>)}
         </select></label>}
         <button onClick={save}>Save</button><button className="quiet" onClick={() => setEditing(false)}>Cancel</button>
@@ -225,8 +249,9 @@ function ContextMeter({ tokens, limit, handoffs }: { tokens: number; limit: numb
   );
 }
 
-function Activity({ events, canMessage, onSend, running, queued }: {
+function Activity({ events, canMessage, onSend, running, queued, liveNote = "" }: {
   events: TaskEvent[]; taskId: string; canMessage: boolean; onSend: (t: string) => void; running: boolean; queued: string[];
+  liveNote?: string;   // why a running session can't get messages live (capability live_messages; T42)
 }) {
   const end = useRef<HTMLDivElement>(null);
   const seen = useRef(events.length);
@@ -247,9 +272,11 @@ function Activity({ events, canMessage, onSend, running, queued }: {
       {canMessage && (
         <form className="chat" onSubmit={(ev) => { ev.preventDefault(); if (text.trim()) { onSend(text); setText(""); } }}>
           <textarea rows={2} value={text} onChange={(e) => setText(e.target.value)}
-            placeholder={running ? "Message the running session. It gets it after its current tool call, without stopping."
+            placeholder={running && liveNote ? "Message the task. This agent can't take messages mid-run, so it gets it at its next run."
+              : running ? "Message the running session. It gets it after its current tool call, without stopping."
               : "Message the session. It resumes with your message."} />
           <button type="submit">Send</button>
+          {running && liveNote && <span className="cap-off" title={liveNote}>live messages</span>}
         </form>
       )}
     </div>
@@ -295,6 +322,10 @@ function EventRow({ e }: { e: TaskEvent }) {
     case "session": body = <SessionEvent d={e.data} />; break;
     case "evidence": body = <span className={e.data.status === "passed" ? "good" : e.data.status === "waived" ? "warn" : ["failed", "timed_out", "error"].includes(e.data.status) ? "bad" : ""}>
       Acceptance check <code>{e.data.check_id}</code> {String(e.data.status).replace("_", " ")}{e.data.exit_code != null ? ` (exit ${e.data.exit_code})` : ""}</span>; break;
+    case "plan_approved": body = <span className="good">Plan approved: {(e.data.approved || []).length} task(s) live
+      {(e.data.rejected || []).length > 0 && <>, rejected {e.data.rejected.join(", ")}</>}
+      {e.data.main_sha && <> · specs in <code>{String(e.data.main_sha).slice(0, 10)}</code></>}</span>; break;
+    case "draft_edited": body = <span className="muted">Edited in the plan review: {(e.data.fields || []).join(", ")}</span>; break;
     case "waiver": body = <span className="warn">{e.data.by || "Someone"} waived check <code>{e.data.check_id}</code>: {e.data.reason}</span>; break;
     case "inbox": body = e.data.item?.open ? <span className="warn">Waiting for you: {e.data.item.type}</span> : null; break;
     default: body = <span className="muted">{e.type}</span>;

@@ -42,6 +42,8 @@ class OpState(str, Enum):
     REBASING = "REBASING"
     VALIDATING = "VALIDATING"
     AWAITING_CHECKS = "AWAITING_CHECKS"   # the gate passed; required human checks are waiting on a person (T16)
+    AWAITING_INTEGRATION = "AWAITING_INTEGRATION"   # task op: its gate passed; queued for an integration candidate
+    BUILDING = "BUILDING"                 # integration op: the candidate is being built (T19)
     MAIN_MOVED = "MAIN_MOVED"
     ROLLBACK_POINT_CREATED = "ROLLBACK_POINT_CREATED"
     LANDING = "LANDING"
@@ -74,15 +76,22 @@ _FAIL_ANY = {S.FAILED_RETRYABLE, S.FAILED_FATAL}
 # (REBASING / MAIN_MOVED). A person failing a check ends it in FAILED_CHECKS. T11: a rollback op (kind "rollback")
 # goes QUEUED -> LANDING (the compare-and-swap of main back to the rollback point) -> LANDED -> COMPLETED, or
 # QUEUED/LANDING -> FAILED_POLICY when it is refused (checkout off main or with clashing edits, main moved).
+# T19 (integration candidates, .workgang/reviews/T18.md): with ``gate.integration_commands`` set, a task op whose gate
+# passed waits in AWAITING_INTEGRATION (no lock, no git work) until an integration op (kind "integration") lands it
+# (-> LANDED), sends it back to its task gate (-> REBASING: a cherry-pick conflict in a batch) or fails it
+# (-> FAILED_CHECKS / FAILED_POLICY). An integration op goes QUEUED -> BUILDING -> VALIDATING ->
+# ROLLBACK_POINT_CREATED -> LANDING -> LANDED -> COMPLETED; MAIN_MOVED and a restart in VALIDATING rebuild it.
 OP_TRANSITIONS: dict[OpState, set[OpState]] = {
-    S.QUEUED: {S.PREPARING, S.SYNCING_MAIN, S.LANDING, S.FAILED_POLICY, S.ABORTED} | _FAIL_ANY,
+    S.QUEUED: {S.PREPARING, S.SYNCING_MAIN, S.LANDING, S.BUILDING, S.FAILED_POLICY, S.ABORTED} | _FAIL_ANY,
+    S.BUILDING: {S.BUILDING, S.VALIDATING, S.FAILED_CONFLICT, S.ABORTED} | _FAIL_ANY,
+    S.AWAITING_INTEGRATION: {S.REBASING, S.LANDED, S.FAILED_CHECKS, S.FAILED_POLICY, S.ABORTED} | _FAIL_ANY,
     S.PREPARING: {S.REBASING, S.COMPLETED, S.FAILED_POLICY, S.ABORTED} | _FAIL_ANY,
     S.REBASING: {S.VALIDATING, S.FAILED_CONFLICT, S.ABORTED} | _FAIL_ANY,
     S.VALIDATING: {S.ROLLBACK_POINT_CREATED, S.PUSHING, S.FAILED_CHECKS, S.MAIN_MOVED, S.FAILED_POLICY,
-                   S.AWAITING_CHECKS, S.ABORTED} | _FAIL_ANY,
+                   S.AWAITING_CHECKS, S.AWAITING_INTEGRATION, S.BUILDING, S.ABORTED} | _FAIL_ANY,
     S.AWAITING_CHECKS: {S.ROLLBACK_POINT_CREATED, S.PUSHING, S.REBASING, S.MAIN_MOVED, S.FAILED_CHECKS,
-                        S.FAILED_POLICY, S.ABORTED} | _FAIL_ANY,
-    S.MAIN_MOVED: {S.REBASING, S.FAILED_POLICY, S.ABORTED} | _FAIL_ANY,
+                        S.FAILED_POLICY, S.AWAITING_INTEGRATION, S.ABORTED} | _FAIL_ANY,
+    S.MAIN_MOVED: {S.REBASING, S.BUILDING, S.FAILED_POLICY, S.ABORTED} | _FAIL_ANY,
     S.ROLLBACK_POINT_CREATED: {S.LANDING, S.MAIN_MOVED, S.FAILED_POLICY, S.ABORTED} | _FAIL_ANY,
     S.LANDING: {S.LANDED, S.MAIN_MOVED, S.FAILED_POLICY} | _FAIL_ANY,
     S.LANDED: {S.COMPLETED, S.FAILED_FATAL},
@@ -96,8 +105,8 @@ OP_TRANSITIONS: dict[OpState, set[OpState]] = {
 # After the compare-and-swap (LANDING, LANDED) it is too late: the landing stands. In PR mode nothing lands on
 # main, so a cancel during the push is honoured once the pull request is recorded.
 CANCELLABLE = (S.QUEUED, S.PREPARING, S.REBASING, S.VALIDATING, S.AWAITING_CHECKS, S.MAIN_MOVED,
-               S.ROLLBACK_POINT_CREATED, S.PUSHING, S.PR_OPENING, S.AWAITING_PR)
-IDLE_OPS = (S.QUEUED, S.AWAITING_CHECKS, S.AWAITING_PR)   # no git work in flight: a cancel aborts at once
+               S.ROLLBACK_POINT_CREATED, S.PUSHING, S.PR_OPENING, S.AWAITING_PR, S.AWAITING_INTEGRATION)
+IDLE_OPS = (S.QUEUED, S.AWAITING_CHECKS, S.AWAITING_PR, S.AWAITING_INTEGRATION)   # no git work in flight: a cancel aborts at once
 
 MAX_MAIN_MOVES = 5                       # re-validations in a row before asking the user (decision T2/6)
 RETRY_DELAYS = (30.0, 120.0, 600.0)      # retryable failures: retried after these, then error + inbox (T2/6)
@@ -217,6 +226,12 @@ class MergeOps:
         if S(op["state"]) in IDLE_OPS:   # no git work in flight: abort now
             with self.store.transaction():
                 cur = self.store.merge_op(op["id"])
+                if cur is not None and self.e.integrator.landing_with(task_id):   # T19: the candidate's CAS ran
+                    self.store.emit("merge_step", {"step": op["state"], "phase": "observed",
+                                                   "code": f"{what}_too_late"}, task_id=task_id, actor="user",
+                                    op_id=op["id"], reason=f"{what} came too late: the integration candidate "
+                                                           "holding this task is landing, so the landing stands")
+                    return "too_late"
                 if cur is not None and cur["finished_at"] is None and S(cur["state"]) in IDLE_OPS:
                     self.store.update_merge_op(op["id"], actor="user", phase="intent", cancel_requested=kind,
                                                reason=f"the user asked for a {what} before the merge started",
@@ -287,7 +302,7 @@ class MergeOps:
             "timeout": int(cfg.get("gate.timeout_s") or 1800),
             "write_scope": e.effective_scope(t), "always": e.scope_always(),
             "land_pr": op["kind"] == "pr", "remote": str(cfg.get("git.remote", "origin")),
-            "title": t.title,
+            "title": t.title, "integration": e.integrator.enabled(),
         }
         async with e.merge_lock:
             cur = self.store.merge_op(op["id"])
@@ -303,10 +318,13 @@ class MergeOps:
             except Exception as ex:   # noqa: BLE001 - classified below
                 out = Outcome(S.FAILED_RETRYABLE if is_transient(ex) else S.FAILED_FATAL, "exception", str(ex))
             op = self.store.merge_op(op["id"]) or op
-            if out.state == S.AWAITING_CHECKS and op["cancel_requested"]:
+            if out.state in (S.AWAITING_CHECKS, S.AWAITING_INTEGRATION) and op["cancel_requested"]:
                 out = Outcome(S.ABORTED)
             if out.state == S.AWAITING_CHECKS:
                 self._await_checks(op, out)
+                return
+            if out.state == S.AWAITING_INTEGRATION:
+                e.integrator.enqueue(op)
                 return
             if out.state == S.ABORTED:
                 kind = int(op["cancel_requested"] or CANCEL_USER)
@@ -476,11 +494,19 @@ class MergeOps:
                                        pending=failed)
                     if pending:
                         return Outcome(S.AWAITING_CHECKS, "acceptance", "", files, pending=pending)
+            integrate = c.get("integration") and not g.is_docs_only(files) and not (
+                resume == "land" and op["state"] in (str(S.ROLLBACK_POINT_CREATED), str(S.LANDING)))
             if validated != rebased:
                 res: GateResult = GateResult(False, "branch_moved",
                                              f"the branch moved from {rebased} to {validated} during the gate")
             elif c["land_pr"]:
+                if integrate:   # T18 decision 5: integration checks run locally on the very commit that is pushed
+                    failed = self.e.integrator.check_inline(op, validated, g.worktree_path(task_id))
+                    if failed:
+                        return Outcome(S.FAILED_CHECKS, "integration", failed, files)
                 return self._push(op, validated, c["remote"], files)
+            elif integrate:   # T19: queue for an integration candidate; the integration op lands it
+                return Outcome(S.AWAITING_INTEGRATION, "integration", "", files)
             elif g.current_branch() != g.main:
                 return Outcome(S.FAILED_POLICY, "merge", f"primary checkout is not on {g.main}", files)
             elif g.head() != expected_old:   # cheap early check; the swap below is the real one
@@ -975,6 +1001,12 @@ class MergeOps:
         t = self.store.task(task_id)
         if op["kind"] == "rollback":
             return self._reconcile_rollback(op)
+        if op["kind"] == "integration":
+            return self.e.integrator.reconcile(op)
+        if op["kind"] == "merge" and self.e.integrator.carried(op):   # T19: its integration op decides
+            self._note(op, "carried_by_integration", "an open integration operation carries this task; it is "
+                                                     "reconciled with that operation")
+            return False
         if op["kind"] not in ("merge", "pr"):
             self._note(op, "unknown_kind", f"merge operation kind '{op['kind']}' is not reconciled; left open")
             return False
@@ -997,6 +1029,9 @@ class MergeOps:
             return True
         if st == S.AWAITING_PR:
             self._note(op, "awaiting_pr", "the pull request is open; polling carries on")
+            return False
+        if st == S.AWAITING_INTEGRATION:   # T19: nothing in flight; the queue is rebuilt from the database
+            self._note(op, "awaiting_integration", "queued for an integration candidate; the queue carries on")
             return False
         if st == S.AWAITING_CHECKS:   # T16: nothing in flight; a person's answer (or one given meanwhile) moves it
             _failed, pending = self.pending_checks(op)
@@ -1152,6 +1187,9 @@ class MergeOps:
             if op["kind"] == "rollback":
                 await self._rollback_resume(op)
                 return
+            if op["kind"] == "integration":
+                await self.e.integrator.resume(op)
+                return
             st = S(op["state"])
             t = self.store.task(task_id)
             assert t is not None
@@ -1184,7 +1222,7 @@ class MergeOps:
         finally:
             self.resuming.discard(task_id)
 
-    async def _finish_landed(self, op: dict[str, Any]) -> None:
+    async def _finish_landed(self, op: dict[str, Any], reason: str = "") -> None:
         """The finish steps of a landed op, each done once: ledger, ``merged`` event, push, status done, spec
         commit, worktree removal, then COMPLETED."""
         e, task_id = self.e, op["task_id"]
@@ -1195,8 +1233,8 @@ class MergeOps:
                 files = await asyncio.to_thread(self.git.files_between, exp, landed)
                 self.store.emit("merged", {"files": files[:200], "sha": landed}, task_id=task_id, actor="git",
                                 commit_sha=landed, op_id=op["id"],
-                                reason=f"compare-and-swap moved {self.git.main} to {landed[:12]} (recorded after a "
-                                       "restart)")
+                                reason=reason or f"compare-and-swap moved {self.git.main} to {landed[:12]} "
+                                                 "(recorded after a restart)")
                 if not op["checkout_synced"]:
                     text = (f"{self.git.main} moved to {landed[:12]}, but the primary checkout was not brought "
                             f"forward. Stash or commit your changes, then run `git read-tree -m -u {exp} {landed}` "
@@ -1206,8 +1244,8 @@ class MergeOps:
             if e.config.get("git.push_after_merge"):
                 await asyncio.to_thread(self.git.push, e.config.get("git.remote", "origin"))
                 self.observe(op, reason=f"pushed {self.git.main} to the remote", data={"pushed": True})
-        await e._finish(task_id, "system", "the validated commit had landed on main before the restart; finished "
-                                           "on restart")
+        await e._finish(task_id, "system", reason or "the validated commit had landed on main before the restart; "
+                                                     "finished on restart")
         self._complete(op)
 
     async def _finish_without_op(self, task_id: str) -> None:

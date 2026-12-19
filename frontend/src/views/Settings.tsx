@@ -1,7 +1,8 @@
 import { Fragment, useEffect, useState } from "react";
 import { api } from "../api";
 import { live } from "../live";
-import type { DoctorCheck, Snapshot } from "../types";
+import type { AgentsReport, DoctorCheck, Snapshot } from "../types";
+import { CapabilityMatrix } from "../components/Capabilities";
 import { browserNotifications, setBrowserNotifications } from "../live";
 
 interface SettingsData {
@@ -70,6 +71,7 @@ export function Settings({ snap }: { snap: Snapshot }) {
           <dt>Agents</dt><dd>{snap.config.agents.length ? snap.config.agents.join(", ") : "Claude only"}</dd>
         </dl>
       </section>
+      <Agents />
       <section>
         <h3>Notifications</h3>
         <p>{snap.config.notify ? "Webhook or desktop notifications are on for new inbox items." : "No webhook or desktop notifications ([notify] in config.toml)."}</p>
@@ -130,6 +132,19 @@ function BrowserNotify() {
   );
 }
 
+function Agents() {
+  const [report, setReport] = useState<AgentsReport | null>(null);
+  const [err, setErr] = useState("");
+  useEffect(() => { api.get<AgentsReport>("/api/agents").then(setReport).catch((e) => setErr(String(e.message))); }, []);
+  return (
+    <section className="agents">
+      <h3>Agents and their capabilities</h3>
+      {err && <p className="error-text">{err}</p>}
+      {!report ? !err && <p className="muted">Loading…</p> : <CapabilityMatrix report={report} />}
+    </section>
+  );
+}
+
 function Doctor() {
   const [checks, setChecks] = useState<DoctorCheck[] | null>(null);
   const [busy, setBusy] = useState(false);
@@ -143,7 +158,8 @@ function Doctor() {
         <table className="table">
           <tbody>{checks.map((c) => (
             <tr key={c.name}><td className={`st-${c.status}`}>{c.status}</td><td>{c.name}</td>
-              <td>{c.detail}{c.fix && c.status !== "ok" && <div className="muted">{c.fix}</div>}</td></tr>
+              <td>{c.detail}{c.fix && c.status !== "ok" && <div className="muted">{c.fix}</div>}
+                {!!c.lines?.length && <ul className="doctor-lines muted">{c.lines.map((x) => <li key={x}>{x}</li>)}</ul>}</td></tr>
           ))}</tbody>
         </table>
       )}

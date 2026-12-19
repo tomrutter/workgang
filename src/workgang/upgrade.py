@@ -66,7 +66,8 @@ def _v0_to_v1(kind: str, text: str) -> str:
 
 
 def _v1_to_v2(kind: str, text: str) -> str:
-    # 0.2.0 -> schema 2: task files may now carry an optional `acceptance:` list (T14). Nothing existing changes;
+    # 0.2.0 -> schema 2: task files may now carry an optional `acceptance:` list (T14), `produces:`/`consumes:`
+    # contracts (T26) and sizing keys with recorded `actual:` figures (T24). Nothing existing changes;
     # the bump makes Workgang 0.2.0 refuse files that may hold checks instead of silently dropping them.
     return text
 

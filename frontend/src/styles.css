@@ -597,3 +597,21 @@ blockquote { margin: 0 0 0.3rem; padding: 0.2rem 0.5rem; border-left: 2px solid 
 .table.grants td { vertical-align: top; }
 .table.grants code { word-break: break-all; }
 .grant-inactive td { color: var(--muted); }
+
+/* ---- backend capabilities (T42) ------------------------------------------------------------- */
+.cap-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem; font-size: 0.82rem; margin: 0.2rem 0 0.4rem; }
+.cap-off {
+  font-size: 0.74rem; padding: 0.05rem 0.35rem; border-radius: 3px; cursor: help;
+  color: var(--muted); border: 1px dashed var(--rule-2, #ccc); text-decoration: line-through;
+}
+.cap-matrix td.cap-off-cell { color: var(--muted); background: rgba(0, 0, 0, 0.035); cursor: help; }
+.cap-note { margin: 0.5rem 0; }
+.doctor-lines { margin: 0.2rem 0 0; padding-left: 1rem; font-size: 0.82rem; }
+
+/* per-draft decisions on a plan review (T23) */
+.drafts { display: grid; gap: 0.5rem; }
+.draft { padding: 0.45rem 0 0.45rem 0.6rem; border-left: 3px solid var(--slate); }
+.draft-reject { opacity: 0.65; }
+.draft-reject strong { text-decoration: line-through; }
+.draft-edit { margin: 0.4rem 0 0; }
+.draft-actions { margin-left: auto; }

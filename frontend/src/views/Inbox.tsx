@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import { live, useLiveMessages } from "../live";
-import type { InboxItem, LintReport } from "../types";
+import type { DraftDecision, DraftTask, InboxItem, LintReport } from "../types";
 import { QuestionDeck } from "../components/QuestionDeck";
 import { KindTag, TaskLink, ago } from "../components/bits";
 import { Markdown } from "../components/Markdown";
+import { missingWhy } from "../components/Capabilities";
 
 /** Live questions first, then urgent blockers, then the items holding up the most work, oldest first. */
 function triageOrder(a: InboxItem, b: InboxItem): number {
@@ -208,16 +209,122 @@ function LintList({ lint }: { lint: LintReport }) {
   );
 }
 
+type DraftChoice = { action: "accept" | "edit" | "reject"; reason: string; title: string; estimate: string;
+  depends_on: string; scope: string; body: string };
+
+const splitList = (s: string) => s.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
+const sameList = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+function freshChoice(d: DraftTask): DraftChoice {
+  return { action: "accept", reason: "", title: d.title, estimate: String(d.estimate),
+    depends_on: d.depends_on.join(", "), scope: d.scope.join(", "), body: d.body };
+}
+
+/** Only the changed fields of an edited draft; null when nothing changed (an edit with no change is an accept). */
+function editedFields(d: DraftTask, c: DraftChoice): Extract<DraftDecision, { action: "edit" }>["fields"] | null {
+  const f: Extract<DraftDecision, { action: "edit" }>["fields"] = {};
+  if (c.title.trim() && c.title.trim() !== d.title) f.title = c.title.trim();
+  if (c.body !== d.body) f.body = c.body;
+  const est = Number(c.estimate);
+  if (c.estimate.trim() && Number.isFinite(est) && est !== d.estimate) f.estimate = est;
+  if (!sameList(splitList(c.depends_on), d.depends_on)) f.depends_on = splitList(c.depends_on);
+  if (!sameList(splitList(c.scope), d.scope)) f.scope = splitList(c.scope);
+  return Object.keys(f).length ? f : null;
+}
+
+/** The ``drafts`` part of the approve response: only drafts rejected or actually edited (the rest are accepted). */
+function draftDecisions(drafts: DraftTask[], choices: Record<string, DraftChoice>): Record<string, DraftDecision> {
+  const out: Record<string, DraftDecision> = {};
+  for (const d of drafts) {
+    const c = choices[d.id];
+    if (!c) continue;
+    if (c.action === "reject") out[d.id] = c.reason.trim() ? { action: "reject", reason: c.reason.trim() } : { action: "reject" };
+    else if (c.action === "edit") {
+      const fields = editedFields(d, c);
+      if (fields) out[d.id] = { action: "edit", fields };
+    }
+  }
+  return out;
+}
+
+/** Per-draft accept / edit / reject on a plan review (T23). */
+function DraftList({ drafts, choices, setChoice, busy }: {
+  drafts: DraftTask[]; choices: Record<string, DraftChoice>; busy: boolean;
+  setChoice: (id: string, c: DraftChoice) => void;
+}) {
+  const rejected = new Set(drafts.filter((d) => choices[d.id]?.action === "reject").map((d) => d.id));
+  return (
+    <div className="drafts">
+      <p className="muted">Proposed tasks: approving makes the accepted ones live. Reject or edit any of them first.</p>
+      {drafts.map((d) => {
+        const c = choices[d.id] ?? freshChoice(d);
+        const set = (patch: Partial<DraftChoice>) => setChoice(d.id, { ...c, ...patch });
+        const waitsOnRejected = c.action !== "reject" && splitList(c.depends_on).filter((x) => rejected.has(x));
+        return (
+          <div key={d.id} className={`draft draft-${c.action}`}>
+            <div className="row wrap">
+              <TaskLink id={d.id} /> <KindTag kind={d.kind} /> <strong>{c.action === "edit" ? c.title : d.title}</strong>
+              <span className="muted">est. {d.estimate}{d.depends_on.length > 0 && <> · after {d.depends_on.join(", ")}</>}</span>
+              <span className="row draft-actions" role="radiogroup" aria-label={`Decision for ${d.id}`}>
+                {(["accept", "edit", "reject"] as const).map((a) => (
+                  <label key={a} className="check">
+                    <input type="radio" name={`draft-${d.id}`} disabled={busy} checked={c.action === a}
+                      onChange={() => set({ action: a })} />
+                    {a === "accept" ? "Accept" : a === "edit" ? "Edit" : "Reject"}
+                  </label>
+                ))}
+              </span>
+            </div>
+            {waitsOnRejected && waitsOnRejected.length > 0 && (
+              <p className="error-text">Depends on rejected {waitsOnRejected.join(", ")}: it will stay blocked and be flagged. Edit its dependencies or reject it too.</p>
+            )}
+            {c.action === "reject" && (
+              <label>Reason (optional)<input value={c.reason} disabled={busy} onChange={(e) => set({ reason: e.target.value })} /></label>
+            )}
+            {c.action === "edit" && (
+              <div className="form draft-edit">
+                <label>Title<input value={c.title} disabled={busy} onChange={(e) => set({ title: e.target.value })} /></label>
+                <div className="row wrap">
+                  <label>Estimate<input type="number" step="0.25" min="0" value={c.estimate} disabled={busy}
+                    onChange={(e) => set({ estimate: e.target.value })} /></label>
+                  <label>Depends on<input value={c.depends_on} disabled={busy} placeholder="T12, T13"
+                    onChange={(e) => set({ depends_on: e.target.value })} /></label>
+                </div>
+                <label>Write scope<input value={c.scope} disabled={busy} placeholder="src/app/**, tests/**"
+                  onChange={(e) => set({ scope: e.target.value })} /></label>
+                <label>Description<textarea rows={5} value={c.body} disabled={busy} onChange={(e) => set({ body: e.target.value })} /></label>
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function ReviewBox({ it, busy, onSubmit }: { it: InboxItem; busy: boolean; onSubmit: (b: unknown) => void }) {
   const [text, setText] = useState("");
   const [override, setOverride] = useState(false);
+  const [choices, setChoices] = useState<Record<string, DraftChoice>>({});
   const lint: LintReport | undefined = it.payload.lint;
-  const blocked = !!lint && lint.errors > 0 && !override;
+  const drafts = it.draft_tasks ?? [];
+  const decisions = draftDecisions(drafts, choices);
+  // with per-draft decisions the server lints the drafts afresh, as left, and says if errors remain
+  const blocked = !!lint && lint.errors > 0 && !override && Object.keys(decisions).length === 0;
+  const nRejected = Object.values(decisions).filter((d) => d.action === "reject").length;
+  const approve = () => {
+    const body: Record<string, unknown> = override ? { verdict: "approve", text, override: true, override_reason: text } : { verdict: "approve", text };
+    if (Object.keys(decisions).length > 0) body.drafts = decisions;
+    onSubmit(body);
+  };
   return (
     <div className="form">
       <p>{it.payload.summary || "A document is ready for your review."} <code>{it.payload.path}</code></p>
-      {it.payload.drafts?.length > 0 && <p className="muted">Approving also activates {it.payload.drafts.length} proposed tasks: {it.payload.drafts.join(", ")}.</p>}
+      {drafts.length > 0
+        ? <DraftList drafts={drafts} choices={choices} busy={busy} setChoice={(id, c) => setChoices((p) => ({ ...p, [id]: c }))} />
+        : it.payload.drafts?.length > 0 && <p className="muted">Approving also activates {it.payload.drafts.length} proposed tasks: {it.payload.drafts.join(", ")}.</p>}
       {lint && <LintList lint={lint} />}
+      {lint && Object.keys(decisions).length > 0 && <p className="muted">The lint above is for the drafts as proposed; approving checks them again as you leave them.</p>}
       <p><a href={`#/task/${it.task_id}/review`}>Open the document to read and comment</a></p>
       <label>Overall comment<textarea rows={2} value={text} onChange={(e) => setText(e.target.value)} /></label>
       {lint && lint.errors > 0 && (
@@ -227,7 +334,8 @@ function ReviewBox({ it, busy, onSubmit }: { it: InboxItem; busy: boolean; onSub
         </label>
       )}
       <div className="row">
-        <button disabled={busy || blocked} onClick={() => onSubmit(override ? { verdict: "approve", text, override: true, override_reason: text } : { verdict: "approve", text })}>Approve</button>
+        <button disabled={busy || blocked} onClick={approve}>
+          {drafts.length > 0 && nRejected > 0 ? `Approve ${drafts.length - nRejected} of ${drafts.length} tasks` : "Approve"}</button>
         <button className="quiet" disabled={busy} onClick={() => onSubmit({ verdict: "changes", text })}>Request changes</button>
         <button className="danger" disabled={busy} onClick={() => onSubmit({ verdict: "reject", text })}>Reject</button>
       </div>
@@ -351,9 +459,18 @@ function ErrorBox({ it, busy, onSubmit }: { it: InboxItem; busy: boolean; onSubm
         {blocked
           ? <button disabled={busy || !text} onClick={() => onSubmit({ action: "message", text })}>Send reply</button>
           : <button disabled={busy} onClick={() => onSubmit({ action: "retry", text })}>Retry</button>}
-        <a className="button quiet" href={`#/task/${it.task_id}/terminal`}>Take over</a>
+        <TakeOverLink taskId={it.task_id} />
         <button className="danger" disabled={busy} onClick={() => onSubmit({ action: "reject" })}>Reject task</button>
       </div>
     </div>
   );
+}
+
+/** "Take over", or a disabled button saying which capability the task's agent lacks (T42). */
+function TakeOverLink({ taskId }: { taskId: string }) {
+  const snap = live.snapshot;
+  const agent = snap?.tasks.find((t) => t.id === taskId)?.agent ?? "";
+  const why = missingWhy(snap?.agent_capabilities?.[agent], "takeover", agent);
+  if (why) return <button className="quiet" disabled title={why}>Take over</button>;
+  return <a className="button quiet" href={`#/task/${taskId}/terminal`}>Take over</a>;
 }

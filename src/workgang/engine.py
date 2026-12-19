@@ -6,17 +6,18 @@ import json
 import logging
 import re
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from . import context as ctxmod
-from . import auth, contracts, dag, evidence, faults, ledger, merge, permissions, planlint, redact, scopes, specs
+from . import auth, contracts, dag, evidence, faults, integration, ledger, merge, permissions, planlint, profiles, redact, scopes, specs
 from .config import DEFAULT_TOML, Config
 from .gitops import Git, GitError
 from .models import (ACTIVE, HUMAN_KINDS, TERMINAL, Goal, InboxType, Kind, Mode, Plan, Status, Task)
 from .questions import answer_of, format_answers
 from .github import GitHubCli, GitHubError
-from .models import EFFORTS
+from .models import EFFORTS, normalise_sizing
 from .notify import Notifier
 from .runner import (AgentBackend, Bridge, BridgeHost, Capabilities, Session, SessionEvent, SessionSpec, Timeouts,
                      default_backend_name, drive, make_backend, profile_backend, record, to_result)
@@ -139,9 +140,11 @@ class Engine:
         self.inflight: set[asyncio.Task[Any]] = set()
         self.merge_lock = asyncio.Lock()
         self.merger = merge.MergeOps(self)
+        self.integrator = integration.Integrator(self)   # integration candidates (T19); idle unless configured
+        self.integration_lock = self.integrator.lock
         self._resume: list[tuple[str, str]] = []    # what recover() found to carry on with (merge.reconcile)
         self.wake = asyncio.Event()
-        self.warnings: list[str] = []
+        self.warnings: list[str] = list(getattr(self.config, "warnings", []))   # e.g. no security.profile (T34)
         self._status_dirty = True
         self._loop_task: asyncio.Task[Any] | None = None
         self.live_waits: dict[int, asyncio.Future[dict[str, Any]]] = {}
@@ -151,6 +154,8 @@ class Engine:
         self._stop_by: dict[str, str] = {}            # why a run is being stopped: user | takeover
         if self.config.get("gate.reviewer") or self.config.get("gate.reviewer_agent"):
             self.reviewer_backend()                   # T38 decision 4: refuse a reviewer that can't review
+        if self.config.get("plan.critique"):
+            self.critic_backend()                     # T22: the plan critic is a read-only reviewer too
         self.github: Any = None                       # GitHubCli, created on first use (tests inject a fake)
         self._last_pr_poll = 0.0
         # CI mode (G2): sessions from earlier runners are gone, so PR review feedback starts a fresh, fully briefed
@@ -214,7 +219,7 @@ class Engine:
             else:
                 changes = {k: getattr(t, k) for k in ("title", "body", "depends_on", "priority", "estimate", "kind",
                                                       "scope", "model", "effort", "agent", "deadline",
-                                                      "acceptance", "produces", "consumes")
+                                                      "acceptance", "produces", "consumes", "sizing")
                            if getattr(cur, k) != getattr(t, k)}
                 if changes:
                     self.store.update_task(t.id, **changes)
@@ -253,6 +258,10 @@ class Engine:
                                       reason=f"Workgang restarted while the task was {t.status}")
             elif t.taken_over:
                 self.store.update_task(t.id, taken_over=False)
+        try:   # T19: retention of failed integration candidates (never an open one)
+            self.integrator.prune()
+        except Exception as e:   # noqa: BLE001 - cleanup must never stop the start-up
+            self.warnings.append(f"could not prune integration candidates: {e}")
         live = {t.id for t in self.store.tasks() if t.status not in TERMINAL} | open_ops | finishing
         try:
             removed = self.git.prune_orphans(live)
@@ -477,7 +486,20 @@ class Engine:
         """The backend that reviews diffs: ``gate.reviewer_agent`` (an ``[agents.<name>]`` profile or a backend
         name), else the default backend (T38 decision 4). Raises ValueError if it lacks the ``reviewer``
         capability."""
-        name = str(self.config.get("gate.reviewer_agent") or "").strip()
+        return self._reviewing_backend("gate.reviewer_agent", str(self.config.get("gate.reviewer_agent") or ""))
+
+    def critic_backend(self) -> AgentBackend:
+        """The backend that critiques a planner's proposal (T22): ``plan.critique_agent``, else the reviewer agent
+        (``gate.reviewer_agent``, else the default backend). It runs read-only, so it needs the ``reviewer``
+        capability like a reviewer does (T38 decision 4); raises ValueError without it."""
+        name = str(self.config.get("plan.critique_agent") or "").strip()
+        if not name:
+            return self._reviewing_backend("plan.critique_agent (via gate.reviewer_agent)",
+                                           str(self.config.get("gate.reviewer_agent") or ""))
+        return self._reviewing_backend("plan.critique_agent", name)
+
+    def _reviewing_backend(self, setting: str, name: str) -> AgentBackend:
+        name = name.strip()
         if not name or name == default_backend_name(self.config):
             backend = self.runner
         elif isinstance((self.config.get("agents") or {}).get(name), dict):
@@ -486,7 +508,7 @@ class Engine:
             backend = self._backends.get(name) or make_backend(name, self.config)
             self._backends[name] = backend
         if not backend.capabilities().reviewer:
-            raise ValueError(f"gate.reviewer_agent: agent '{name or default_backend_name(self.config)}' can't "
+            raise ValueError(f"{setting}: agent '{name or default_backend_name(self.config)}' can't "
                              "review (it lacks the reviewer capability); pick another agent")
         return backend
 
@@ -637,7 +659,7 @@ class Engine:
                   depends_on: list[str] | None = None, estimate: float = 1.0, priority: int = 0,
                   status: Status = Status.BLOCKED, scope: list[str] | None = None, model: str = "",
                   effort: str = "", agent: str = "", deadline: Any = "", acceptance: Any = None,
-                  produces: Any = None, consumes: Any = None) -> Task:
+                  produces: Any = None, consumes: Any = None, sizing: Any = None) -> Task:
         _check_model_fields({"effort": effort, "agent": agent}, self.config)
         self._check_effort(agent.strip(), effort.strip())
         deadline = specs.normalise_deadline(deadline)
@@ -645,7 +667,8 @@ class Engine:
                  body=body, depends_on=list(depends_on or []), estimate=estimate, priority=priority,
                  scope=scopes.normalise_patterns(scope), model=model.strip(), effort=effort.strip(),
                  agent=agent.strip(), deadline=deadline, acceptance=specs.normalise_acceptance(acceptance),
-                 produces=contracts.normalise_produces(produces), consumes=contracts.normalise_consumes(consumes))
+                 produces=contracts.normalise_produces(produces), consumes=contracts.normalise_consumes(consumes),
+                 sizing=normalise_sizing(sizing))
         contracts.validate_task(t.produces, t.acceptance)
         dag.validate([*self.store.tasks(), t])
         return self.store.insert_task(t)
@@ -663,20 +686,39 @@ class Engine:
     def create_task(self, plan_id: str, title: str, kind: Kind | str, body: str = "",
                     depends_on: list[str] | None = None, estimate: float = 1.0, priority: int = 0,
                     scope: list[str] | None = None, model: str = "", effort: str = "", agent: str = "",
-                    deadline: Any = "", acceptance: Any = None, produces: Any = None, consumes: Any = None) -> Task:
+                    deadline: Any = "", acceptance: Any = None, produces: Any = None, consumes: Any = None,
+                    sizing: Any = None) -> Task:
         if self.store.plan(plan_id) is None:
             raise ValueError(f"unknown plan {plan_id}")
         t = self._new_task(plan_id, title, kind, body, depends_on, estimate, priority, scope=scope, model=model,
                            effort=effort, agent=agent, deadline=deadline, acceptance=acceptance,
-                           produces=produces, consumes=consumes)
+                           produces=produces, consumes=consumes, sizing=sizing)
         self._commit_main([specs.write_task(self.repo, t)], f"workgang: add task {t.id} {title}")
         self.poke()
         return t
 
     def edit_task(self, task_id: str, **fields: Any) -> Task:
-        allowed = {k: v for k, v in fields.items()
-                   if k in ("title", "body", "depends_on", "estimate", "priority", "kind", "scope", "model",
-                            "effort", "agent", "deadline", "acceptance", "produces", "consumes")}
+        allowed = self._checked_edit(task_id, fields)
+        t = self.store.update_task(task_id, **allowed)
+        self._commit_main([specs.write_task(self.repo, t)], f"workgang: edit task {t.id}")
+        if "acceptance" in allowed and t.status == Status.MERGING:   # a waiting merge may be unblocked (T16)
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                self._track(loop.create_task(self.merger.checks_resolved(task_id)))
+        self.poke()
+        return t
+
+    EDIT_FIELDS = ("title", "body", "depends_on", "estimate", "priority", "kind", "scope", "model", "effort", "agent",
+                   "deadline", "acceptance", "produces", "consumes", "sizing")
+
+    def _checked_edit(self, task_id: str, fields: dict[str, Any],
+                      graph_edits: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+        """Validate and normalise an edit of a task's spec fields (unknown keys dropped) without applying it.
+        ``graph_edits``: other edits to check the task graph with, made at the same time (task id -> fields)."""
+        allowed = {k: v for k, v in fields.items() if k in self.EDIT_FIELDS}
         _check_model_fields(allowed, self.config)
         if str(allowed.get("effort") or "").strip() and (cur := self.store.task(task_id)) is not None:
             self._check_effort(str(allowed.get("agent", cur.agent) or "").strip(), str(allowed["effort"]).strip())
@@ -695,21 +737,23 @@ class Engine:
             raise KeyError(task_id)
         if "produces" in allowed or "acceptance" in allowed:
             contracts.validate_task(allowed.get("produces", t.produces), allowed.get("acceptance", t.acceptance))
+        if "kind" in allowed:
+            allowed["kind"] = Kind(str(allowed["kind"]))
+        if "estimate" in allowed:
+            allowed["estimate"] = float(allowed["estimate"])
+        if "priority" in allowed:
+            allowed["priority"] = int(allowed["priority"])
+        if "depends_on" in allowed:
+            allowed["depends_on"] = [str(d) for d in allowed["depends_on"] or []]
         if {"depends_on", "produces", "consumes"} & set(allowed):
+            others = {k: v for k, v in (graph_edits or {}).items() if k != task_id}
             graph = {k: allowed[k] for k in ("depends_on", "produces", "consumes") if k in allowed}
-            trial = [x if x.id != task_id else Task(**{**x.__dict__, **graph}) for x in self.store.tasks()]
+            keys = ("depends_on", "produces", "consumes")
+            trial = [Task(**{**x.__dict__, **graph}) if x.id == task_id else
+                     Task(**{**x.__dict__, **{k: v for k, v in others[x.id].items() if k in keys}}) if x.id in others
+                     else x for x in self.store.tasks()]
             dag.validate(trial)
-        t = self.store.update_task(task_id, **allowed)
-        self._commit_main([specs.write_task(self.repo, t)], f"workgang: edit task {t.id}")
-        if "acceptance" in allowed and t.status == Status.MERGING:   # a waiting merge may be unblocked (T16)
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                loop = None
-            if loop is not None:
-                self._track(loop.create_task(self.merger.checks_resolved(task_id)))
-        self.poke()
-        return t
+        return allowed
 
     async def publish_contract(self, task_id: str, paths: list[str] | None = None,
                                actor: str = "agent") -> dict[str, Any]:
@@ -860,6 +904,13 @@ class Engine:
                 names = ", ".join(str(i.payload.get("check_id", "")) for i in checks)
                 return sched_reason("needs_human", f"waiting for you to confirm human check(s): {names}",
                                     inbox=[i.id for i in checks], types=["check"])
+            op = self.store.open_merge_op(t.id)
+            if op is not None and op["state"] == str(merge.OpState.AWAITING_INTEGRATION):   # T19
+                if op["held"]:
+                    return sched_reason("needs_human", "waiting for your decision on a failed integration batch",
+                                        inbox=ids, types=["error"])
+                pos = self.integrator.position(t.id)
+                return sched_reason("merging", f"waiting for integration (position {pos})", position=pos)
             return sched_reason("merging", "in the merge gate")
         if t.status == Status.PR_OPEN:
             return sched_reason("pr_open", f"waiting for pull request #{t.pr_number} to merge", pr=t.pr_number)
@@ -1111,6 +1162,7 @@ class Engine:
         resume, self._resume = self._resume, []
         for item in resume:   # merges that recover() reconciled: carry them on before anything new starts
             self._track(asyncio.create_task(self.merger.resume(item), name=f"merge-resume-{item[1]}"))
+        self.integrator.kick()   # T19: tasks waiting for an integration candidate (also after a restart)
         try:
             await self.poll_prs()
         except Exception:
@@ -1287,7 +1339,8 @@ class Engine:
         return SessionSpec(task_id=task.id, cwd=cwd, message=message, role=role, model=model, effort=effort,
                            budget_usd=self.budget_for(task), write_scope=self.effective_scope(task),
                            scope_always=self.scope_always(), allow=self.allow_for(task),
-                           timeouts=Timeouts.from_config(self.config), task=task)
+                           timeouts=Timeouts.from_config(self.config), task=task,
+                           security=profiles.for_task(self.config, task).as_dict())
 
     def _host(self, task: Task, spec: SessionSpec) -> BridgeHost:
         """The engine side of a run (``Host``): Workgang's permission decision with the user's grants (T31), the
@@ -1515,10 +1568,16 @@ class Engine:
                 self.store.add_inbox(task_id, InboxType.QUESTION,
                                      {"questions": bridge.questions, "context": bridge.question_context})
         elif bridge.review:
-            self.store.set_status(task_id, Status.NEEDS_INPUT, actor="agent", reason="the agent requested a review")
             payload = {**bridge.review, "drafts": self._drafts_of(task_id)}
             if payload["drafts"]:
                 payload["lint"] = self.lint_drafts(task_id)
+                if self.critique_applies(t):
+                    payload["critique"] = await self._critique(t, payload["lint"])
+                    payload["lint"] = _with_critique(payload["lint"], payload["critique"])
+                    t = self.store.task(task_id)
+                    if t is None or t.taken_over or t.status != Status.RUNNING:
+                        return     # stopped or taken over while the critic read the proposal
+            self.store.set_status(task_id, Status.NEEDS_INPUT, actor="agent", reason="the agent requested a review")
             self.store.add_inbox(task_id, InboxType.REVIEW, payload)
         elif bridge.blocked:
             self.store.set_status(task_id, Status.NEEDS_INPUT, actor="agent", reason="the agent reported it is blocked")
@@ -1579,7 +1638,7 @@ class Engine:
                             estimate=float(p.get("estimate", 1.0) or 1.0),
                             scope=scopes.normalise_patterns(p.get("scope")),
                             model=str(p.get("model") or "").strip(),
-                            acceptance=_proposed_acceptance(p),
+                            acceptance=_proposed_acceptance(p), sizing=normalise_sizing(p),
                             effort=str(p.get("effort") or "").strip() if str(p.get("effort") or "").strip() in EFFORTS
                             else ""))
         dag.validate([*existing.values(), *new])
@@ -1597,24 +1656,130 @@ class Engine:
         self.store.emit("proposal", {"tasks": [t.id for t in new]}, task_id=planner.id)
         return new
 
+    # ==== plan critique (T22) ===================================================================
+    def critique_applies(self, planner: Task) -> bool:
+        return bool(self.config.get("plan.critique")) and planner.kind == Kind.PLAN
+
+    def critique_of(self, planner_id: str) -> dict[str, Any] | None:
+        """The last critique of a planner's proposal, or None (cleared when its drafts are approved or rejected)."""
+        got = self.store.get_setting(f"critique:{planner_id}", None)
+        return got if isinstance(got, dict) else None
+
+    async def _critique(self, planner: Task, lint: dict[str, Any]) -> dict[str, Any]:
+        """A fresh, read-only session with a critic's briefing reads a planner's drafts and lists objections.
+
+        Runs after the planner proposes and before the review reaches the inbox. Advisory only: it never edits,
+        approves or rejects the plan, and a critic that fails or can't run just leaves a note on the review.
+        Returns ``{"state": "done" | "skipped" | "failed", "objections", "verdict", "agent", "model", ...}``."""
+        task_id = planner.id
+        drafts = [d for d in (self.store.task(i) for i in self._drafts_of(task_id)) if d is not None]
+        agent = (str(self.config.get("plan.critique_agent") or "").strip()
+                 or str(self.config.get("gate.reviewer_agent") or "").strip() or default_backend_name(self.config))
+        out: dict[str, Any] = {"state": "skipped", "objections": "", "verdict": "", "agent": agent, "model": "",
+                               "drafts": [d.id for d in drafts], "at": time.time()}
+
+        def done(**kw: Any) -> dict[str, Any]:
+            out.update(kw)
+            self.store.set_setting(f"critique:{task_id}", out)
+            self.store.emit("critique", {"state": out["state"], "verdict": out["verdict"],
+                                         "objections": out["objections"][:4000], "reason": out.get("reason", ""),
+                                         "agent": agent, "model": out["model"]}, task_id=task_id)
+            return out
+
+        try:
+            backend = self.critic_backend()
+        except ValueError as e:
+            return done(reason=str(e))
+        caps = backend.capabilities()
+        budget = self.budget_for(planner)
+        if budget is not None and budget < 0.01:
+            return done(reason="no spending budget left for a critique session")
+        if self.mode == Mode.UNATTENDED and budget is not None and not caps.reports_cost:
+            return done(reason=f"agent '{agent}' reports no cost and a dollar cap is set; unattended mode doesn't "
+                               "start it (T38 decision 3)")
+        wt = self.git.worktree_path(task_id)
+        cwd = wt if wt.exists() else self.repo
+        prompt = ctxmod.critique_prompt(self.repo, self.store, planner, drafts, lint, self.config)
+        spec = self._spec(planner, cwd, prompt, role="reviewer")
+        model, effort = self.model_for(planner)
+        spec.model = (str(self.config.get("plan.critique_model") or "") or model) if caps.model_selection else ""
+        spec.effort = effort if effort in caps.efforts else ""
+        # read-only: the reviewer allowlist plus live grants for kind "reviewer", and never a file write
+        spec.allow = [*self.config.allow_list("reviewer"), *self.granted_patterns().get("reviewer", [])]
+        spec.write_scope, spec.scope_always = [], []
+
+        def check(tool: str, args: dict[str, Any]) -> tuple[bool, str]:
+            if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+                return False, "the plan critic is read-only"
+            return permissions.check(tool, args, spec.allow, cwd, [], [])
+
+        bridge = Bridge()
+        host = BridgeHost(bridge, cwd=cwd, role="reviewer", check=check)
+        out["model"] = spec.model
+        self.store.emit("critique", {"state": "start", "agent": agent, "model": spec.model,
+                                     "drafts": out["drafts"]}, task_id=task_id)
+        run_id = self.store.start_run(task_id, None, str(self.mode), "critic", spec.budget_usd, model=spec.model)
+        spec.run_id = run_id
+        me = asyncio.current_task()
+        if me is not None:
+            self.running[task_id] = me    # the critic occupies the planner's slot
+        session: Session | None = None
+        try:
+            session = await backend.start(spec, host)
+            terminal = await self._drive(task_id, session, spec, track_session=False)
+            result = to_result(terminal, session.usage(), None)
+        except asyncio.CancelledError:
+            self._record_end(task_id, spec, session, "interrupted", reason="stopped",
+                             by=self._stop_by.pop(task_id, "shutdown"))
+            self.store.end_run(run_id, result="cancelled")
+            raise
+        except Exception as e:
+            self._record_end(task_id, spec, session, "failed", code="crashed", message=f"{type(e).__name__}: {e}",
+                             retry_at=None)
+            self.store.end_run(run_id, result="crashed")
+            return done(state="failed", reason=f"critic crashed: {type(e).__name__}: {e}")
+        finally:
+            if self.running.get(task_id) is me:
+                self.running.pop(task_id, None)
+        verdict = bridge.review_verdict
+        self.store.end_run(run_id, cost_usd=result.cost_usd, turns=result.turns,
+                           result="critique" if verdict else "error")
+        self.store.add_spend(task_id, result.cost_usd)
+        if verdict is None:
+            return done(state="failed", cost_usd=result.cost_usd,
+                        reason="the critic ended without giving its objections" + (f": {result.error}" if result.error else ""))
+        objections = verdict["comments"] if verdict["verdict"] == "changes" else ""
+        return done(state="done", verdict="objections" if objections else "none", objections=objections,
+                    notes=verdict["comments"] if not objections else "", cost_usd=result.cost_usd)
+
     def lint_limits(self) -> planlint.Limits:
         return planlint.Limits.from_config(self.config.get)
 
-    def lint_drafts(self, planner_id: str, only: list[str] | None = None) -> dict[str, Any]:
-        """Plan lint (T21) on a planner's drafts (or the ``only`` subset of them), beside every other task."""
+    def lint_drafts(self, planner_id: str, only: list[str] | None = None,
+                    decisions: DraftDecisions | None = None) -> dict[str, Any]:
+        """Plan lint (T21) on a planner's drafts (or the ``only`` subset of them), beside every other task.
+        ``decisions`` (T23): lint the drafts as the review response would leave them: edits applied, rejected drafts
+        left out (but still known, as rejected tasks, so a dependency on one is flagged rather than unknown)."""
         drafts = set(self._drafts_of(planner_id) if only is None else only)
         tasks = self.store.tasks()
+        if decisions is not None:
+            drafts -= set(decisions.rejected)
+            tasks = [Task(**{**t.__dict__, **decisions.edits[t.id]}) if t.id in decisions.edits else
+                     Task(**{**t.__dict__, "status": Status.REJECTED}) if t.id in decisions.rejected else t
+                     for t in tasks]
         subjects = [t for t in tasks if t.id in drafts and t.status == Status.DRAFT]
         context = [t for t in tasks if t.id not in drafts and t.status != Status.DRAFT]
         found = planlint.lint(subjects, context, {p.id: p.scope for p in self.store.plans()}, self.lint_limits())
         return planlint.report(found)
 
-    def _plan_lint_gate(self, t: Task, response: dict[str, Any], actor: str) -> dict[str, Any] | None:
-        """Before a planner's review is approved: refuse while its drafts have lint errors, unless the response
-        carries ``override: true`` from a person. Returns the overridden report (to be logged), else None."""
+    def _plan_lint_gate(self, t: Task, response: dict[str, Any], actor: str,
+                        decisions: DraftDecisions | None = None) -> dict[str, Any] | None:
+        """Before a planner's review is approved: refuse while its drafts (as the response leaves them: edited,
+        some rejected) have lint errors, unless the response carries ``override: true`` from a person. Returns the
+        overridden report (to be logged), else None."""
         if t.kind != Kind.PLAN or str(response.get("verdict", "approve")) != "approve" or not self._drafts_of(t.id):
             return None
-        rep = self.lint_drafts(t.id)
+        rep = self.lint_drafts(t.id, decisions=decisions)
         if rep["ok"]:
             return None
         if not response.get("override"):
@@ -1634,8 +1799,10 @@ class Engine:
         return (f"Approved with a lint override ({len(errs)} error(s))" + (f": {reason}" if reason else "") +
                 f"\n{lines}")
 
-    def _activate_drafts(self, planner_id: str) -> list[Path]:
-        files = []
+    def _activate_drafts(self, planner_id: str) -> tuple[list[Path], list[str]]:
+        """Turn a planner's remaining drafts live. Returns the spec files to commit and the approved task ids."""
+        files: list[Path] = []
+        approved: list[str] = []
         plan_dir = None
         for tid in self._drafts_of(planner_id):
             t = self.store.task(tid)
@@ -1643,11 +1810,108 @@ class Engine:
                 t = self.store.set_status(tid, Status.BLOCKED, actor="user",
                                           reason=f"proposal from {planner_id} was approved")
                 files.append(specs.write_task(self.repo, t))
+                approved.append(tid)
                 plan_dir = specs.task_path(self.repo, t.plan_id, tid).parent
         if plan_dir:  # deleted drafts from earlier proposals
             files.append(plan_dir)
         self.store.set_setting(f"drafts:{planner_id}", [])
-        return files
+        return files, approved
+
+    # ==== per-draft decisions on a plan review (T23) ============================================
+    DRAFT_ACTIONS = ("accept", "edit", "reject")
+    DRAFT_EDIT_FIELDS = EDIT_FIELDS
+
+    def _draft_decisions(self, t: Task, response: dict[str, Any]) -> DraftDecisions | None:
+        """Read and validate the per-draft part of an approving plan review response, without changing anything.
+
+        ``response["drafts"]`` maps a draft's id to ``"accept"``, ``"reject"`` or an object ``{"action": "accept" |
+        "edit" | "reject", "reason": str, "fields": {...}}`` (``fields``, the edited spec fields, may also sit at the
+        top level of the object; ``action`` defaults to ``edit`` when there are fields). Drafts not listed are
+        accepted unchanged, so a plain approve still approves them all. Only for an ``approve`` verdict."""
+        raw = response.get("drafts")
+        if raw in (None, {}, []) or t.kind != Kind.PLAN or str(response.get("verdict", "approve")) != "approve":
+            return None
+        if isinstance(raw, list):   # [{"id": ..., "action": ...}, ...]
+            if not all(isinstance(x, dict) and x.get("id") for x in raw):
+                raise ValueError("each per-draft decision needs an 'id'")
+            raw = {str(x["id"]): x for x in raw}
+        if not isinstance(raw, dict):
+            raise ValueError("'drafts' maps a proposed task's id to accept, edit or reject")
+        drafts = self._drafts_of(t.id)
+        out = DraftDecisions()
+        edits_raw: dict[str, dict[str, Any]] = {}
+        for tid, d in raw.items():
+            tid = str(tid)
+            if tid not in drafts:
+                raise ValueError(f"{tid} is not one of {t.id}'s proposed tasks ({', '.join(drafts) or 'none'})")
+            if isinstance(d, str):
+                d = {"action": d}
+            if not isinstance(d, dict):
+                raise ValueError(f"{tid}: a decision is 'accept', 'reject' or an object with an action")
+            fields = dict(d.get("fields") or {})
+            fields.update({k: v for k, v in d.items() if k in self.DRAFT_EDIT_FIELDS})
+            action = str(d.get("action") or ("edit" if fields else "accept")).strip().lower()
+            if action not in self.DRAFT_ACTIONS:
+                raise ValueError(f"{tid}: unknown action {action!r} (one of {', '.join(self.DRAFT_ACTIONS)})")
+            if action == "reject":
+                out.rejected[tid] = str(d.get("reason") or d.get("text") or "").strip()[:500]
+            elif action == "edit" and fields:
+                unknown = sorted(str(k) for k in fields if k not in self.DRAFT_EDIT_FIELDS)
+                if unknown:
+                    raise ValueError(f"{tid}: cannot edit {', '.join(unknown)}")
+                edits_raw[tid] = fields
+        for tid, fields in edits_raw.items():
+            try:
+                checked = self._checked_edit(tid, fields, graph_edits=edits_raw)
+            except dag.CycleError as e:
+                raise ValueError(f"{tid}: the edit makes a dependency cycle: {e}") from e
+            except (ValueError, TypeError) as e:
+                raise ValueError(f"{tid}: {e}") from e
+            if checked.get("kind") == Kind.PLAN:
+                raise ValueError(f"{tid}: proposed tasks cannot be planning tasks")
+            out.edits[tid] = checked
+        return out
+
+    def _apply_draft_decisions(self, planner: Task, decisions: DraftDecisions) -> list[str]:
+        """Apply validated per-draft decisions: edit drafts in place, reject the others (status ``rejected``, no
+        longer drafts of the planner) and flag their dependants. Returns the flagged dependants."""
+        for tid, fields in decisions.edits.items():
+            if (d := self.store.task(tid)) and d.status == Status.DRAFT:
+                self.store.update_task(tid, actor="user", **fields)
+                self.store.emit("draft_edited", {"fields": sorted(fields)}, task_id=tid, actor="user",
+                                reason=f"edited in the review of {planner.id}")
+        flagged: list[str] = []
+        for tid, why in decisions.rejected.items():
+            if (d := self.store.task(tid)) and d.status == Status.DRAFT:
+                self.store.set_status(tid, Status.REJECTED, actor="user",
+                                      reason=f"the user rejected it in the review of {planner.id}"
+                                      + (f": {why}" if why else ""))
+            for dep in dag.dependants(self.store.tasks()).get(tid, []):
+                if dep not in decisions.rejected and dep not in flagged:
+                    flagged.append(dep)
+            self._flag_dependants(tid)
+        if decisions.rejected:
+            self.store.set_setting(f"drafts:{planner.id}",
+                                   [x for x in self._drafts_of(planner.id) if x not in decisions.rejected])
+        self.store.set_setting(f"draft_decisions:{planner.id}", {
+            "rejected": decisions.rejected, "edited": sorted(decisions.edits), "flagged": flagged})
+        return flagged
+
+    async def _plan_approved(self, planner_id: str, approved: list[str]) -> None:
+        """Record the approval of a planner's proposal (T23): the task ids that went live, the drafts rejected or
+        edited on the way, and the main commit holding the approved specs."""
+        dec = self.store.get_setting(f"draft_decisions:{planner_id}", None) or {}
+        if not approved and not dec.get("rejected"):
+            return
+        sha = self.git.run("rev-parse", "--verify", "--quiet", self.git.main, check=False).stdout.strip()
+        rejected = dict(dec.get("rejected") or {})
+        self.store.emit("plan_approved", {"approved": approved, "rejected": sorted(rejected),
+                                          "rejected_reasons": rejected, "edited": list(dec.get("edited") or []),
+                                          "flagged": list(dec.get("flagged") or []), "main_sha": sha},
+                        task_id=planner_id, actor="user", commit_sha=sha,
+                        reason=f"approved {len(approved)} proposed task(s)"
+                        + (f", rejected {len(rejected)}" if rejected else ""))
+        self.store.set_setting(f"draft_decisions:{planner_id}", None)
 
     def _reject_drafts(self, planner_id: str) -> None:
         for tid in self._drafts_of(planner_id):
@@ -1872,13 +2136,16 @@ class Engine:
                      "report_blocked"),
             "contract": ("The check of a contract you produce (its `check:` under produces:) failed on your "
                          "branch. Fix the contract file so the check passes"),
+            "integration": ("Workgang's integration checks (project-level checks on main plus your change, run after "
+                            "your own gate passed) failed; the details are below. Rebase onto the current main, fix "
+                            "the failures"),
             "acceptance": ("The task's required acceptance checks did not pass on the rebased candidate (a person's "
                            "verdict on a human check, or a command check's run by the gate). Fix what they report; "
                            "only the user can waive a check, so don't try to work around it"),
         }.get(stage, "The project checks failed after rebasing onto main. Fix the failures")
         label = {"review": "Reviewer's comments", "ci": "Failing checks",
                  "pr_review": "Feedback", "acceptance": "Acceptance checks",
-                 "contract": "Contract checks"}.get(stage, "Output (tail)")
+                 "contract": "Contract checks", "integration": "Integration checks"}.get(stage, "Output (tail)")
         msg = (f"Workgang's merge gate failed at stage '{stage}'. {how}, commit, then call complete_task again.\n\n"
                f"{label}:\n```\n{output[-6000:]}\n```")
         tier = self._maybe_escalate(t)
@@ -1890,8 +2157,10 @@ class Engine:
         t = self.store.task(task_id)
         assert t is not None
         files: list[Path] = []
+        approved: list[str] | None = None
         if t.kind == Kind.PLAN:
-            files += self._activate_drafts(task_id)
+            got, approved = self._activate_drafts(task_id)
+            files += got
         if notes := self.store.notes(task_id=task_id):
             shared = "\n".join(f"- [{n['kind']}] {n['text']}" for n in notes)
             if "Notes shared with other tasks:" not in t.outcome:
@@ -1903,6 +2172,8 @@ class Engine:
         assert t is not None
         files.append(specs.write_task(self.repo, t))
         await self._main_commit_async(files, f"workgang: {t.id} done — {t.title}", t.id)
+        if approved is not None:
+            await self._plan_approved(task_id, approved)
         faults.point("finish.after_spec_commit")
         if self.git.worktree_exists(task_id):
             if faults._armed:   # `git worktree remove` finished; the branch is not yet deleted
@@ -2033,6 +2304,10 @@ class Engine:
             await contracts.decide(self, t, item, response, actor)
             self.poke()
             return
+        if item.payload.get("kind") in integration.INBOX_KINDS:   # T19: red main, or a failed batch in "ask" mode
+            await self.integrator.respond(item, response, actor)
+            self.poke()
+            return
         if item.type == InboxType.ERROR and str(response.get("action", "")) == "waive":
             await self._waive_from_error(t, item, response, actor)
             self.poke()
@@ -2048,14 +2323,17 @@ class Engine:
             self.store.emit("user_answer", {"text": text, "live": True}, task_id=t.id)
             return
         plan = self._permission_plan(t, item, response, actor) if item.type == InboxType.PERMISSION else None
-        overridden = self._plan_lint_gate(t, response, actor) if item.type == InboxType.REVIEW else None
+        decisions = self._draft_decisions(t, response) if item.type == InboxType.REVIEW else None
+        if decisions is not None and (decisions.rejected or decisions.edits):
+            self._require_person(actor, "reject or edit proposed tasks")
+        overridden = self._plan_lint_gate(t, response, actor, decisions) if item.type == InboxType.REVIEW else None
         self.store.resolve_inbox(item_id, response)
         typ = item.type
         if typ == InboxType.QUESTION:
             await self._answer_questions(t, item.payload, response)
         elif typ == InboxType.REVIEW:
             override = self._log_lint_override(t, overridden, response) if overridden else ""
-            await self._review_verdict(t, item.payload, response, override)
+            await self._review_verdict(t, item.payload, response, override, decisions)
         elif typ == InboxType.PERMISSION:
             assert plan is not None
             self._permission_decision(t, item, plan)
@@ -2180,7 +2458,7 @@ class Engine:
                               reason="the user answered the agent's questions")
 
     async def _review_verdict(self, t: Task, payload: dict[str, Any], response: dict[str, Any],
-                              override: str = "") -> None:
+                              override: str = "", decisions: DraftDecisions | None = None) -> None:
         verdict = str(response.get("verdict", "approve"))
         comments = self.store.comments(t.id, open_only=True)
         general = str(response.get("text", "")).strip()
@@ -2194,6 +2472,14 @@ class Engine:
                 summary += f"\n\nReviewer notes:\n{notes}"
             if override:
                 summary += f"\n\n{override}"
+            if decisions is not None and (decisions.rejected or decisions.edits):
+                self._apply_draft_decisions(t, decisions)
+                if decisions.rejected:
+                    summary += "\n\nRejected proposed tasks: " + "; ".join(
+                        f"{tid} ({self._task_title(tid)})" + (f": {why}" if why else "")
+                        for tid, why in decisions.rejected.items())
+                if decisions.edits:
+                    summary += "\n\nEdited before approval: " + ", ".join(decisions.edits)
             await self._main_commit_async(
                 [ctxmod.append_decision(self.repo, t, f"Approved `{payload.get('path', '')}`. {summary}")],
                 f"workgang: {t.id} approved")
@@ -2357,6 +2643,8 @@ class Engine:
                                       reason="the user widened the write scope; retrying the merge")
                 await self._merge(task_id, "user")
         elif action == "reopen":
+            if not specs.task_path(self.repo, t.plan_id, task_id).exists():   # e.g. a draft rejected in its review
+                self._commit_main([specs.write_task(self.repo, t)], f"workgang: reopen task {task_id}", task_id)
             self.store.set_status(task_id, Status.READY, session_id=None, outcome="", fix_attempts=0, tier=0,
                                   pr_number=0, pr_url="", actor="user", reason="the user reopened the task")
         else:
@@ -2534,6 +2822,7 @@ class Engine:
                 "worktree": str(self.git.worktree_path(task_id)) if self.git.worktree_exists(task_id) else None,
                 "drafts": self._drafts_of(task_id),
                 "lint": self.lint_drafts(task_id) if self._drafts_of(task_id) else None,
+                "critique": self.critique_of(task_id) if self._drafts_of(task_id) else None,
                 "runs": self.store.runs(limit=100, task_id=task_id),
                 "commits": self.store.commits(limit=200, task_id=task_id),
                 "grants": [g.pattern for g in self.store.grants_for(t) if not g.once and g.scope == "task"],
@@ -2550,6 +2839,14 @@ class Engine:
             if p.is_file() and p.is_relative_to(root):
                 return p.read_text(encoding="utf-8", errors="replace")
         raise FileNotFoundError(path)
+
+
+@dataclass
+class DraftDecisions:
+    """Per-draft decisions in a plan review response (T23): rejected draft ids with their reasons, and validated
+    edits of spec fields. Drafts in neither are accepted as proposed."""
+    rejected: dict[str, str] = field(default_factory=dict)
+    edits: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def _item_words(item: Any) -> set[str]:
@@ -2583,7 +2880,7 @@ MAX_MAIN_MOVES = merge.MAX_MAIN_MOVES   # re-exported; lives in merge.py
 
 # Who a merge-gate failure is attributed to, by GateResult.stage
 _GATE_ACTORS = {"rebase": "git", "scope": "git", "merge": "git", "push": "git", "gate": "ci", "ci": "ci",
-                "review": "agent", "pr_review": "user", "acceptance": "ci"}
+                "review": "agent", "pr_review": "user", "acceptance": "ci", "integration": "ci"}
 
 
 def _scope_files(output: str) -> list[str]:
@@ -2592,6 +2889,21 @@ def _scope_files(output: str) -> list[str]:
 
 def dumps(o: Any) -> str:
     return json.dumps(o, default=str)
+
+
+def _with_critique(lint: dict[str, Any], critique: dict[str, Any]) -> dict[str, Any]:
+    """The lint report shown on a plan review, plus the critic's objections as advisory ``critique`` findings (one
+    per line), so every client that lists lint findings shows them too. Never errors: they don't block approval,
+    and the approval gate lints the drafts afresh."""
+    if critique.get("state") == "done":
+        lines = [ln.strip(" -*\t") for ln in str(critique.get("objections") or "").splitlines()]
+        msgs = [ln for ln in lines if ln]
+    else:
+        msgs = [f"Plan critique {critique.get('state')}: {critique.get('reason') or 'no reason given'}"]
+    found = [{"rule": "critique", "severity": "warning", "message": m[:2000], "task": "", "related": [],
+              "hint": "From the plan critic (advisory)", "source": "critique"} for m in msgs[:50]]
+    return {**lint, "warnings": int(lint.get("warnings", 0)) + len(found),
+            "findings": [*lint.get("findings", []), *found]}
 
 
 def _proposed_acceptance(p: dict[str, Any]) -> list[dict[str, Any]]:
