@@ -45,6 +45,10 @@ from .protocol import (PERMISSION_REQUIRED, TOOL_REQUESTED, USER_QUESTION, Capab
                        SessionSpec, StreamSession, Summary, unsupported)
 
 
+# steps that are safe to run twice; their place is saved only once they are done (see ``_work``)
+_REPEATABLE = {"write", "commit", "sh", "sleep", "context", "cost", "note", "wait_mail", "mail"}
+
+
 def _git(cwd: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False)
 
@@ -172,8 +176,13 @@ class FakeBackend(LegacyRunner):
         first = message.strip().splitlines()[0][:100] if message.strip() else ""
         s.progress("text", f"Fake runner, step {start + 1}. Got: \u201c{first}\u201d")
         for i in range(start, len(lines)):
-            self._set_cursor(cwd, t.id, i + 1)
             verb, _, rest = lines[i].partition(" ")
+            # A checkpoint step ends the run, and the next run goes on after it, so its place is saved first. Any
+            # other step is saved once it is done: a process killed part-way repeats it rather than skipping it.
+            if verb not in _REPEATABLE:
+                self._set_cursor(cwd, t.id, i + 1)
+            elif i > start:
+                self._set_cursor(cwd, t.id, i)
             self._take_mail(s, t)
             if verb == "write":
                 path, _, content = rest.partition(" ")
@@ -286,6 +295,7 @@ class FakeBackend(LegacyRunner):
                 p = cwd / rest
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text("\n---\n".join(self.mail.get(t.id, [])) + "\n", encoding="utf-8")
+        self._set_cursor(cwd, t.id, len(lines))
         _git(cwd, "add", "-A")
         _git(cwd, "commit", "-m", f"fake work for {t.id}")
         host.signal("complete", {"summary": f"Fake outcome of {t.id}"})
