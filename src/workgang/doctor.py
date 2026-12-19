@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import os
+import posixpath
 import shlex
 import shutil
 import subprocess
@@ -197,6 +198,12 @@ def phone_checks(cfg: Config, platform: str = sys.platform) -> list[Check]:
     return out
 
 
+def _os() -> str:
+    """The platform name, behind a function so tests can pretend without patching sys.platform (which would
+    also change how shutil.which looks for executables on Windows)."""
+    return sys.platform
+
+
 def run_checks(repo: Path, config: Config | None = None) -> list[Check]:
     repo = Path(repo).resolve()
     out: list[Check] = []
@@ -274,7 +281,7 @@ def run_checks(repo: Path, config: Config | None = None) -> list[Check]:
                   "" if exe else "Install that CLI and sign it in, or fix the profile's `command`."))
 
     out.extend(backend_checks(cfg))
-    if sys.platform == "darwin":
+    if _os() == "darwin":
         out.extend(macos_checks(cfg))
 
     cmds = [str(c) for c in (cfg.get("gate.commands") or [])]
@@ -429,12 +436,12 @@ def macos_checks(cfg: Config, *, which: Any = shutil.which, run: Any = None, mac
     for key, exe in names:
         if which(exe):
             continue
-        found = next((str(Path(d).expanduser() / exe) for d in MAC_BIN_DIRS
-                      if exists(str(Path(d).expanduser() / exe))), "")
+        # macOS paths: join with "/" whatever OS runs this (the tests run everywhere)
+        found = next((c for c in (posixpath.join(os.path.expanduser(d), exe) for d in MAC_BIN_DIRS) if exists(c)), "")
         if found:
             out.append(Check(f"PATH: {exe}", "warn", f"`{exe}` is at {found}, which isn't on this process's PATH "
                                                     "(started from a launcher or service?)",
-                             f"Set {key} to {found}, or add {Path(found).parent} to PATH for the app that starts "
+                             f"Set {key} to {found}, or add {posixpath.dirname(found)} to PATH for the app that starts "
                              "Workgang (for example in ~/.zprofile, then start it from a login shell)."))
 
     arch = machine if machine is not None else _platform.machine()

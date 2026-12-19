@@ -103,9 +103,9 @@ def test_doctor_runs_macos_checks_only_on_darwin(tmp_path, monkeypatch):
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     seen = []
     monkeypatch.setattr(doctor, "macos_checks", lambda conf: seen.append(1) or [])
-    monkeypatch.setattr(doctor.sys, "platform", "linux")
+    monkeypatch.setattr(doctor, "_os", lambda: "linux")
     doctor.run_checks(tmp_path)
     assert not seen
-    monkeypatch.setattr(doctor.sys, "platform", "darwin")
+    monkeypatch.setattr(doctor, "_os", lambda: "darwin")
     doctor.run_checks(tmp_path)
     assert seen
