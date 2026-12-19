@@ -87,3 +87,24 @@ def crash(e: Engine) -> None:
     for module, title, brief, code, test in INDEPENDENT[:2]:
         e.create_task(p.id, title, "build", brief + "\n\n" + _feature(module, code, test, 0),
                       scope=[f"inventory/{module}.py", f"tests/test_{module}.py"], acceptance=tests_check())
+
+
+@scenario("approval", "Demonstration 4: a task that needs human approval",
+          "A build task asks a question, then waits on a required human check before it may land. The end-to-end "
+          "test answers it, then passes, fails or waives the check as a person would.", max_tasks=3)
+def approval(e: Engine) -> None:
+    g = e.create_goal("Report low stock, signed off", "A feature a person must approve before it lands.",
+                      auto_plan=False)
+    p = e.create_plan(g.id, "Low-stock report with sign-off", "One task, one human check.", with_planner=False,
+                      scope=["inventory/**", "tests/**"])
+    e.create_task(p.id, "Add a low-stock report", "build",
+                  "Add `inventory/report.py` with `low_stock(store, below=5)` and a test. Ask which threshold the "
+                  "warehouse uses before writing it.\n\n"
+                  "fake: ask Which stock level counts as low: below 5 or below 10?\n"
+                  f"fake: write inventory/report.py {LOW_STOCK}\n"
+                  f"fake: write tests/test_report.py {LOW_STOCK_TEST}\n"
+                  "fake: commit Add a low-stock report",
+                  scope=["inventory/report.py", "tests/test_report.py"],
+                  acceptance=tests_check() + [{"id": "signoff", "kind": "human",
+                                               "description": "The warehouse lead agrees the low-stock threshold "
+                                                              "and the report's output."}])

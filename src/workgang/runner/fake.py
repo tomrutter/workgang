@@ -106,6 +106,36 @@ class FakeBackend(LegacyRunner):
         return None   # a plain shell in the worktree
 
     # ---- the scripts ----
+    # Where each task's script has got to. Kept in memory and in the worktree's own git directory (never committed,
+    # gone with the worktree), so a new Workgang process resumes a script where the last one stopped, as a real
+    # session would; the end-to-end demonstrations restart the process between steps (T87).
+    @staticmethod
+    def _cursor_file(cwd: Any) -> Path | None:
+        if not cwd:
+            return None
+        r = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=str(cwd), capture_output=True, text=True,
+                           check=False)
+        return Path(r.stdout.strip()) / "workgang-fake-cursor.json" if r.returncode == 0 and r.stdout.strip() else None
+
+    def _saved_cursor(self, cwd: Any, key: str) -> int:
+        f = self._cursor_file(cwd)
+        try:
+            return int(json.loads(f.read_text(encoding="utf-8")).get(key, 0)) if f and f.is_file() else 0
+        except (OSError, ValueError):
+            return 0
+
+    def _set_cursor(self, cwd: Any, key: str, value: int) -> None:
+        self._cursor[key] = value
+        f = self._cursor_file(cwd)
+        if f is None:
+            return
+        try:
+            data = json.loads(f.read_text(encoding="utf-8")) if f.is_file() else {}
+            data[key] = value
+            f.write_text(json.dumps(data), encoding="utf-8")
+        except (OSError, ValueError):
+            pass
+
     def _take_mail(self, s: StreamSession, t: Task) -> None:
         if s.mailbox:
             got = s.mailbox.drain()
@@ -136,11 +166,11 @@ class FakeBackend(LegacyRunner):
                  and not ln.strip()[5:].strip().startswith("reviewer")]
         if not lines:
             lines = [f"write fake/{t.id}.txt done by {t.id}", "commit"]
-        start = self._cursor.get(t.id, 0)
+        start = self._cursor.get(t.id, self._saved_cursor(cwd, t.id))
         first = message.strip().splitlines()[0][:100] if message.strip() else ""
         s.progress("text", f"Fake runner, step {start + 1}. Got: \u201c{first}\u201d")
         for i in range(start, len(lines)):
-            self._cursor[t.id] = i + 1
+            self._set_cursor(cwd, t.id, i + 1)
             verb, _, rest = lines[i].partition(" ")
             self._take_mail(s, t)
             if verb == "write":
@@ -203,7 +233,7 @@ class FakeBackend(LegacyRunner):
                     continue
                 if not decision.allowed:
                     s.emit(PERMISSION_REQUIRED, **decision.request)
-                    self._cursor[t.id] = i   # retry this step after the grant
+                    self._set_cursor(cwd, t.id, i)   # retry this step after the grant
                     return
                 if verb == "edit":
                     p = cwd / path
@@ -221,7 +251,7 @@ class FakeBackend(LegacyRunner):
                 s.fail("backend_error", rest or "fake failure")
                 return
             elif verb == "limit":
-                self._cursor[t.id] = i + 1
+                self._set_cursor(cwd, t.id, i + 1)
                 s.fail("rate_limited", "usage limit reached", retry_at=None)
                 return
             elif verb == "block":
