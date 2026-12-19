@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import re
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -53,6 +54,7 @@ REASON_RULES: dict[str, str] = {
     "budget_reached": "No budget left",        # the task's own spending budget is used up
     "paused": "Paused",                        # the scheduler is in paused mode
     "usage_limit": "Usage limit",              # waiting out a provider usage limit
+    "retry_wait": "Retrying soon",             # the connection dropped during its last session; retried after a pause
     "auth": "Sign-in problem",                 # the runner has no usable credentials / model
     "backend_unsupported": "Agent can't run",  # the task's agent lacks a capability this mode needs (T40)
     "not_on_main": "Checkout off main",        # the primary checkout is not on the main branch
@@ -151,6 +153,7 @@ class Engine:
         self.live_waits: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._on_main: dict[str, str] = {}            # consumed contract paths on main -> blob (last refresh, T26)
         self.sessions: dict[str, Session] = {}        # running backend sessions, by task id
+        self._reclaim: dict[str, str] = {}             # task id -> storage error that lost its run's end (T10)
         self._backends: dict[str, AgentBackend] = {}  # per [agents.<name>] profile
         self._stop_by: dict[str, str] = {}            # why a run is being stopped: user | takeover
         if self.config.get("gate.reviewer") or self.config.get("gate.reviewer_agent"):
@@ -723,7 +726,18 @@ class Engine:
         t = self._new_task(plan_id, title, kind, body, depends_on, estimate, priority, scope=scope, model=model,
                            effort=effort, agent=agent, deadline=deadline, acceptance=acceptance,
                            produces=produces, consumes=consumes, sizing=sizing)
-        self._commit_main([specs.write_task(self.repo, t)], f"workgang: add task {t.id} {title}")
+        try:
+            path = specs.write_task(self.repo, t)
+        except OSError as e:
+            # disk full, read-only, permissions: no task without its spec file (the next sync would drop it, or a
+            # half-written file would be read back): take the row out again and say why (T10)
+            self.store.db.execute("DELETE FROM tasks WHERE id=?", (t.id,))
+            specs.task_path(self.repo, plan_id, t.id).unlink(missing_ok=True)
+            self.store.emit("warning", {"text": f"could not add task '{title}': writing its spec file failed: {e}",
+                                        "code": "spec_write_failed"})
+            raise OSError(e.errno, f"could not write the spec file for {t.id} ({e.strerror or e}); nothing was "
+                                   "added") from e
+        self._commit_main([path], f"workgang: add task {t.id} {title}")
         self.poke()
         return t
 
@@ -869,6 +883,10 @@ class Engine:
             return sched_reason("paused", "scheduling is paused")
         if problem := self.auth_problem():
             return sched_reason("auth", problem)
+        failed = self.store.get_setting("auth_failed", None)
+        if isinstance(failed, dict):   # T10: a session's sign-in was refused; the user renews it, then answers the inbox
+            return sched_reason("auth", f"the agent's sign-in failed ({str(failed.get('message', ''))[:200]}); renew "
+                                "it, then answer the inbox item", task=failed.get("task", ""))
         if time.time() < self.paused_until:
             return sched_reason("usage_limit", "usage limit: waiting until "
                                 f"{time.strftime('%H:%M', time.localtime(self.paused_until))}", until=self.paused_until)
@@ -1001,6 +1019,9 @@ class Engine:
                 return sched_reason(
                     "cap_reached", f"{mode} task cap reached ({len(counted)} of {max_tasks} tasks)",
                     cap="mode_tasks", limit=max_tasks, mode=str(mode), queue_position=pos)
+            if (at := self.retry_wait(t)) is not None:
+                return sched_reason("retry_wait", "the connection dropped during its last session; retrying at "
+                                    f"{time.strftime('%H:%M:%S', time.localtime(at))}", until=at, queue_position=pos)
             budget = self.budget_for(t)
             if budget is not None and budget < 0.01:
                 return sched_reason("budget_reached", "no spending budget left for its next session",
@@ -1190,6 +1211,10 @@ class Engine:
 
     async def tick(self) -> list[str]:
         self.refresh()
+        if self._reclaim:
+            self._reclaim_runs()
+        if self.store.get_setting("specs_unwritten", []):
+            await self._write_pending_specs()
         resume, self._resume = self._resume, []
         for item in resume:   # merges that recover() reconciled: carry them on before anything new starts
             self._track(asyncio.create_task(self.merger.resume(item), name=f"merge-resume-{item[1]}"))
@@ -1275,8 +1300,22 @@ class Engine:
             self.store.set_setting(f"mail:{t.id}", [])
             pending = "\n\n".join([*([pending] if pending else []), *queued])
         reason = self.handoff_reason(t)
+        for it in self.store.inbox(task_id=t.id):   # T10: a usage limit's note is answered by the task starting again
+            if it.payload.get("kind") in ("rate_limit", "auth"):
+                self.store.resolve_inbox(it.id, {"closed": "the task started again"})
         self.store.set_status(t.id, Status.RUNNING, pending_message="", error="", actor="scheduler",
                               reason="started a session" + (f" (handoff: {reason})" if reason else ""))
+        try:
+            await self._launch(t, pending, reason)
+        except sqlite3.Error as e:
+            # the database refused a write between "running" and the session's start: don't leave the task marked
+            # running with nothing behind it; tick puts it back once the database takes writes (T10)
+            if t.id not in self.running:
+                self._reclaim[t.id] = f"{type(e).__name__}: {e}"
+            raise
+
+    async def _launch(self, t: Task, pending: str, reason: str | None) -> None:
+        """The rest of ``start``, once the task is marked running: worktree, contracts, then the session task."""
         try:
             backend = self.backend_for(t)
             cwd, lost = await asyncio.to_thread(self._worktree_for, t)
@@ -1284,6 +1323,8 @@ class Engine:
                 pending = "\n\n".join([lost, *([pending] if pending else [])])
             if t.consumes:   # T26: record which version of each consumed contract this run builds on
                 await asyncio.to_thread(contracts.pin, self, t)
+        except sqlite3.Error:
+            raise
         except Exception as e:
             self._fail(t.id, f"could not start: {e}" if isinstance(e, ValueError) else f"could not create worktree: {e}",
                        actor="system" if isinstance(e, ValueError) else "git")
@@ -1292,8 +1333,8 @@ class Engine:
         can_resume = caps.resume
         self._warn_unknown_cost(t, caps)
         if reason and can_resume:
-            self.running[t.id] = self._track(asyncio.create_task(self._handoff_then_run(t.id, cwd, pending, reason),
-                                                                 name=f"handoff-{t.id}"))
+            self.running[t.id] = self._track(asyncio.create_task(
+                self._guarded(t.id, self._handoff_then_run(t.id, cwd, pending, reason)), name=f"handoff-{t.id}"))
             return
         resumes = bool(t.session_id) and can_resume
         if pending and not resumes:   # nothing to resume: a full briefing, then what happened
@@ -1303,8 +1344,50 @@ class Engine:
         model, effort = self.model_for(t)
         self.store.emit("run_start", {"message": message[:4000], "resume": resumes, "model": model,
                                       "effort": effort, "agent": t.agent}, task_id=t.id)
-        self.running[t.id] = self._track(asyncio.create_task(self._run(t.id, cwd, message, pending=pending),
-                                                             name=f"run-{t.id}"))
+        self.running[t.id] = self._track(asyncio.create_task(
+            self._guarded(t.id, self._run(t.id, cwd, message, pending=pending)), name=f"run-{t.id}"))
+
+    async def _guarded(self, task_id: str, coro: Any) -> None:
+        """Run a task's session coroutine. A storage failure (the database busy past its retries, locked, or full; a
+        failed write) while recording the run must not leave the task marked running with nothing behind it until
+        the next restart: the task is remembered and ``tick`` puts it back to ready once the database takes writes
+        again (``_reclaim_runs``; T10)."""
+        try:
+            await coro
+        except (sqlite3.Error, OSError) as e:
+            log.exception("recording the run of %s failed", task_id)
+            self.running.pop(task_id, None)
+            self.sessions.pop(task_id, None)
+            self._reclaim[task_id] = f"{type(e).__name__}: {e}"
+            self.warnings.append(f"could not record the end of {task_id}'s session ({e}); it is retried when the "
+                                 "database takes writes again")
+
+    def _reclaim_runs(self) -> None:
+        """Put back to ready the tasks whose run ended while their result couldn't be recorded (``_guarded``): their
+        open runs are closed, the history says what happened, and the session resumes with a note. Tasks the database
+        still refuses stay for the next tick."""
+        for task_id, error in list(self._reclaim.items()):
+            try:
+                t = self.store.task(task_id)
+                if t is None or t.status != Status.RUNNING or task_id in self.running:
+                    self._reclaim.pop(task_id, None)
+                    continue
+                with self.store.transaction():
+                    for r in self.store.runs(task_id=task_id):
+                        if r["ended_at"] is None:
+                            self.store.end_run(r["id"], result="storage_error")
+                    self.store.emit("reconcile", {"code": "storage_error", "error": error[:2000]}, task_id=task_id,
+                                    actor="system", reason=f"could not record the end of the session: {error}")
+                    msg = ("Workgang could not record the end of your last run (a storage error: "
+                           f"{error[:300]}). Check the worktree state and continue the task; if it was finished, "
+                           "call complete_task again.")
+                    self.store.set_status(task_id, Status.READY, pending_message=msg if t.session_id else "",
+                                          actor="system", code="storage_error",
+                                          reason="the end of the session could not be recorded (storage error)")
+                self._reclaim.pop(task_id, None)
+            except (sqlite3.Error, OSError):
+                log.warning("database still refuses writes; %s stays marked running for now", task_id)
+                return
 
     def _worktree_for(self, t: Task) -> tuple[Path, str]:
         """The task's worktree, created if need be. A task that has run before (a session, or its branch) whose
@@ -1592,7 +1675,10 @@ class Engine:
             self.running.pop(task_id, None)
             self._stash_mail(task_id, session)
             raise
+        except sqlite3.Error:
+            raise           # recording the session's events failed: _guarded puts the task back (T10)
         except Exception as e:
+            # (an exception the session classifies, such as a dropped connection, arrives as its failed event)
             self._record_end(task_id, spec, session, "failed", code="crashed", message=f"{type(e).__name__}: {e}",
                              retry_at=None)
             if resumes and _stale_session(str(e)):
@@ -1604,7 +1690,7 @@ class Engine:
             self._stash_mail(task_id, session)
             self._fail(task_id, f"runner crashed: {type(e).__name__}: {e}", actor="backend")
             return False
-        if resumes and terminal.event == "failed" and _stale_session(str(terminal.payload.get("message") or "")):
+        if resumes and terminal.event == "failed" and _session_lost(terminal.payload):
             self.store.end_run(run_id, result="session_lost")
             self._stash_mail(task_id, session)
             return True
@@ -1620,6 +1706,8 @@ class Engine:
             self.store.update_task(task_id, context_tokens=result.context_tokens)
         try:
             await self._handle_result(task_id, bridge, result)
+        except sqlite3.Error:
+            raise           # the database refused a write: _guarded puts the task back once it takes writes again
         except Exception as e:
             log.exception("handling result failed")
             self._fail(task_id, f"internal error handling result: {e}", actor="system")
@@ -1640,13 +1728,16 @@ class Engine:
                        extra={"kind": "budget", "cost_usd": result.cost_usd}, actor="backend")
             return
         if result.rate_limited_until is not None and not bridge.signalled:
-            until = result.rate_limited_until or (time.time() + 60 * float(self.config.get("limits.usage_limit_backoff_min", 30)))
-            self.store.set_setting("paused_until", until)
-            self.store.set_status(task_id, Status.READY, pending_message="Continue where you left off.",
-                                  error=result.error, actor="backend", code="rate_limit",
-                                  reason="the backend hit a usage limit; paused until it resets")
-            self.store.emit("rate_limit", {"until": until, "error": result.error}, task_id=task_id)
+            self._park_rate_limited(task_id, result)
             return
+        if result.code == "auth" and not bridge.signalled:
+            self._park_auth(task_id, result)
+            return
+        if result.code == "network" and not bridge.signalled:
+            self._retry_network(task_id, result)
+            return
+        if self.store.get_setting(f"session_retry:{task_id}", None) is not None:
+            self.store.set_setting(f"session_retry:{task_id}", None)   # the connection held this time
         if bridge.permission:
             self.store.set_status(task_id, Status.NEEDS_INPUT, actor="agent", reason="the agent asked for a permission")
             self.store.add_inbox(task_id, InboxType.PERMISSION, bridge.permission)
@@ -1680,6 +1771,95 @@ class Engine:
         else:
             self._fail(task_id, "session ended without calling complete_task / ask_user / request_review",
                        actor="agent")
+
+    # ---- failures that say nothing about the work: usage limits, sign-in, the network (T10) ----
+    def _park_rate_limited(self, task_id: str, result: Any) -> None:
+        """A usage or rate limit: no session starts until it resets (``paused_until``), the task waits as ready with
+        its session kept, and the inbox says when work resumes. No fix attempt is used; the item closes by itself
+        when the task starts again, and answering it ("retry") lifts the pause at once."""
+        now = time.time()
+        told = result.rate_limited_until or 0.0
+        until = told if told > now else now + 60 * float(self.config.get("limits.usage_limit_backoff_min", 30))
+        self.store.set_setting("paused_until", max(until, self.paused_until))
+        at = time.strftime("%H:%M", time.localtime(until))
+        with self.store.transaction():
+            self.store.set_status(task_id, Status.READY, pending_message="Continue where you left off.",
+                                  error=result.error, actor="backend", code="rate_limit",
+                                  reason=f"the backend hit a usage limit; paused until {at}")
+            self.store.emit("rate_limit", {"until": until, "error": result.error, "told": bool(told)},
+                            task_id=task_id)
+            self._replace_parked_item(task_id, "rate_limit", {
+                "reason": (f"The agent hit a usage or rate limit. No session starts until {at} (retry after "
+                           f"{max(0, round(until - now))} s{'' if told else ', an estimate: the agent did not say'}); "
+                           f"then {task_id} carries on where it stopped. Nothing needs doing; answer 'retry' to try "
+                           "sooner."),
+                "error": result.error[:2000], "retry_at": until, "retry_after_s": max(0.0, round(until - now, 1))})
+
+    def _park_auth(self, task_id: str, result: Any) -> None:
+        """The agent's sign-in expired or was refused: the task waits for the user (needs_input) with its session
+        kept, no other session starts (scheduling reason ``auth``), and one inbox item says what to fix. Answering
+        it ("retry") resumes every task parked on the sign-in. No fix attempt is used."""
+        msg = result.error or "authentication failed"
+        with self.store.transaction():
+            self.store.set_setting("auth_failed", {"message": msg[:2000], "task": task_id, "at": time.time()})
+            self.store.set_status(task_id, Status.NEEDS_INPUT, error=msg[:20_000], actor="backend", code="auth",
+                                  reason="the agent's sign-in failed; waiting for you to renew it")
+            self.store.emit("auth_failed", {"error": msg[:2000]}, task_id=task_id, actor="backend")
+            self._replace_parked_item(task_id, "auth", {
+                "reason": (f"The agent's sign-in failed: {msg[:500]}\n\nRenew it (for Claude Code: `claude /login`, "
+                           "or set a valid ANTHROPIC_API_KEY), then answer 'retry'. No sessions start until then; "
+                           f"{task_id} resumes where it stopped."), "error": msg[:2000]})
+
+    def _retry_network(self, task_id: str, result: Any) -> None:
+        """The connection dropped during the session: retried after ``limits.session_retry_s`` (30 s, 2 min, 10 min;
+        T2 decision 6) with the session kept and no fix attempt used, then error plus an inbox item."""
+        delays = [float(x) for x in (self.config.get("limits.session_retry_s") or (30, 120, 600))]
+        key = f"session_retry:{task_id}"
+        n = int((self.store.get_setting(key, None) or {}).get("count", 0))
+        if n >= len(delays):
+            self.store.set_setting(key, None)
+            self._fail(task_id, f"the connection to the agent dropped {n + 1} times in a row; last error: "
+                                f"{result.error}", extra={"kind": "network", "attempts": n + 1}, actor="backend")
+            return
+        at = time.time() + delays[n]
+        with self.store.transaction():
+            self.store.set_setting(key, {"count": n + 1, "retry_at": at, "error": result.error[:500]})
+            self.store.set_status(task_id, Status.READY, pending_message="Continue where you left off.",
+                                  error=result.error[:20_000], actor="backend", code="network",
+                                  reason=f"the connection dropped during the session; retry {n + 1} of {len(delays)} "
+                                         f"in {delays[n]:g} s without using a fix attempt")
+            self.store.emit("session_retry", {"code": "network", "attempt": n + 1, "of": len(delays),
+                                              "retry_at": at, "error": result.error[:2000]}, task_id=task_id)
+
+    def _replace_parked_item(self, task_id: str, kind: str, payload: dict[str, Any]) -> None:
+        for it in self.store.inbox(task_id=task_id):
+            if it.payload.get("kind") == kind:
+                self.store.resolve_inbox(it.id, {"closed": "superseded"})
+        self.store.add_inbox(task_id, InboxType.ERROR, {"kind": kind, **payload})
+
+    def retry_wait(self, t: Task) -> float | None:
+        """When a task waiting out a network retry may start again (None: it isn't waiting)."""
+        got = self.store.get_setting(f"session_retry:{t.id}", None)
+        at = float(got.get("retry_at") or 0) if isinstance(got, dict) else 0.0
+        return at if at > time.time() else None
+
+    async def _resume_parked(self, item: Any, response: dict[str, Any]) -> None:
+        """The user answered a usage-limit or sign-in item: lift the pause or the sign-in block and carry on."""
+        kind = item.payload.get("kind")
+        self.store.resolve_inbox(item.id, response)
+        if kind == "rate_limit":
+            self.store.set_setting("paused_until", 0.0)
+            self.store.emit("rate_limit", {"until": 0, "cleared_by": "user"}, task_id=item.task_id, actor="user")
+            return
+        self.store.set_setting("auth_failed", None)
+        others = [it for it in self.store.inbox() if it.payload.get("kind") == "auth"]
+        for it in others:
+            self.store.resolve_inbox(it.id, {"closed": "sign-in renewed"})
+        for it in [item, *others]:
+            t = self.store.task(it.task_id)
+            if t is not None and t.status == Status.NEEDS_INPUT and not self.store.inbox(task_id=t.id):
+                self.store.set_status(t.id, Status.READY, pending_message="Continue where you left off.", error="",
+                                      actor="user", code="auth", reason="the user renewed the agent's sign-in")
 
     def _fail(self, task_id: str, error: str, extra: dict[str, Any] | None = None, actor: str = "system") -> None:
         t = self.store.task(task_id)
@@ -2124,12 +2304,22 @@ class Engine:
             if not t.pr_number or t.status not in (Status.PR_OPEN, Status.ERROR) or t.id in self.running \
                     or t.id in self.merger.resuming:
                 continue
+            key = f"pr_poll_failed:{t.id}"
             try:
                 st = await asyncio.to_thread(self._gh().status, t.pr_number)
             except (GitHubError, OSError, ValueError) as e:
-                self.store.emit("warning", {"text": f"could not check PR #{t.pr_number}: {e}"}, task_id=t.id,
-                                persist=False)
+                # GitHub unreachable (or gh failing): tried again at the next poll. The first failure of a run of
+                # them goes into the history; the rest only to live views (T10)
+                first = not self.store.get_setting(key, False)
+                if first:
+                    self.store.set_setting(key, True)
+                self.store.emit("warning", {"text": f"could not check PR #{t.pr_number}: {e}", "code": "gh_failed",
+                                            "transient": merge.is_transient(e)}, task_id=t.id, persist=first)
                 continue
+            if self.store.get_setting(key, False):
+                self.store.set_setting(key, False)
+                self.store.emit("warning", {"text": f"PR #{t.pr_number} can be checked again", "code": "gh_recovered"},
+                                task_id=t.id)
             await self._react_to_pr(t, st)
 
     async def poll_pr(self, number: int) -> str | None:
@@ -2263,7 +2453,10 @@ class Engine:
         faults.point("finish.after_status_done")
         t = self.store.task(task_id)
         assert t is not None
-        files.append(specs.write_task(self.repo, t))
+        try:
+            files.append(specs.write_task(self.repo, t))
+        except OSError as e:   # disk full: the task is done; its spec (outcome) is written on a later tick (T10)
+            self._spec_unwritten(task_id, e)
         await self._main_commit_async(files, f"workgang: {t.id} done — {t.title}", t.id)
         if approved is not None:
             await self._plan_approved(task_id, approved)
@@ -2279,6 +2472,38 @@ class Engine:
         for g in self.store.grants(active_only=True, scope="task", scope_ref=task_id):
             self.store.revoke_grant(g.id, by="Workgang", actor="system", reason=f"{task_id} finished")
         self.poke()
+
+    def _spec_unwritten(self, task_id: str, error: BaseException) -> None:
+        """Remember a task whose spec file couldn't be written; ``tick`` retries it (``_write_pending_specs``)."""
+        pending = list(self.store.get_setting("specs_unwritten", []))
+        if task_id not in pending:
+            self.store.set_setting("specs_unwritten", [*pending, task_id])
+        self.store.emit("warning", {"text": f"could not write the spec file of {task_id}: {error}",
+                                    "code": "spec_write_failed"}, task_id=task_id)
+
+    async def _write_pending_specs(self) -> None:
+        """Write and commit the spec files a full disk (or another write error) held back, once it allows."""
+        pending = list(self.store.get_setting("specs_unwritten", []))
+        done: list[str] = []
+        files: list[Path] = []
+        for tid in pending:
+            t = self.store.task(tid)
+            if t is None:
+                done.append(tid)
+                continue
+            try:
+                files.append(specs.write_task(self.repo, t))
+            except OSError:
+                break           # still failing: try again on the next tick
+            done.append(tid)
+        if files:
+            await self._main_commit_async(files, "workgang: spec files written after a write error")
+        if done:
+            self.store.set_setting("specs_unwritten", [x for x in pending if x not in done])
+            for tid in done:
+                if self.store.task(tid) is not None:
+                    self.store.emit("reconcile", {"code": "spec_written"}, task_id=tid, actor="system",
+                                    reason="spec file written after an earlier write error")
 
     # ==== commits on main ======================================================================
     def _record_commits(self, base: str, head: str, task_id: str | None, kind: str) -> None:
@@ -2405,6 +2630,13 @@ class Engine:
             await self.integrator.respond(item, response, actor)
             self.poke()
             return
+        if item.type == InboxType.ERROR and item.payload.get("kind") in ("rate_limit", "auth") and \
+                str(response.get("action", "retry")) == "retry":
+            await self._resume_parked(item, response)
+            self.poke()
+            return
+        if item.type == InboxType.ERROR and item.payload.get("kind") == "auth":
+            self.store.set_setting("auth_failed", None)   # rejected or cancelled: don't hold every other task
         if item.type == InboxType.ERROR and str(response.get("action", "")) == "waive":
             await self._waive_from_error(t, item, response, actor)
             self.poke()
@@ -2986,6 +3218,12 @@ def _stale_session(message: str) -> bool:
     return any(w in low for w in STALE_SESSION_WORDS)
 
 
+def _session_lost(failure: dict[str, Any]) -> bool:
+    """A resumed run's failure says the agent doesn't know the session: the structured ``session_not_found`` code
+    (T10), or, from a backend that doesn't classify, the words agents use for it."""
+    return failure.get("code") == "session_not_found" or _stale_session(str(failure.get("message") or ""))
+
+
 def _run_label(bridge: Bridge, result: Any) -> str:
     if result.budget_exceeded and not bridge.signalled:
         return "budget"
@@ -3001,6 +3239,8 @@ def _run_label(bridge: Bridge, result: Any) -> str:
         return "completed"
     if result.rate_limited_until is not None:
         return "rate_limited"
+    if result.code in ("auth", "network"):
+        return result.code
     return "error" if result.is_error else "no_signal"
 
 

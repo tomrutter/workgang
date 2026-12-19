@@ -307,7 +307,15 @@ def test_task_detail_and_board_show_acceptance_evidence_and_waivers(engine):
         looks = {x["id"]: x for x in r.json()["report"]["checks"]}["looks"]
         assert looks["state"] == "waived" and looks["waiver"]["by"] == "Tom"
         assert looks["waiver"]["reason"] == "eyeballed it" and looks["waiver"]["at"]
-        assert c.get("/api/state").json()["tasks"][0]["acceptance_summary"]["state"] == "passed"
+        # the waiver resumes the merge in the background: wait for it to land before reading the badge
+        import time
+        deadline = time.monotonic() + 30
+        while True:
+            row = {x["id"]: x for x in c.get("/api/state").json()["tasks"]}[t.id]   # order is not guaranteed
+            if row["status"] not in ("merging", "validating") or time.monotonic() > deadline:
+                break
+            time.sleep(0.1)
+        assert row["status"] == "done" and row["acceptance_summary"]["state"] == "passed"
 
 
 def test_a_new_commit_makes_command_evidence_stale(engine):

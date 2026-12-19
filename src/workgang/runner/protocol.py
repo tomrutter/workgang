@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import re
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -41,7 +42,12 @@ EVENTS = (STARTED, PROGRESS, TOOL_REQUESTED, PERMISSION_REQUIRED, USER_QUESTION,
 TERMINAL = frozenset({COMPLETED, FAILED, INTERRUPTED})
 PROGRESS_KINDS = ("text", "thinking", "output", "tool_result", "message_delivered", "nudge", "rate_limit_warning")
 FAILURE_CODES = ("rate_limited", "budget_exceeded", "auth", "stalled", "timeout", "crashed", "no_signal",
-                 "backend_error")
+                 "backend_error", "network", "session_not_found")
+# Failures that say nothing about the task's work (T10): the engine parks or retries them without using a fix attempt.
+# ``auth``: the agent's sign-in expired or was refused; ``rate_limited``: a usage or rate limit (``retry_at`` when it
+# resets); ``network``: the connection to the model dropped; ``session_not_found``: a resume of a session the agent has
+# no transcript for (the engine starts a fresh one, T9).
+ENVIRONMENT_FAILURES = frozenset({"auth", "rate_limited", "network", "session_not_found"})
 SIGNALS = ("complete", "review", "blocked", "question", "permission", "verdict", "none")
 TOOL_CATEGORIES = ("read", "write", "exec", "web", "mcp", "workgang", "other")
 INTERRUPTED_BY = ("user", "takeover", "watchdog", "shutdown")
@@ -190,6 +196,63 @@ class Capabilities:
 
 class BackendError(RuntimeError):
     pass
+
+
+# ---- classifying failures (T10) -----------------------------------------------------------------------
+# What agents and their APIs say, matched case-insensitively. Backends call ``classify_failure`` on an error's text
+# (with the HTTP status when they have one) so that the engine gets a structured code, not a message to guess from.
+_FAILURE_WORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("session_not_found", ("no conversation found", "session not found", "unknown session", "no such session",
+                           "invalid session id")),
+    ("auth", ("authentication_error", "authentication failed", "invalid api key", "invalid x-api-key",
+              "oauth token has expired", "token has expired", "token expired", "please run /login", "not logged in",
+              "login required", "unauthorized", "invalid bearer token", "credentials have expired",
+              "permission_error: invalid")),
+    ("rate_limited", ("usage limit", "rate limit", "rate_limit", "overloaded", "limit reached", "too many requests",
+                      "quota exceeded")),
+    ("network", ("connection error", "connection reset", "connection refused", "connection aborted",
+                 "connection closed", "connection timed out", "network is unreachable", "could not resolve host",
+                 "name or service not known", "getaddrinfo", "no such host", "temporary failure in name resolution",
+                 "econnreset", "econnrefused", "etimedout", "enotfound", "eai_again", "socket hang up",
+                 "fetch failed", "apiconnectionerror", "remote end closed", "broken pipe", "tls handshake timeout")),
+)
+_STATUS_CODES = {401: "auth", 403: "auth", 429: "rate_limited", 529: "rate_limited"}
+_RETRY_AFTER = re.compile(r"retry[- ]after[\"':= ]+(\d+(?:\.\d+)?)|try again in (\d+(?:\.\d+)?) ?(s|sec|second|"
+                          r"m|min|minute|h|hour)", re.IGNORECASE)
+
+
+def classify_failure(message: str, status: int | None = None) -> str | None:
+    """The ``FAILURE_CODES`` entry an error's text (and HTTP status) points to: ``auth``, ``rate_limited``,
+    ``network`` or ``session_not_found``; None when it is none of these (an ordinary failure of the run)."""
+    if status in _STATUS_CODES:
+        return _STATUS_CODES[int(status)]
+    low = (message or "").lower()
+    for code, words in _FAILURE_WORDS:
+        if any(w in low for w in words):
+            return code
+    return None
+
+
+def classify_exception(exc: BaseException) -> str | None:
+    """``classify_failure`` for an exception a backend (or its transport) raised: connection errors are ``network``
+    whatever they say."""
+    code = classify_failure(f"{type(exc).__name__}: {exc}")
+    if isinstance(exc, (ConnectionError, TimeoutError)) and code not in ("auth", "rate_limited"):
+        return "network"
+    return code
+
+
+def retry_after(message: str, now: float | None = None) -> float | None:
+    """When a rate limit resets, from a ``retry-after: 30`` header or "try again in 5 minutes" in the error text, as
+    an epoch time; None when the text doesn't say."""
+    m = _RETRY_AFTER.search(message or "")
+    if not m:
+        return None
+    base = time.time() if now is None else now
+    if m.group(1):
+        return base + float(m.group(1))
+    unit = (m.group(3) or "s").lower()[0]
+    return base + float(m.group(2)) * {"s": 1, "m": 60, "h": 3600}[unit]
 
 
 class UnsupportedOperation(BackendError, ValueError):
@@ -392,6 +455,16 @@ class StreamSession:
         except asyncio.CancelledError:
             reason, by = self._interrupt or ("cancelled", "user")
             self.emit(INTERRUPTED, reason=reason, by=by)
+            return
+        except Exception as e:
+            # a dropped connection, an expired sign-in or a usage limit raised by the backend or its transport is the
+            # same failure as one reported as an event (T10); anything else propagates out of events() as a crash
+            code = classify_exception(e)
+            if code in ENVIRONMENT_FAILURES:
+                text = f"{type(e).__name__}: {e}"
+                self.fail(code, text, retry_at=retry_after(text) if code == "rate_limited" else None)
+                return
+            self._queue.put_nowait(SessionEvent("__error__", {"exc": e}))
             return
         except BaseException as e:
             self._queue.put_nowait(SessionEvent("__error__", {"exc": e}))

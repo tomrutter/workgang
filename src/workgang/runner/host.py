@@ -102,6 +102,7 @@ def to_result(terminal: SessionEvent, usage: Usage, ref: str | None) -> RunResul
                     context_tokens=usage.context_tokens)
     if terminal.event == FAILED:
         res.is_error, res.error = True, str(p.get("message") or "")
+        res.code = str(p.get("code") or "")
         if p.get("code") == "rate_limited":
             res.rate_limited_until = float(p.get("retry_at") or 0.0)
             res.is_error = bool(p.get("error", True))

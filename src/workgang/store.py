@@ -367,6 +367,54 @@ def backup_db(con: sqlite3.Connection, db_path: Path, version: int) -> Path:
     return dest
 
 
+# A busy or locked database (another Workgang process, `workgang status` beside `workgang run`, a backup tool) is
+# waited for: SQLite's own busy timeout first, then a few bounded retries of the statement (T10). A database still
+# busy after that raises ``sqlite3.OperationalError``; the scheduler loop survives it and tries again on its next pass.
+# Tests shorten both.
+BUSY_TIMEOUT_S = 2.0
+BUSY_RETRY_DELAYS: tuple[float, ...] = (0.1, 0.5, 2.0)   # at most ~11 s in all before the error
+busy_retries = 0          # statements that needed a retry since start-up (diagnostics, tests)
+
+
+def is_busy(error: BaseException) -> bool:
+    """True for SQLITE_BUSY / SQLITE_LOCKED ("database is locked", "database table is locked"), never for a full disk
+    or a read-only database, which no retry fixes."""
+    text = str(error).lower()
+    return isinstance(error, sqlite3.OperationalError) and ("locked" in text or "database is busy" in text)
+
+
+def _retrying(fn: Callable[[], Any]) -> Any:
+    global busy_retries
+    for delay in (*BUSY_RETRY_DELAYS, None):
+        try:
+            return fn()
+        except sqlite3.OperationalError as e:
+            if delay is None or not is_busy(e):
+                raise
+            busy_retries += 1
+            time.sleep(delay)
+
+
+class _Connection(sqlite3.Connection):
+    """A connection whose statements retry a few times while the database is busy (``BUSY_RETRY_DELAYS``). A
+    statement that fails busy has had no effect, so running it again is safe, inside a transaction too."""
+
+    def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:   # type: ignore[override]
+        return _retrying(lambda: sqlite3.Connection.execute(self, sql, parameters))
+
+    def executemany(self, sql: str, parameters: Any, /) -> sqlite3.Cursor:   # type: ignore[override]
+        rows = list(parameters)
+        return _retrying(lambda: sqlite3.Connection.executemany(self, sql, rows))
+
+
+def connect(path: str, busy_timeout_s: float | None = None) -> sqlite3.Connection:
+    """The store's connection: autocommit (transactions are explicit), a busy timeout and busy retries."""
+    timeout = BUSY_TIMEOUT_S if busy_timeout_s is None else busy_timeout_s
+    con = sqlite3.connect(path, timeout=timeout, check_same_thread=False, isolation_level=None, factory=_Connection)
+    con.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
+    return con
+
+
 def _row_to_task(r: sqlite3.Row) -> Task:
     return Task(
         id=r["id"], plan_id=r["plan_id"], title=r["title"], kind=Kind(r["kind"]),
@@ -388,7 +436,7 @@ class Store:
     def __init__(self, path: Path | str):
         self.path = str(path)
         self._lock = threading.RLock()
-        self.db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+        self.db = connect(self.path)
         self.db.row_factory = sqlite3.Row
         if self.path != ":memory:":
             self.db.execute("PRAGMA journal_mode=WAL")
