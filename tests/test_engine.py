@@ -434,7 +434,7 @@ def test_inbox_item_sends_webhook(engine, repo, monkeypatch):
 
 
 # ---- messages to running sessions --------------------------------------------------------------
-async def _until_running(engine, *ids, timeout=5.0):
+async def _until_running(engine, *ids, timeout=30.0):
     import asyncio
     end = time.monotonic() + timeout
     while time.monotonic() < end:

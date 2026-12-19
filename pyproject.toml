@@ -48,7 +48,7 @@ Issues = "https://github.com/tomrutter/workgang/issues"
 Changelog = "https://github.com/tomrutter/workgang/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "httpx>=0.27"]
+dev = ["pytest>=8", "pytest-xdist>=3.5", "httpx>=0.27"]
 
 [project.scripts]
 workgang = "workgang.cli:main"
