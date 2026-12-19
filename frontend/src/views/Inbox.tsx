@@ -3,7 +3,7 @@ import { api } from "../api";
 import { live, useLiveMessages } from "../live";
 import type { DraftDecision, DraftTask, InboxItem, LintReport } from "../types";
 import { QuestionDeck } from "../components/QuestionDeck";
-import { KindTag, TaskLink, ago } from "../components/bits";
+import { KindTag, TaskLink, ago, useNarrow } from "../components/bits";
 import { Markdown } from "../components/Markdown";
 import { missingWhy } from "../components/Capabilities";
 
@@ -407,6 +407,7 @@ function CheckBox({ payload, busy, onSubmit }: { payload: any; busy: boolean; on
 }
 
 function ErrorBox({ it, busy, onSubmit }: { it: InboxItem; busy: boolean; onSubmit: (b: unknown) => void }) {
+  const narrow = useNarrow();     // terminal take-over is desktop-only (T103)
   const [text, setText] = useState("");
   const blocked = it.payload.kind === "blocked";
   if (it.payload.stage === "acceptance") {
@@ -459,7 +460,7 @@ function ErrorBox({ it, busy, onSubmit }: { it: InboxItem; busy: boolean; onSubm
         {blocked
           ? <button disabled={busy || !text} onClick={() => onSubmit({ action: "message", text })}>Send reply</button>
           : <button disabled={busy} onClick={() => onSubmit({ action: "retry", text })}>Retry</button>}
-        <TakeOverLink taskId={it.task_id} />
+        {!narrow && <TakeOverLink taskId={it.task_id} />}
         <button className="danger" disabled={busy} onClick={() => onSubmit({ action: "reject" })}>Reject task</button>
       </div>
     </div>

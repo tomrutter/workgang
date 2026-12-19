@@ -98,3 +98,28 @@ export function WhyNot({ reason, all = false }: { reason?: ScheduleReason | null
     </span>
   );
 }
+
+/** Phone-sized screen (matches the 760 px breakpoint in styles.css). */
+export const NARROW_QUERY = "(max-width: 760px)";
+
+export function useNarrow(): boolean {
+  const mq = typeof window !== "undefined" && window.matchMedia ? window.matchMedia(NARROW_QUERY) : null;
+  const [narrow, setNarrow] = useState(() => !!mq?.matches);
+  useEffect(() => {
+    if (!mq) return;
+    const on = () => setNarrow(mq.matches);
+    mq.addEventListener("change", on);
+    return () => mq.removeEventListener("change", on);
+  }, []);
+  return narrow;
+}
+
+/** Shown on a phone in place of a view that only works on the computer running Workgang. */
+export function DesktopOnly({ what, children }: { what: string; children?: ReactNode }) {
+  return (
+    <div className="desktop-only" role="note">
+      <p><strong>{what} is only available on a computer.</strong> Open Workgang on the machine it runs on to use it.</p>
+      {children}
+    </div>
+  );
+}

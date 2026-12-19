@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { api } from "./api";
 import { live, useLive } from "./live";
 import type { Mode, Snapshot } from "./types";
-import { money, useRoute } from "./components/bits";
+import { money, useNarrow, useRoute } from "./components/bits";
 import { Board } from "./views/Board";
 import { Inbox } from "./views/Inbox";
 import { TaskView } from "./views/TaskView";
@@ -52,6 +52,7 @@ function Parallel({ snap }: { snap: Snapshot }) {
 export function App() {
   const { snapshot: snap, connected, error } = useLive();
   const route = useRoute();
+  const narrow = useNarrow();
   useEffect(() => { live.start(); return () => live.stop(); }, []);
   const [, force] = useState(0);
   useEffect(() => { const id = setInterval(() => force((x) => x + 1), 30000); return () => clearInterval(id); }, []);
@@ -66,7 +67,7 @@ export function App() {
   }
   const [view = "board", a, b] = route;
   const repoName = snap.repo.split(/[\\/]/).pop();
-  const nav = [
+  const nav: { id: string; label: string; badge?: number }[] = [
     { id: "board", label: "Board" },
     { id: "inbox", label: "Inbox", badge: snap.inbox_count },
     { id: "graph", label: "Graph" },
@@ -82,7 +83,7 @@ export function App() {
         <a href="#/board" className="brand"><span className="brand-mark" aria-hidden />Workgang</a>
         <span className="repo" title={snap.repo}>{repoName}</span>
         <ModeSwitch snap={snap} />
-        <Parallel snap={snap} />
+        {!narrow && <Parallel snap={snap} />}
         {snap.caps && (snap.caps.max_usd > 0 || snap.caps.max_tasks > 0) ? (
           <a href="#/ledger/spending" className={`capstatus ${snap.caps.reached ? "reached" : ""}`} title={snap.caps.reached || "Caps for this mode, since the last reset"}>
             {snap.caps.max_usd > 0 && <span>{money(snap.caps.used_usd)} / {money(snap.caps.max_usd)}</span>}
@@ -102,6 +103,7 @@ export function App() {
           ))}
         </nav>
         <main className="main">
+          {view === "more" && <More nav={nav.filter((n) => !PHONE_TABS.includes(n.id))} />}
           {view === "board" && <Board snap={snap} />}
           {view === "inbox" && <Inbox />}
           {view === "task" && a && <TaskView id={a} tab={b} />}
@@ -112,6 +114,28 @@ export function App() {
           {view === "settings" && <Settings snap={snap} />}
         </main>
       </div>
+      <nav className="phonenav" aria-label="Main">
+        {[...nav.filter((n) => PHONE_TABS.includes(n.id)), { id: "more", label: "More" }].map((n) => {
+          const on = n.id === "more" ? view === "more" || nav.some((x) => x.id === view && !PHONE_TABS.includes(x.id)) : view === n.id;
+          return (
+            <a key={n.id} href={`#/${n.id}`} className={on ? "on" : ""} aria-current={on ? "page" : undefined}>
+              {n.label}{"badge" in n && n.badge ? <span className="badge">{n.badge}</span> : null}
+            </a>
+          );
+        })}
+      </nav>
+    </div>
+  );
+}
+
+/** The views a phone's bottom bar shows directly; the rest are under More. */
+const PHONE_TABS = ["inbox", "board", "ledger"];
+
+function More({ nav }: { nav: { id: string; label: string }[] }) {
+  return (
+    <div className="more">
+      <h2>More</h2>
+      <ul>{nav.map((n) => <li key={n.id}><a href={`#/${n.id}`}>{n.label}</a></li>)}</ul>
     </div>
   );
 }
