@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from .redact import PROMPT_FIELDS, Redactor, prompt_stub, redact_export
-from .store import Store, backup_dir_for
+from .store import Store
 from .timeline import TRANSCRIPT_TYPES, export as export_events
 
 CATEGORIES = ("transcripts", "prompts", "events", "evidence", "uploads")
@@ -43,8 +43,9 @@ class DataError(Exception):
 
 def paths(repo: Path) -> dict[str, Path]:
     w = Path(repo).resolve() / ".workgang"
+    from .backup import backup_root
     return {"dir": w, "db": w / "state.db", "evidence": w / "evidence", "uploads": w / "uploads",
-            "backups": backup_dir_for(w / "state.db")}
+            "backups": backup_root(Path(repo))}
 
 
 def _size(p: Path) -> int:
@@ -164,19 +165,14 @@ def export(repo: Path, out_dir: Path, *, transcripts: bool = False, prompts: boo
 
 # ==== backups ===================================================================================================
 def backup(repo: Path, reason: str) -> Path:
-    """A consistent copy of state.db (SQLite backup API), evidence/ and uploads/ in the backups folder."""
+    """A backup of the runtime state in the backups folder (T99's format; see :mod:`workgang.backup`)."""
+    from . import backup as backupmod
     p = paths(repo)
-    stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    if p["db"].exists():
+        return backupmod.create(repo, reason=reason)[0]
+    stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")   # no database: just the files there are
     dest = p["backups"] / f"{stamp}-{reason}"
     dest.mkdir(parents=True)
-    if p["db"].exists():
-        src = sqlite3.connect(str(p["db"]))
-        out = sqlite3.connect(str(dest / "state.db"))
-        try:
-            src.backup(out)
-        finally:
-            out.close()
-            src.close()
     for name in ("evidence", "uploads"):
         if p[name].is_dir():
             shutil.copytree(p[name], dest / name)
