@@ -307,7 +307,8 @@ def test_task_detail_and_board_show_acceptance_evidence_and_waivers(engine):
         looks = {x["id"]: x for x in r.json()["report"]["checks"]}["looks"]
         assert looks["state"] == "waived" and looks["waiver"]["by"] == "Tom"
         assert looks["waiver"]["reason"] == "eyeballed it" and looks["waiver"]["at"]
-        assert c.get("/api/state").json()["tasks"][0]["acceptance_summary"]["state"] == "passed"
+        tasks = {x["id"]: x for x in c.get("/api/state").json()["tasks"]}   # order is not guaranteed
+        assert tasks[t.id]["acceptance_summary"]["state"] == "passed"
 
 
 def test_a_new_commit_makes_command_evidence_stale(engine):
