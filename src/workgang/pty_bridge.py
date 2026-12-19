@@ -93,14 +93,28 @@ class PtySession:
         if self._proc is not None:
             self._proc.write(data)
         elif self._fd is not None:
-            os.write(self._fd, data.encode("utf-8"))
+            try:
+                os.write(self._fd, data.encode("utf-8"))
+            except OSError:   # the child already exited (EIO on macOS and Linux): nothing to type into
+                pass
 
     def resize(self, cols: int, rows: int) -> None:
         self.cols, self.rows = max(10, cols), max(4, rows)
         if self._proc is not None:
             self._proc.setwinsize(self.rows, self.cols)
         else:
-            self._set_size()
+            try:
+                self._set_size()
+            except OSError:   # the terminal is gone (child exited, or closed): a late resize is harmless
+                pass
+
+    def _wait(self, timeout: float) -> bool:
+        try:
+            assert self._popen is not None
+            self._popen.wait(timeout=timeout)
+            return True
+        except subprocess.TimeoutExpired:
+            return False
 
     def close(self) -> None:
         if self.closed:
@@ -109,12 +123,12 @@ class PtySession:
         try:
             if self._proc is not None:
                 self._proc.terminate(force=True)
+            if self._popen is not None and self._popen.poll() is None:
+                # the session leader and everything it started (it runs in its own session, T77)
+                from .procs import kill_tree
+                kill_tree(self._popen.pid, wait=lambda t: self._wait(t))
             if self._popen is not None:
-                self._popen.terminate()
-                try:
-                    self._popen.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    self._popen.kill()
+                self._wait(1)
             if self._fd is not None:
                 os.close(self._fd)
         except OSError:

@@ -20,13 +20,11 @@ from __future__ import annotations
 import asyncio
 import re
 import shutil
-import subprocess
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from .. import profiles
+from .. import procs, profiles
 from ..gitops import Git
 from ..models import EFFORTS
 from .host import LegacyRunner
@@ -124,12 +122,11 @@ def _fill(args: list[str], values: dict[str, str]) -> list[str]:
 
 
 def _kill(proc: asyncio.subprocess.Process) -> None:
+    """Take the CLI and everything it started down (npm shims, node, tool processes): it runs as the leader of its
+    own process group (T77). Short grace, as this runs on the event loop while the session is cancelled."""
     if proc.returncode is not None:
         return
-    if sys.platform == "win32":   # npm .cmd shims start a child: take the whole tree down
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, check=False)
-    else:
-        proc.kill()
+    procs.kill_tree(proc.pid, grace_s=1.0)
 
 
 def cli_capabilities(raw: dict[str, Any]) -> Capabilities:
@@ -259,7 +256,7 @@ class CliBackend(LegacyRunner):
             proc = await asyncio.create_subprocess_exec(
                 *argv, cwd=str(cwd), env=env,
                 stdin=asyncio.subprocess.PIPE if mode == "stdin" else asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, **procs.group_kwargs())
         except (FileNotFoundError, PermissionError, OSError) as e:
             s.fail("backend_error", f"could not start {argv[0]}: {e}")
             return

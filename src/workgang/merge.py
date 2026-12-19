@@ -408,7 +408,8 @@ class MergeOps:
                 self.store.emit("warning", {"text": f"could not update {g.main} from {c['remote']}: {why}"},
                                 task_id=task_id, op_id=op["id"])
         files = g.changed_files(task_id)
-        out_of_scope = scopes.outside(files, c["write_scope"], c["always"]) if files else []
+        out_of_scope = scopes.outside(files, c["write_scope"], c["always"], scopes.case_insensitive(g.repo)) \
+            if files else []
         op = self.observe(op, branch_sha=g.worktree_head(task_id),
                           data={"files": len(files), "scope_ok": not out_of_scope},
                           reason=f"worktree committed; {len(files)} file(s) changed"

@@ -8,7 +8,26 @@
 - **An Anthropic API key** in `ANTHROPIC_API_KEY`, or one of the other [authentication modes](configuration.md#authentication)
 - **Node.js 20.19 or newer**, only if you install from source
 
-Workgang is developed on native Windows and tested on Windows and Linux in CI. macOS works too.
+Workgang is developed on native Windows. CI runs the test suite and the end-to-end demonstrations on Windows, macOS (Apple silicon) and Linux, with Python 3.11, 3.12 and the newest release.
+
+## macOS
+
+Workgang runs natively on macOS 13 or newer, on Apple silicon and Intel.
+
+1. **Git.** The Xcode Command Line Tools include it (`xcode-select --install`). Homebrew's (`brew install git`) works too. Workgang needs git 2.30 or newer.
+2. **Python and Workgang.** The simplest way is uv, which fetches a matching Python for you:
+
+    ```bash
+    brew install uv            # or: curl -LsSf https://astral.sh/uv/install.sh | sh
+    uv tool install workgang
+    ```
+
+    With Homebrew's Python instead: `brew install python pipx`, then `pipx install workgang`. On Apple silicon, use an arm64 Python. An x86_64 Python under Rosetta works, but it is slower, and `workgang doctor` says when that is the case.
+3. **Claude Code**, installed as its docs describe, so `claude` is on your PATH.
+
+If you start Workgang from something other than a terminal (a launcher, an IDE task or a login item), its PATH may lack `/opt/homebrew/bin` or `~/.local/bin`. `workgang doctor` notices when `claude` or another agent CLI is installed but not on PATH, and names the setting to fix (`claude.cli_path`, or the agent profile's `command`).
+
+Desktop notifications (`notify.desktop = true`) use the built-in `osascript`. The first one may ask for permission under System Settings > Notifications.
 
 ## From PyPI (recommended)
 

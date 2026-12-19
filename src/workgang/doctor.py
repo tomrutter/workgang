@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import os
+import posixpath
 import shlex
 import shutil
 import subprocess
@@ -197,6 +198,12 @@ def phone_checks(cfg: Config, platform: str = sys.platform) -> list[Check]:
     return out
 
 
+def _os() -> str:
+    """The platform name, behind a function so tests can pretend without patching sys.platform (which would
+    also change how shutil.which looks for executables on Windows)."""
+    return sys.platform
+
+
 def run_checks(repo: Path, config: Config | None = None) -> list[Check]:
     repo = Path(repo).resolve()
     out: list[Check] = []
@@ -245,6 +252,7 @@ def run_checks(repo: Path, config: Config | None = None) -> list[Check]:
     if sys.platform == "win32" and len(str(wt_root)) > 80:
         add(Check("Path length", "warn", f"worktree folder path is {len(str(wt_root))} characters",
                   "Long paths can break some tools on Windows; set git.worktree_root to a short path like C:\\wt."))
+    out.extend(posix_limit_checks(wt_root))
 
     runner = str(cfg.get("claude.runner", "claude"))
     if runner == "claude":
@@ -273,6 +281,8 @@ def run_checks(repo: Path, config: Config | None = None) -> list[Check]:
                   "" if exe else "Install that CLI and sign it in, or fix the profile's `command`."))
 
     out.extend(backend_checks(cfg))
+    if _os() == "darwin":
+        out.extend(macos_checks(cfg))
 
     cmds = [str(c) for c in (cfg.get("gate.commands") or [])]
     cmds += [str(c) for g in (cfg.get("gate.scoped") or []) for c in (g.get("commands") or [])]
@@ -328,6 +338,123 @@ def run_checks(repo: Path, config: Config | None = None) -> list[Check]:
         node = _version(["node", "--version"])
         add(Check("Web UI", "warn", "not built" + ("" if node else "; Node.js not found"),
                   "Run `python scripts/build_frontend.py` (needs Node.js 20.19+), or install the wheel from CI."))
+    return out
+
+
+# ---- path length and open files on macOS and Linux (T77) ------------------------------------------------
+PATH_MAX_MAC, SOCKET_MAX_MAC = 1024, 104   # bytes; Linux allows 4096 and 108
+ROOT_HEADROOM = 300                        # what a worktree's own nesting (node_modules, build dirs) may need
+
+
+def posix_limit_checks(wt_root: Path, platform: str = sys.platform, nofile: Any = None) -> list[Check]:
+    """Warn when the worktree root leaves little room under macOS's path and socket-path limits, and when the
+    open-file limit is low and can't be raised. Probes are injectable for the tests."""
+    out: list[Check] = []
+    if platform == "win32":
+        return out
+    n = len(str(wt_root).encode("utf-8"))
+    path_max = PATH_MAX_MAC if platform == "darwin" else 4096
+    sock_max = SOCKET_MAX_MAC if platform == "darwin" else 108
+    if n > path_max - ROOT_HEADROOM:
+        out.append(Check("Path length", "warn", f"worktree folder path is {n} bytes; the limit is {path_max}",
+                         "Set git.worktree_root to a short path such as ~/wt."))
+    elif n > sock_max - 40:
+        out.append(Check("Socket path length", "warn",
+                         f"worktree folder path is {n} bytes; Unix socket paths are limited to {sock_max}",
+                         "Tools that create sockets inside a worktree (dev servers, language servers) may fail; "
+                         "a shorter git.worktree_root such as ~/wt avoids it."))
+    from . import procs
+    lim = procs.nofile_limit() if nofile is None else nofile
+    if lim is not None:
+        soft, hard = lim
+        unlimited = -1
+        best = procs.WANT_NOFILE if hard in (unlimited, 2 ** 63 - 1) else min(procs.WANT_NOFILE, hard)
+        if max(soft, best) < procs.LOW_NOFILE:
+            out.append(Check("Open-file limit", "warn", f"{soft} (hard limit {hard})",
+                             "Parallel sessions can run out of file handles: raise it (`ulimit -n 4096`, or "
+                             "`launchctl limit maxfiles` on macOS)."))
+        else:
+            out.append(Check("Open-file limit", "ok", f"{soft}" + (f", raised to {best} when Workgang starts"
+                                                                   if soft < best else "")))
+    return out
+
+
+# ---- macOS (T78) ----------------------------------------------------------------------------------------
+GIT_MIN = (2, 30)   # worktree add/remove/prune, rebase --exec and the merge machinery used here are all older
+# where agent CLIs land on a Mac, but that a launcher's PATH (not the login shell's) often lacks
+MAC_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "~/.local/bin", "~/.npm-global/bin", "~/.claude/local",
+                "~/.volta/bin", "~/.bun/bin")
+
+
+def _git_version(text: str) -> tuple[int, ...] | None:
+    import re
+    m = re.search(r"git version (\d+)\.(\d+)", text or "")
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def macos_checks(cfg: Config, *, which: Any = shutil.which, run: Any = None, machine: str | None = None,
+                 exists: Any = os.path.isfile) -> list[Check]:
+    """Checks that matter on a Mac. Every probe is injectable, so the tests run on any OS."""
+    import platform as _platform
+
+    def _run(argv: list[str]) -> tuple[int, str]:
+        try:
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=20, check=False)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return 1, str(e)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+
+    run = run or _run
+    out: list[Check] = []
+
+    git = which("git")
+    if git:
+        code, text = run([git, "--version"])
+        if "xcrun: error" in text or "developer tools" in text.lower():
+            out.append(Check("git (macOS)", "fail", "the Xcode Command Line Tools are not installed",
+                             "Run `xcode-select --install`, or `brew install git`."))
+        else:
+            v = _git_version(text)
+            src = "Homebrew" if "/homebrew/" in git or git.startswith("/usr/local/") else (
+                "Xcode Command Line Tools" if git == "/usr/bin/git" else git)
+            if v is None or v < GIT_MIN:
+                out.append(Check("git (macOS)", "warn", f"{text.strip() or 'unknown version'} ({src})",
+                                 f"Workgang needs git {GIT_MIN[0]}.{GIT_MIN[1]} or newer: `brew install git`, or "
+                                 "update the Command Line Tools (`softwareupdate --install -a`)."))
+            else:
+                out.append(Check("git (macOS)", "ok", f"{v[0]}.{v[1]} from {src}"))
+
+    names = []
+    if str(cfg.get("claude.runner", "claude")) == "claude" and not cfg.get("claude.cli_path"):
+        names.append(("claude.cli_path", "claude"))
+    for name, prof in (cfg.get("agents") or {}).items():
+        if isinstance(prof, dict) and str(prof.get("type") or "") == "cli":
+            from .runner.cli import profile
+            cmd = list(profile(prof).get("command") or [])
+            if cmd and os.sep not in cmd[0] and "/" not in cmd[0]:
+                names.append((f"agents.{name}.command", cmd[0]))
+    for key, exe in names:
+        if which(exe):
+            continue
+        # macOS paths: join with "/" whatever OS runs this (the tests run everywhere)
+        found = next((c for c in (posixpath.join(os.path.expanduser(d), exe) for d in MAC_BIN_DIRS) if exists(c)), "")
+        if found:
+            out.append(Check(f"PATH: {exe}", "warn", f"`{exe}` is at {found}, which isn't on this process's PATH "
+                                                    "(started from a launcher or service?)",
+                             f"Set {key} to {found}, or add {posixpath.dirname(found)} to PATH for the app that starts "
+                             "Workgang (for example in ~/.zprofile, then start it from a login shell)."))
+
+    arch = machine if machine is not None else _platform.machine()
+    if arch == "x86_64":
+        code, text = run(["sysctl", "-n", "sysctl.proc_translated"])
+        if code == 0 and text.strip() == "1":
+            out.append(Check("Python architecture", "warn", "x86_64 Python running under Rosetta on Apple silicon",
+                             "It works, but slower: install an arm64 Python (`brew install python` or "
+                             "`uv python install`) and reinstall Workgang with it."))
+        else:
+            out.append(Check("Python architecture", "ok", arch))
+    elif arch:
+        out.append(Check("Python architecture", "ok", arch))
     return out
 
 

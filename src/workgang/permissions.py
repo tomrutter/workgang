@@ -64,14 +64,8 @@ def _file_arg(args: dict[str, Any]) -> str | None:
 
 
 def inside(path: str, root: Path) -> bool:
-    try:
-        p = Path(path)
-        if not p.is_absolute():
-            p = root / p
-        real = os.path.realpath(p)
-        return os.path.commonpath([real, os.path.realpath(root)]) == os.path.realpath(root)
-    except ValueError:  # different drives on Windows
-        return False
+    """Is ``path`` inside ``root``, after symlinks, Unicode form and (where the filesystem ignores it) case?"""
+    return scopes.under(str(path), str(root)) is not None
 
 
 
@@ -84,12 +78,9 @@ def split_command(cmd: str) -> list[str]:
 def _rel_target(target: str, root: Path | None) -> str | None:
     """``target`` relative to ``root`` (when given), normalised; None when it climbs out of ``root``."""
     p = Path(target)
-    if root is not None and p.is_absolute():
-        try:
-            target = os.path.relpath(p, root)
-        except ValueError:     # another drive on Windows
-            return None
-    rel = _norm(os.path.normpath(target)) if target else target
+    if root is not None and p.is_absolute():   # resolved on both sides: /var/... and /private/var/... are one place
+        return scopes.under(target, str(root))
+    rel = scopes.nfc(_norm(os.path.normpath(target))) if target else target
     if root is not None and (rel == ".." or rel.startswith("../")):
         return None
     return rel
@@ -131,7 +122,8 @@ def matches(pattern: str, tool: str, args: dict[str, Any], root: Path | None = N
     rel = _rel_target(target, root)
     if rel is None:
         return False
-    return fnmatch.fnmatchcase(rel, _norm(parg))
+    ci = scopes.case_insensitive(root) if root is not None else False
+    return fnmatch.fnmatchcase(scopes.fold(rel, ci), scopes.fold(_norm(parg), ci))
 
 
 def _hard_refusal(tool: str, args: dict[str, Any], root: Path | None, scope: list[str] | None,
@@ -142,8 +134,9 @@ def _hard_refusal(tool: str, args: dict[str, Any], root: Path | None, scope: lis
         if target is not None and not inside(target, root):
             return f"{tool} outside the task worktree: {target}"
         if target is not None and scope:
-            rel = scopes.relative(target, str(root))
-            if rel is not None and not scopes.in_scope(rel, scope, always):
+            ci = scopes.case_insensitive(root)
+            rel = scopes.relative(target, str(root), ci)
+            if rel is not None and not scopes.in_scope(rel, scope, always, ci):
                 return f"{SCOPE_REASON}: {rel}"
     return ""
 
@@ -208,7 +201,10 @@ def canonical_action(tool: str, args: dict[str, Any], root: Path | None) -> str:
         p = Path(target)
         if not p.is_absolute() and root is not None:
             p = Path(root) / p
-        return f"{tool}({_norm(os.path.realpath(p))})"
+        # one spelling per file: NFC, and case-folded where the filesystem ignores case (so a one-time grant covers
+        # the same file however it is spelt, and only that file)
+        ci = scopes.case_insensitive(root) if root is not None else False
+        return f"{tool}({scopes.fold(_norm(os.path.realpath(p)), ci)})"
     d = describe(tool, args)
     if d == tool:
         digest = hashlib.sha256(json.dumps(args, sort_keys=True, default=str).encode()).hexdigest()[:16]
@@ -217,7 +213,8 @@ def canonical_action(tool: str, args: dict[str, Any], root: Path | None) -> str:
 
 
 def _same_dir(a: str | Path, b: str | Path) -> bool:
-    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+    ci = scopes.case_insensitive(b)
+    return scopes.fold(os.path.normcase(os.path.realpath(a)), ci) == scopes.fold(os.path.normcase(os.path.realpath(b)), ci)
 
 
 def exact_matches(g: "Grant", tool: str, args: dict[str, Any], root: Path | None) -> bool:
