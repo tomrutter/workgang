@@ -665,3 +665,15 @@ code { overflow-wrap: anywhere; }
   input[type=checkbox], input[type=radio] { min-height: 0; width: 1.25rem; height: 1.25rem; }
   .link-button, button.link { min-height: 0; }
 }
+
+/* ---- one inbox item, opened from a notification (T105) ------------------------------------ */
+.focus-bar { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; margin-bottom: 0.75rem; }
+.item-done { border-top-color: var(--green); padding-bottom: 0.75rem; }
+.grant-more { margin-top: 0.25rem; }
+.grant-more summary { padding: 0.4rem 0; }
+.grant-more > label, .grant-more > .row { margin-top: 0.5rem; }
+@media (max-width: 760px) {
+  .item { padding: 0.75rem 0.8rem 0.3rem; }
+  .item header .right { margin-left: 0; }
+  .item .row button, .item .row .button { flex: 1 1 auto; justify-content: center; }
+}

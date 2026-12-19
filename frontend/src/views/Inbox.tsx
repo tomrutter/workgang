@@ -3,7 +3,7 @@ import { api } from "../api";
 import { live, useLiveMessages } from "../live";
 import type { DraftDecision, DraftTask, InboxItem, LintReport } from "../types";
 import { QuestionDeck } from "../components/QuestionDeck";
-import { KindTag, TaskLink, ago, useNarrow } from "../components/bits";
+import { KindTag, TaskLink, ago, go, useNarrow } from "../components/bits";
 import { Markdown } from "../components/Markdown";
 import { missingWhy } from "../components/Capabilities";
 
@@ -16,13 +16,18 @@ function triageOrder(a: InboxItem, b: InboxItem): number {
   return (b.triage?.held_tasks || 0) - (a.triage?.held_tasks || 0) || a.id - b.id;
 }
 
-export function Inbox() {
+/** The inbox, or one item of it (`#/inbox/<id>`, what a phone notification opens; T105). */
+export function Inbox({ itemId }: { itemId?: number }) {
   const [items, setItems] = useState<InboxItem[] | null>(null);
   const [err, setErr] = useState("");
   const [picked, setPicked] = useState<number[]>([]);
-  const load = () => api.get<InboxItem[]>("/api/inbox").then(setItems).catch((e) => setErr(String(e.message)));
+  const load = () => api.get<InboxItem[]>("/api/inbox").then((x) => { setItems(x); return x; })
+    .catch((e) => { setErr(String(e.message)); return null; });
   useEffect(() => { load(); }, []);
   useLiveMessages((m) => { if (m.type === "inbox" || m.type === "inbox_links" || m.type === "inbox_escalated") load(); });
+  if (itemId !== undefined && !Number.isNaN(itemId)) {
+    return <FocusedItem id={itemId} items={items} err={err} reload={load} />;
+  }
   const toggle = (id: number) => setPicked((p) => p.includes(id) ? p.filter((x) => x !== id) : [...p, id]);
   const link = async (ids: number[]) => {
     setErr("");
@@ -51,6 +56,44 @@ export function Inbox() {
           onLink={(other) => link([it.id, other])}
           linked={it.type === "question" ? items.filter((o) => o.type === "question" && (it.links || []).includes(o.id)) : []} />
       ))}
+    </div>
+  );
+}
+
+/** One inbox item on its own, with the way to the next; an answered item says so. */
+function FocusedItem({ id, items, err, reload }: {
+  id: number; items: InboxItem[] | null; err: string; reload: () => Promise<InboxItem[] | null>;
+}) {
+  const [closed, setClosed] = useState<InboxItem | null | undefined>(undefined);
+  const current = items?.find((i) => i.id === id);
+  useEffect(() => {
+    setClosed(undefined);
+    if (items && !current) api.get<InboxItem>(`/api/inbox/${id}`).then(setClosed).catch(() => setClosed(null));
+  }, [id, !!items, !!current]);
+  useEffect(() => { window.scrollTo(0, 0); }, [id]);
+  if (!items) return err ? <p className="error-text">{err}</p> : <p className="muted">Loading…</p>;
+  const others = [...items].sort(triageOrder).filter((i) => i.id !== id);
+  const next = others[0];
+  const afterAnswer = async () => {
+    live.scheduleRefresh(0);
+    const fresh = await reload();
+    const n = fresh ? [...fresh].sort(triageOrder).find((i) => i.id !== id) : undefined;
+    go(n ? `inbox/${n.id}` : "inbox");
+  };
+  return (
+    <div className="inbox inbox-focus">
+      <nav className="focus-bar" aria-label="Inbox">
+        <a href="#/inbox">All items ({items.length})</a>
+        {next && <a className="button quiet" href={`#/inbox/${next.id}`}>Next item</a>}
+      </nav>
+      {current ? <Item it={current} onDone={afterAnswer} /> : closed === undefined ? <p className="muted">Loading…</p> : closed ? (
+        <div className="item item-done">
+          <p><strong>#{closed.id} is already {closed.open ? "open elsewhere" : "answered"}.</strong>{" "}
+            {closed.task && <>Task <TaskLink id={closed.task.id} />: {closed.task.title}</>}</p>
+          {next ? <p>{others.length} other item{others.length === 1 ? "" : "s"} still need{others.length === 1 ? "s" : ""} you.</p>
+            : <p className="muted">Nothing else needs you.</p>}
+        </div>
+      ) : <p className="empty">There is no inbox item #{id}.</p>}
     </div>
   );
 }
@@ -127,7 +170,7 @@ export function Item({ it, onDone, picked, onPick, onLink, linked = [] }: {
         {picked !== undefined && <input type="checkbox" aria-label={`Select item ${it.id} to link`} checked={picked} onChange={onPick} />}
         <span className="item-type">{heading[it.type]}</span>
         {urgent && <span className="badge" title="Enough work waits on this to escalate it (notify.urgent_downstream)">Urgent</span>}
-        <span className="muted">#{it.id}</span>
+        <a className="muted" href={`#/inbox/${it.id}`} title="Open this item on its own">#{it.id}</a>
         {it.task && <><TaskLink id={it.task.id} /> <span className="item-task">{it.task.title}</span> <KindTag kind={it.task.kind} /></>}
         <span className="muted right">{ago(it.created_at)}</span>
       </header>
@@ -153,7 +196,7 @@ export function Item({ it, onDone, picked, onPick, onLink, linked = [] }: {
         </div>
       )}
       {it.type === "review" && <ReviewBox it={it} busy={busy} onSubmit={respond} />}
-      {it.type === "permission" && <PermissionBox payload={it.payload} busy={busy} onSubmit={respond} />}
+      {it.type === "permission" && <PermissionBox payload={it.payload} busy={busy} onSubmit={respond} taskId={it.task_id} taskKind={it.task?.kind} />}
       {it.type === "external" && <ExternalBox payload={it.payload} busy={busy} onSubmit={respond} />}
       {it.type === "error" && <ErrorBox it={it} busy={busy} onSubmit={respond} />}
       {it.type === "check" && <CheckBox payload={it.payload} busy={busy} onSubmit={respond} />}
@@ -343,8 +386,12 @@ function ReviewBox({ it, busy, onSubmit }: { it: InboxItem; busy: boolean; onSub
   );
 }
 
-function PermissionBox({ payload, busy, onSubmit }: { payload: any; busy: boolean; onSubmit: (b: unknown) => void }) {
+function PermissionBox({ payload, busy, onSubmit, taskId, taskKind }: {
+  payload: any; busy: boolean; onSubmit: (b: unknown) => void; taskId: string; taskKind?: string;
+}) {
   const [pattern, setPattern] = useState<string>(payload.scope ? payload.suggest_scope : payload.suggest || "");
+  const [wider, setWider] = useState<{ pattern: string; scope: "task" | "kind" } | null>(null);
+  const narrow = useNarrow();
   if (payload.scope) {
     return (
       <div className="form">
@@ -359,19 +406,40 @@ function PermissionBox({ payload, busy, onSubmit }: { payload: any; busy: boolea
       </div>
     );
   }
+  if (wider) {
+    // anything beyond this one exact command is confirmed first, saying exactly what it allows
+    return (
+      <div className="form grant-confirm">
+        <p>Allow every command matching</p>
+        <pre className="code">{wider.pattern}</pre>
+        <p>{wider.scope === "task" ? <>for task <strong>{taskId}</strong> only</> : <>for every <strong>{taskKind || "task"}</strong> task in this project</>},
+          until you revoke it on the Permissions page. This one command runs straight away.</p>
+        <div className="row wrap">
+          <button disabled={busy} onClick={() => onSubmit({ decision: "always", pattern: wider.pattern, ...(wider.scope === "task" ? { scope: "task" } : {}) })}>Allow</button>
+          <button className="quiet" disabled={busy} onClick={() => setWider(null)}>Back</button>
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="form">
       <p>The session wants to run:</p>
       <pre className="code">{payload.command ?? payload.describe}</pre>
       {payload.cwd && <p className="muted">in <code>{payload.cwd}</code></p>}
       <p className="muted">{payload.reason}</p>
-      <label>Pattern to allow<input value={pattern} onChange={(e) => setPattern(e.target.value)} /></label>
       <div className="row wrap">
         <button disabled={busy} onClick={() => onSubmit({ decision: "once" })}>Allow this once</button>
-        <button className="quiet" disabled={busy || !pattern} onClick={() => onSubmit({ decision: "always", scope: "task", pattern })}>Allow pattern for this task</button>
-        <button className="quiet" disabled={busy || !pattern} onClick={() => onSubmit({ decision: "always", pattern })}>Always allow pattern for this kind</button>
         <button className="danger" disabled={busy} onClick={() => onSubmit({ decision: "deny" })}>Deny</button>
       </div>
+      <details className="grant-more">
+        <summary>Allow more than this command</summary>
+        <label>Pattern to allow<input value={pattern} onChange={(e) => setPattern(e.target.value)} /></label>
+        <div className="row wrap">
+          <button className="quiet" disabled={busy || !pattern} onClick={() => setWider({ pattern, scope: "task" })}>Allow pattern for this task</button>
+          {!narrow && <button className="quiet" disabled={busy || !pattern} onClick={() => setWider({ pattern, scope: "kind" })}>Always allow pattern for this kind</button>}
+        </div>
+        {narrow && <p className="muted small">Project-wide grants are made on the computer running Workgang.</p>}
+      </details>
     </div>
   );
 }

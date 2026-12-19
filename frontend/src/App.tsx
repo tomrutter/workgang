@@ -105,7 +105,7 @@ export function App() {
         <main className="main">
           {view === "more" && <More nav={nav.filter((n) => !PHONE_TABS.includes(n.id))} />}
           {view === "board" && <Board snap={snap} />}
-          {view === "inbox" && <Inbox />}
+          {view === "inbox" && <Inbox itemId={a ? Number(a) : undefined} />}
           {view === "task" && a && <TaskView id={a} tab={b} />}
           {view === "graph" && <Graph snap={snap} />}
           {view === "docs" && <Docs path={a ? decodeURIComponent(a) : undefined} />}

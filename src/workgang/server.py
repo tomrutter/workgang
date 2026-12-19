@@ -412,9 +412,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         return _json(engine.store.add_comment(r.path_params["id"], b.get("body", ""), b.get("quote", "")), 201)
 
     # ---- inbox ------------------------------------------------------------------------------
-    async def inbox(r: Request) -> Response:
-        open_only = r.query_params.get("all") is None
-        items = engine.store.inbox(open_only=open_only)
+    def inbox_rows(items: list[Any]) -> list[dict[str, Any]]:
         tasks = {t.id: t for t in engine.store.tasks()}
         triage = engine.inbox_triage()
         groups = engine.store.inbox_link_groups()
@@ -435,7 +433,19 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
                                     for dt in (tasks.get(x) for x in i.payload["drafts"])
                                     if dt is not None and dt.status == Status.DRAFT]
             out.append(d)
-        return _json(out)
+        return out
+
+    async def inbox(r: Request) -> Response:
+        open_only = r.query_params.get("all") is None
+        return _json(inbox_rows(engine.store.inbox(open_only=open_only)))
+
+    async def inbox_item(r: Request) -> Response:
+        """One item, open or answered: what a phone opens from a notification (`#/inbox/<id>`, T105)."""
+        iid = int(r.path_params["id"])
+        item = engine.store.inbox_item(iid)
+        if item is None:
+            return _err(KeyError(f"no inbox item {iid}"), 404)
+        return _json(inbox_rows([item])[0])
 
     async def link_inbox(r: Request) -> Response:
         b = await r.json()
@@ -684,6 +694,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         Route("/api/prs/poll", poll_prs, methods=["POST"]),
         Route("/api/tasks/{id}/takeover_end", takeover_end, methods=["POST"]),
         Route("/api/inbox", inbox),
+        Route("/api/inbox/{id:int}", inbox_item),
         Route("/api/inbox/{id:int}/respond", respond, methods=["POST"]),
         Route("/api/inbox/link", link_inbox, methods=["POST"]),
         Route("/api/inbox/{id:int}/unlink", unlink_inbox, methods=["POST"]),
