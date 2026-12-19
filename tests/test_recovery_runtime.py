@@ -1,0 +1,499 @@
+"""Recovery at run time (T9; review section 5.4, part one): the process killed while an agent session runs, a
+worktree missing or deleted by hand, a stale or unknown agent session id on resume, and the user's cancel at each
+lifecycle stage (ready, running, needs_input, merging, pr_open).
+
+Each scenario checks the final task state, the git refs (main, the task branch, rollback tags, the remote branch), what
+became of the worktree, the inbox and the event history (only legal transitions, plus the events that explain what
+recovery did).
+
+The process "dies" through ``fake: crash`` (or a wrapped engine method) raising ``faults.SimulatedCrash``, a
+``BaseException`` nothing in the engine catches: the database and the repository stay exactly as a killed process
+leaves them. A new ``Engine`` on the same repository and database then calls ``recover()``. The same ``FakeBackend``
+instance goes to the new engine, standing for an agent whose transcripts survive on disk; ``strict_sessions`` and
+``forget`` stand for transcripts that did not. No signals, no ``os.kill``, no case-sensitive paths: the tests run the
+same on Windows and macOS."""
+import asyncio
+import copy
+import shutil
+
+import pytest
+from conftest import git, run
+
+from workgang import faults
+from workgang.engine import Engine
+from workgang.faults import SimulatedCrash
+from workgang.github import PrStatus
+from workgang.gitops import _rm_readonly
+from workgang.models import TRANSITIONS, InboxType, Mode, Status
+from workgang.runner.fake import FakeRunner
+
+
+@pytest.fixture(autouse=True)
+def _disarm():
+    faults.disarm()
+    yield
+    faults.disarm()
+
+
+# ==== helpers ====================================================================================================
+def plan_of(engine):
+    g = engine.create_goal("Ship it", auto_plan=False)
+    return engine.create_plan(g.id, "Main plan", with_planner=False)
+
+
+def restart(engine, runner=None):
+    """A new process: a new Engine on the same repository and database with the old configuration, then recover()."""
+    e2 = Engine(engine.repo, runner=runner if runner is not None else engine.runner)
+    e2.config.data = copy.deepcopy(engine.config.data)
+    e2.github = engine.github
+    e2.recover()
+    return e2
+
+
+async def _until_crash(engine, task_id):
+    """Start the task and let its session run until the process dies."""
+    await engine.tick()
+    with pytest.raises(SimulatedCrash):
+        await engine.running[task_id]
+
+
+def crash_mid_session(engine, task_id):
+    run(_until_crash(engine, task_id))
+    assert engine.store.task(task_id).status == Status.RUNNING    # nothing recorded the end
+    assert [r for r in engine.store.runs(task_id=task_id) if r["ended_at"] is None]
+
+
+def rmtree(path):
+    shutil.rmtree(path, onerror=_rm_readonly)
+
+
+def branch_exists(repo, task_id):
+    return git(repo, "branch", "--list", f"workgang/{task_id}") != ""
+
+
+def statuses(engine, task_id):
+    return [(e["prev_state"], e["new_state"], e["actor"]) for e in engine.store.events(task_id)
+            if e["type"] == "status"]
+
+
+def events(engine, task_id, type_, **match):
+    return [e for e in engine.store.events(task_id)
+            if e["type"] == type_ and all(e["data"].get(k) == v for k, v in match.items())]
+
+
+def assert_history_legal(engine):
+    for t in engine.store.tasks():
+        for ev in engine.store.events(t.id):
+            if ev["type"] == "status" and ev["prev_state"] and ev["prev_state"] != ev["new_state"]:
+                assert Status(ev["new_state"]) in TRANSITIONS[Status(ev["prev_state"])], ev
+
+
+def assert_disposed(engine, repo, task_id):
+    """No worktree, no branch, no open inbox item, no open run, a clean checkout."""
+    assert not engine.git.worktree_exists(task_id) and not engine.git.worktree_path(task_id).exists()
+    assert not branch_exists(repo, task_id)
+    assert engine.store.inbox(task_id=task_id) == []
+    assert all(r["ended_at"] for r in engine.store.runs(task_id=task_id))
+    assert git(repo, "status", "--porcelain") == ""
+    assert_history_legal(engine)
+
+
+def assert_landed(engine, repo, task_id, *files):
+    assert engine.store.task(task_id).status == Status.DONE
+    for f in files:
+        assert (repo / f).exists(), f
+    assert f"workgang/pre-{task_id}" in git(repo, "tag")
+    assert_disposed(engine, repo, task_id)
+
+
+# ==== the process killed while an agent session is running ======================================================
+def test_killed_mid_session_resumes_after_restart(engine, repo):
+    t = engine.create_task(plan_of(engine).id, "Feature", "build",
+                           "fake: write src/a.txt a\nfake: commit add a\nfake: crash\nfake: write src/b.txt b")
+    main_before = git(repo, "rev-parse", "main")
+    crash_mid_session(engine, t.id)
+
+    e2 = restart(engine)
+    task = e2.store.task(t.id)
+    assert task.status == Status.READY and task.session_id == f"fake-{t.id}-0"
+    assert "Workgang restarted" in task.pending_message
+    # the run the dead process left open is closed, and the history says why
+    (r,) = e2.store.runs(task_id=t.id)
+    assert r["ended_at"] and r["result"] == "interrupted"
+    (gone,) = events(e2, t.id, "session", event="interrupted", by="restart")
+    assert gone["run_id"] == r["id"] and gone["session_id"] == f"fake-{t.id}-0"
+    assert statuses(e2, t.id)[-1] == ("running", "ready", "system")
+    # the worktree and its committed work are kept for the resumed session
+    assert e2.git.worktree_exists(t.id) and git(repo, "rev-parse", "main") == main_before
+    assert "add a" in git(e2.git.worktree_path(t.id), "log", "--format=%s", "-1")
+
+    run(e2.wait_idle())
+    assert_landed(e2, repo, t.id, "src/a.txt", "src/b.txt")
+    starts = events(e2, t.id, "run_start")
+    assert [s["data"]["resume"] for s in starts] == [False, True]
+    assert "Workgang restarted" in e2.runner.calls[-1]["message"]
+
+
+def test_killed_while_a_live_question_waits_parks_the_task(engine, repo, monkeypatch):
+    """The session died waiting (live) for an answer: after the restart the question stays in the inbox and the task
+    waits for it (needs_input) instead of starting again and leaving the question orphaned."""
+    engine.config.data["questions"]["live_wait_min_attended"] = 5
+    t = engine.create_task(plan_of(engine).id, "Ask", "build",
+                           "fake: ask Which colour?\nfake: write src/colour.txt chosen")
+    real = engine._ask_live
+
+    async def dying(task_id, bridge, questions, context, source):
+        waiting = asyncio.ensure_future(real(task_id, bridge, questions, context, source))
+        while not engine.store.inbox(task_id=task_id):
+            await asyncio.sleep(0.01)
+        waiting.cancel()
+        raise SimulatedCrash("agent.session")
+
+    monkeypatch.setattr(engine, "_ask_live", dying)
+    crash_mid_session(engine, t.id)
+    assert engine.store.inbox(task_id=t.id)[0].payload["live"] is True
+
+    e2 = restart(engine)
+    assert e2.store.task(t.id).status == Status.NEEDS_INPUT
+    (item,) = e2.store.inbox(task_id=t.id)
+    assert item.type == InboxType.QUESTION and item.payload["live"] is False
+    assert statuses(e2, t.id)[-1] == ("running", "needs_input", "system")
+    run(e2.wait_idle())
+    assert e2.store.task(t.id).status == Status.NEEDS_INPUT    # nothing starts until the answer
+
+    async def answer():
+        await e2.respond(item.id, {"answers": {"q1": "Blue"}})
+        await e2.wait_idle()
+
+    run(answer())
+    assert_landed(e2, repo, t.id, "src/colour.txt")
+    assert "Blue" in (repo / ".workgang/context/decisions.md").read_text(encoding="utf-8")
+    assert "The user answered" in e2.runner.calls[-1]["message"]
+
+
+def test_killed_mid_session_and_worktree_deleted_meanwhile(engine, repo):
+    t = engine.create_task(plan_of(engine).id, "Feature", "build",
+                           "fake: write src/a.txt a\nfake: commit add a\nfake: crash\nfake: write src/b.txt b")
+    crash_mid_session(engine, t.id)
+    rmtree(engine.git.worktree_path(t.id))           # someone cleaned up while Workgang was down
+
+    e2 = restart(engine)
+    assert e2.store.task(t.id).status == Status.READY and branch_exists(repo, t.id)
+    run(e2.wait_idle())
+    (ev,) = events(e2, t.id, "reconcile", code="worktree_recreated")
+    assert ev["data"]["branch_kept"] is True
+    assert "worktree was missing" in e2.runner.calls[-1]["message"]
+    assert_landed(e2, repo, t.id, "src/a.txt", "src/b.txt")
+
+
+# ==== a worktree missing or deleted by hand ======================================================================
+ASK_THEN_MORE = "fake: write src/a.txt a\nfake: commit add a\nfake: ask Go on?\nfake: write src/b.txt b"
+
+
+def _to_question(engine):
+    t = engine.create_task(plan_of(engine).id, "Feature", "build", ASK_THEN_MORE)
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.NEEDS_INPUT
+    return t
+
+
+def _answer(engine, task_id):
+    async def go():
+        (item,) = engine.store.inbox(task_id=task_id)
+        await engine.respond(item.id, {"answers": {"q1": "yes"}})
+        await engine.wait_idle()
+    run(go())
+
+
+def test_worktree_deleted_by_hand_is_recreated_from_its_branch(engine, repo):
+    t = _to_question(engine)
+    (engine.git.worktree_path(t.id) / "scratch.txt").write_text("uncommitted\n", encoding="utf-8")
+    rmtree(engine.git.worktree_path(t.id))
+
+    _answer(engine, t.id)
+    (ev,) = events(engine, t.id, "reconcile", code="worktree_recreated")
+    assert ev["data"]["branch_kept"] is True and ev["actor"] == "system"
+    msg = engine.runner.calls[-1]["message"]
+    assert "worktree was missing" in msg and "Uncommitted changes" in msg and "The user answered" in msg
+    assert_landed(engine, repo, t.id, "src/a.txt", "src/b.txt")
+    assert not (repo / "scratch.txt").exists()
+
+
+def test_worktree_and_branch_deleted_by_hand_restart_from_main(engine, repo):
+    t = _to_question(engine)
+    rmtree(engine.git.worktree_path(t.id))
+    git(repo, "worktree", "prune")
+    git(repo, "branch", "-D", f"workgang/{t.id}")
+
+    _answer(engine, t.id)
+    (ev,) = events(engine, t.id, "reconcile", code="worktree_recreated")
+    assert ev["data"]["branch_kept"] is False
+    assert "earlier commits" in engine.runner.calls[-1]["message"]   # the session is told its work is gone
+    # the scripted session does not redo its first steps, so only its later work lands: no lost-work surprise
+    # beyond what the session was told
+    assert_landed(engine, repo, t.id, "src/b.txt")
+    assert not (repo / "src" / "a.txt").exists()
+
+
+def test_half_deleted_worktree_folder_is_replaced(engine, repo):
+    """The worktree's .git file is gone but some files are left (an interrupted delete): git refuses to add a worktree
+    on a non-empty folder, so the leftovers are cleared first instead of the task failing."""
+    t = _to_question(engine)
+    wt = engine.git.worktree_path(t.id)
+    (wt / ".git").unlink()
+    assert wt.exists() and not engine.git.worktree_exists(t.id)
+
+    _answer(engine, t.id)
+    assert events(engine, t.id, "reconcile", code="worktree_recreated")
+    assert_landed(engine, repo, t.id, "src/a.txt", "src/b.txt")
+
+
+# ==== a stale or unknown agent session id on resume =============================================================
+def test_unknown_session_on_resume_starts_a_fresh_session(engine, repo):
+    fake = FakeRunner(strict_sessions=True)
+    e = restart(engine, fake)
+    t = _to_question(e)
+    old = e.store.task(t.id).session_id
+    fake.forget(old)                                  # the agent lost the transcript
+
+    _answer(e, t.id)
+    lost = [r for r in e.store.runs(task_id=t.id) if r["result"] == "session_lost"]
+    assert len(lost) == 1 and lost[0]["session_id"] == old
+    (ev,) = events(e, t.id, "reconcile", code="session_lost")
+    assert ev["data"]["session_id"] == old
+    starts = [s["data"] for s in events(e, t.id, "run_start")]
+    assert [s["resume"] for s in starts] == [False, True, False] and starts[-1]["session_lost"] is True
+    stale_call, fresh_call = fake.calls[-2:]
+    assert stale_call["stale"] == old and "stale" not in fresh_call
+    # a fresh session gets the full briefing, with what happened meanwhile
+    assert "Feature" in fresh_call["message"] and "The user answered" in fresh_call["message"]
+    assert len(fresh_call["message"]) > len(stale_call["message"])
+    assert e.store.task(t.id).status == Status.DONE and e.store.task(t.id).error == ""
+    assert events(e, t.id, "session", event="failed", code="backend_error")   # the refusal is in the history
+    assert_landed(e, repo, t.id, "src/b.txt")
+
+
+def test_unknown_session_after_a_restart_on_another_machine(engine, repo):
+    """Killed mid-session; the new process's agent has none of the old transcripts."""
+    fake = FakeRunner(strict_sessions=True)
+    e1 = restart(engine, fake)
+    t = e1.create_task(plan_of(e1).id, "Feature", "build",
+                       "fake: write src/a.txt a\nfake: commit add a\nfake: crash\nfake: write src/b.txt b")
+    crash_mid_session(e1, t.id)
+    fake.known.clear()
+
+    e2 = restart(e1, fake)
+    run(e2.wait_idle())
+    assert events(e2, t.id, "reconcile", code="session_lost")
+    assert "Workgang restarted" in fake.calls[-1]["message"]       # the pending note goes into the fresh briefing
+    assert_landed(e2, repo, t.id, "src/a.txt", "src/b.txt")
+
+
+class RaisingResume(FakeRunner):
+    """A backend whose resume() itself raises for a session it doesn't know."""
+
+    async def resume(self, ref, message, spec, host):
+        if ref not in self.known:
+            raise RuntimeError(f"Session not found: {ref}")
+        return await super().resume(ref, message, spec, host)
+
+
+def test_resume_that_raises_for_an_unknown_session_starts_fresh(engine, repo):
+    fake = RaisingResume()
+    e = restart(engine, fake)
+    t = _to_question(e)
+    fake.forget(e.store.task(t.id).session_id)
+    _answer(e, t.id)
+    assert events(e, t.id, "reconcile", code="session_lost")
+    assert [r["result"] for r in e.store.runs(task_id=t.id)].count("session_lost") == 1
+    assert_landed(e, repo, t.id, "src/b.txt")
+
+
+def test_other_failures_of_a_resumed_session_are_not_mistaken_for_a_lost_session(engine, repo):
+    t = engine.create_task(plan_of(engine).id, "Feature", "build", "fake: ask Go on?\nfake: fail tests are red")
+    run(engine.wait_idle())
+    _answer(engine, t.id)
+    task = engine.store.task(t.id)
+    assert task.status == Status.ERROR and "tests are red" in task.error
+    assert task.session_id == f"fake-{t.id}-0"
+    assert not events(engine, t.id, "reconcile", code="session_lost")
+    assert engine.git.worktree_exists(t.id)                       # kept for the retry
+    (item,) = engine.store.inbox(task_id=t.id)
+    assert item.type == InboxType.ERROR
+    assert_history_legal(engine)
+
+
+# ==== the user's cancel at each lifecycle stage ===================================================================
+def assert_no_work_on_main(repo, main_before):
+    """main moved only for Workgang's own records (task specs, decisions), never with the task's work."""
+    assert git(repo, "merge-base", "--is-ancestor", main_before, "main") == ""
+    changed = git(repo, "diff", "--name-only", main_before, "main").splitlines()
+    assert all(f.startswith(".workgang/") for f in changed), changed
+
+
+def _assert_cancelled(engine, repo, task_id, main_before, prev):
+    assert engine.store.task(task_id).status == Status.CANCELLED
+    assert_no_work_on_main(repo, main_before)
+    assert f"workgang/pre-{task_id}" not in git(repo, "tag")
+    last = [s for s in statuses(engine, task_id) if s[1] == "cancelled"]
+    assert last == [(prev, "cancelled", "user")]
+    assert_disposed(engine, repo, task_id)
+
+
+def test_cancel_when_ready(engine, repo):
+    engine.set_mode(Mode.PAUSED)
+    t = engine.create_task(plan_of(engine).id, "Feature", "build")
+    engine.refresh()
+    assert engine.store.task(t.id).status == Status.READY
+    before = git(repo, "rev-parse", "main")
+    run(engine.task_action(t.id, "cancel"))
+    _assert_cancelled(engine, repo, t.id, before, "ready")
+    assert not engine.store.runs(task_id=t.id)
+
+
+def test_cancel_when_ready_after_a_restart_removes_the_kept_worktree(engine, repo):
+    t = engine.create_task(plan_of(engine).id, "Feature", "build",
+                           "fake: write src/a.txt a\nfake: commit add a\nfake: crash")
+    before = git(repo, "rev-parse", "main")
+    crash_mid_session(engine, t.id)
+    e2 = restart(engine)
+    e2.set_mode(Mode.PAUSED)
+    assert e2.store.task(t.id).status == Status.READY and e2.git.worktree_exists(t.id)
+    run(e2.task_action(t.id, "cancel"))
+    _assert_cancelled(e2, repo, t.id, before, "ready")
+
+
+def test_cancel_while_running(engine, repo):
+    t = engine.create_task(plan_of(engine).id, "Slow", "build",
+                           "fake: write src/a.txt a\nfake: commit add a\nfake: sleep 20")
+    before = git(repo, "rev-parse", "main")
+
+    async def go():
+        await engine.tick()
+        while not events(engine, t.id, "session", event="started"):
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.1)
+        await engine.task_action(t.id, "cancel")
+        await engine.wait_idle()
+
+    run(go())
+    _assert_cancelled(engine, repo, t.id, before, "running")
+    (r,) = engine.store.runs(task_id=t.id)
+    assert r["result"] == "cancelled"
+    assert events(engine, t.id, "session", event="interrupted", by="user")
+    assert t.id not in engine.running and t.id not in engine.sessions
+    assert not (repo / "src" / "a.txt").exists()
+
+
+def test_cancel_while_waiting_for_input(engine, repo):
+    before = git(repo, "rev-parse", "main")
+    t = _to_question(engine)
+    (item,) = engine.store.inbox(task_id=t.id)
+    run(engine.task_action(t.id, "cancel"))
+    _assert_cancelled(engine, repo, t.id, before, "needs_input")
+    closed = engine.store.inbox_item(item.id)
+    assert not closed.open and closed.response == {"closed": "cancel"}
+    with pytest.raises(ValueError):
+        run(engine.respond(item.id, {"answers": {"q1": "late"}}))
+
+
+def test_cancel_after_the_worktree_was_deleted_by_hand_deletes_the_branch(engine, repo):
+    before = git(repo, "rev-parse", "main")
+    t = _to_question(engine)
+    rmtree(engine.git.worktree_path(t.id))
+    assert branch_exists(repo, t.id)
+    run(engine.task_action(t.id, "cancel"))
+    _assert_cancelled(engine, repo, t.id, before, "needs_input")
+    # reopened, it starts from main, not from the cancelled work
+    engine.set_mode(Mode.PAUSED)
+    run(engine.task_action(t.id, "reopen"))
+    assert engine.store.task(t.id).status == Status.READY and not branch_exists(repo, t.id)
+
+
+def test_restart_deletes_the_branch_a_dead_cancel_left_behind(engine, repo):
+    """The process died between the cancel's status change and its clean-up: the worktree is an orphan (pruned) and
+    the branch is deleted by recover(), with a reconcile event."""
+    before = git(repo, "rev-parse", "main")
+    t = _to_question(engine)
+    engine.store.close_inbox_for(t.id, "cancel")
+    engine.store.set_status(t.id, Status.CANCELLED, actor="user", reason="the user chose cancel")
+
+    e2 = restart(engine)
+    (ev,) = events(e2, t.id, "reconcile", code="branch_deleted")
+    assert ev["data"]["branch"] == f"workgang/{t.id}"
+    _assert_cancelled(e2, repo, t.id, before, "needs_input")
+
+
+def test_cancel_while_merging(engine, repo, monkeypatch):
+    """The cancel arrives while the gate runs: honoured at the next step boundary, before the compare-and-swap."""
+    t = engine.create_task(plan_of(engine).id, "Feature", "build", "fake: write src/f.txt f\nfake: commit add f")
+    before = git(repo, "rev-parse", "main")
+    got = {}
+    real = engine.git.run_gate
+
+    def gate(task_id, *a, **k):
+        res = real(task_id, *a, **k)
+        got["during"] = engine.store.task(task_id).status
+        fut = asyncio.run_coroutine_threadsafe(engine.task_action(task_id, "cancel"), got["loop"])
+        got["after"] = fut.result(timeout=30).status
+        return res
+
+    monkeypatch.setattr(engine.git, "run_gate", gate)
+
+    async def go():
+        got["loop"] = asyncio.get_running_loop()
+        await engine.wait_idle()
+
+    run(go())
+    assert got["during"] == Status.MERGING and got["after"] == Status.MERGING    # requested, honoured later
+    _assert_cancelled(engine, repo, t.id, before, "merging")
+    (op,) = engine.store.merge_ops(t.id)
+    assert op["state"] == "ABORTED" and op["finished_at"] and op["cancel_requested"]
+    assert not (repo / "src" / "f.txt").exists()
+
+
+class FakeGitHub:
+    def __init__(self):
+        self.prs: dict[str, int] = {}
+        self.statuses: list[PrStatus] = []
+
+    def create_pr(self, branch, base, title, body, draft=False):
+        number = self.prs.setdefault(branch, 7 + len(self.prs))
+        return number, f"https://github.com/o/r/pull/{number}"
+
+    def status(self, number):
+        return self.statuses.pop(0) if self.statuses else PrStatus(state="OPEN", head_sha="x")
+
+    def failed_log(self, url, max_chars=6000):
+        return ""
+
+
+@pytest.mark.parametrize("action", ["cancel", "reject"])
+def test_cancel_or_reject_with_the_pull_request_open(engine, repo, tmp_path, action):
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+    git(repo, "remote", "add", "origin", str(origin))
+    git(repo, "push", "-u", "origin", "main")
+    engine.config.data["git"]["land"] = "pr"
+    engine.github = FakeGitHub()
+    t = engine.create_task(plan_of(engine).id, "Feature", "build", "fake: write src/f.txt f\nfake: commit add f")
+    before = git(repo, "rev-parse", "main")
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.PR_OPEN
+    assert git(origin, "branch", "--list", f"workgang/{t.id}") != ""
+
+    run(engine.task_action(t.id, action))
+    final = Status.CANCELLED if action == "cancel" else Status.REJECTED
+    assert engine.store.task(t.id).status == final
+    assert [s for s in statuses(engine, t.id) if s[1] == final] == [("pr_open", str(final), "user")]
+    assert_no_work_on_main(repo, before)
+    assert "src/f.txt" not in git(origin, "ls-tree", "-r", "--name-only", "main").splitlines()
+    # the pushed branch is deleted, which closes the pull request: nobody can merge the abandoned work
+    assert git(origin, "branch", "--list", f"workgang/{t.id}") == ""
+    (ev,) = events(engine, t.id, "pr", state="abandoned")
+    assert ev["data"]["number"] == 7 and ev["actor"] == "user"
+    (op,) = engine.store.merge_ops(t.id)
+    assert op["state"] == "ABORTED" and op["finished_at"]
+    assert_disposed(engine, repo, t.id)
+    run(engine.poll_prs(force=True))                  # a later poll leaves the task alone
+    assert engine.store.task(t.id).status == final

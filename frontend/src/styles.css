@@ -588,6 +588,35 @@ blockquote { margin: 0 0 0.3rem; padding: 0.2rem 0.5rem; border-left: 2px solid 
 .check-waive input { flex: 1; min-width: 18rem; }
 .check pre.code { max-height: 18rem; overflow: auto; }
 
+/* ---- task gate, integration gate, reviewer, human acceptance (T20) ---------------------------- */
+.gate-badges { display: inline-flex; flex-wrap: wrap; gap: 0.25rem; }
+.gate-badge { font: 600 0.72rem/1 var(--narrow); padding: 0.18rem 0.35rem; border-radius: var(--r); border: 1px solid var(--rule); }
+.gt-passed.gate-badge, .gate.gt-passed .gate-state { color: var(--green); background: var(--green-bg); border-color: transparent; }
+.gt-failed.gate-badge, .gate.gt-failed .gate-state, .gate-state.gt-failed { color: var(--brick); background: var(--brick-bg); border-color: transparent; }
+.gt-pending.gate-badge, .gate.gt-pending .gate-state { color: #8A6400; background: var(--amber-bg); border-color: transparent; }
+.gt-idle.gate-badge { color: var(--ink-2); }
+.gates { margin: 0.75rem 0 1rem; padding: 0.75rem 1rem; background: var(--sheet); border: 1px solid var(--rule-2); border-radius: var(--r); }
+.gates h3 { font-size: 1.05rem; }
+.gates h4 { font-size: 0.95rem; margin: 0.8rem 0 0.3rem; }
+.gate-grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: 0.6rem; }
+.gate { padding: 0.5rem 0.6rem; border: 1px solid var(--rule-2); border-top: 3px solid var(--slate); border-radius: var(--r); }
+.gate.gt-passed { border-top-color: var(--green); }
+.gate.gt-failed { border-top-color: var(--brick); }
+.gate.gt-pending { border-top-color: var(--amber); }
+.gate-head { display: flex; justify-content: space-between; align-items: baseline; gap: 0.5rem; }
+.gate-state { font: 600 0.75rem/1 var(--narrow); padding: 0.15rem 0.35rem; border-radius: var(--r); text-transform: uppercase; }
+.gate-what { font-size: 0.8rem; margin: 0.25rem 0; }
+.gate-detail { font-size: 0.85rem; margin: 0.2rem 0; }
+.gate-checks { list-style: none; margin: 0.2rem 0; padding: 0; font-size: 0.85rem; }
+.gate-check { font: 600 0.75rem/1 var(--narrow); }
+.gate-check.cs-passed { color: var(--green); }
+.gate-check.cs-failed, .gate-check.cs-timed_out, .gate-check.cs-error { color: var(--brick); }
+.gate-human { margin-right: 0.6rem; }
+.gate pre.code { max-height: 14rem; overflow: auto; }
+.candidates { list-style: none; margin: 0; padding: 0; }
+.candidate { padding: 0.45rem 0 0.45rem 0.6rem; border-left: 3px solid var(--brick); margin-bottom: 0.35rem; }
+.integration-panel { margin: 0.5rem 0 1rem; }
+
 /* Permissions page (T32) */
 .permissions { max-width: 72rem; }
 .grant-filters { align-items: flex-end; margin-bottom: 0.75rem; }

@@ -117,6 +117,10 @@ class Git:
         if self.worktree_exists(task_id):
             return path
         self.worktree_root.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            # what is left of a worktree deleted by hand (its .git file gone, a few files left): git refuses to
+            # add a worktree on a non-empty folder, and nothing in it is reachable from git any more
+            shutil.rmtree(path, onerror=_rm_readonly)
         self.run("worktree", "prune", check=False)
         br = self.branch(task_id)
         if self.run("rev-parse", "--verify", "--quiet", f"refs/heads/{br}", check=False).returncode == 0:
@@ -136,7 +140,20 @@ class Git:
             shutil.rmtree(path, onerror=_rm_readonly)
         self.run("worktree", "prune", check=False)
         if delete_branch:
-            self.run("branch", "-D", self.branch(task_id), check=False)
+            self.delete_branch(task_id)
+
+    def has_branch(self, task_id: str) -> bool:
+        return self.ref_exists(f"refs/heads/{self.branch(task_id)}")
+
+    def task_branches(self) -> set[str]:
+        """The task ids that have a ``workgang/<id>`` branch (integration branches are not tasks)."""
+        out = self.run("for-each-ref", "--format=%(refname)", f"refs/heads/{BRANCH_PREFIX}", check=False).stdout
+        prefix = f"refs/heads/{BRANCH_PREFIX}"
+        return {ln[len(prefix):] for ln in out.splitlines()
+                if ln.startswith(prefix) and "/" not in ln[len(prefix):]}
+
+    def delete_branch(self, task_id: str) -> None:
+        self.run("branch", "-D", self.branch(task_id), check=False)
 
     def prune_orphans(self, live_task_ids: set[str]) -> list[str]:
         removed = []
