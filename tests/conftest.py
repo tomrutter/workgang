@@ -23,6 +23,19 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(skip)
 
 
+@pytest.fixture(autouse=True)
+def _generous_wait_idle(monkeypatch):
+    """``Engine.wait_idle`` gives up after 30 seconds by default. That is only a safety net, and busy CI runners
+    (Windows, with tests spread over every CPU) can take longer than that for a healthy run, so tests wait up to
+    120 seconds. A test that passes returns as soon as the engine is idle, so this costs nothing."""
+    original = Engine.wait_idle
+
+    async def wait_idle(self, timeout: float = 120):
+        return await original(self, timeout)
+
+    monkeypatch.setattr(Engine, "wait_idle", wait_idle)
+
+
 def git(cwd, *args):
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
 
