@@ -17,7 +17,7 @@ git clone https://github.com/tomrutter/workgang
 cd workgang
 pip install -e ".[dev]"
 python scripts/build_frontend.py --typecheck   # install, build and type-check the UI, as CI does
-python -m pytest -q                            # engine tests use the fake runner; no API key needed
+python -m pytest -q -n auto                    # engine tests use the fake runner; no API key needed
 ```
 
 For UI work, run the backend and Vite's dev server side by side:
