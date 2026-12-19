@@ -5,6 +5,7 @@ All notable changes to Workgang are recorded here. The format follows [Keep a Ch
 ## [Unreleased]
 
 ### Added
+- `workgang data inspect | export | purge | reset` (T100): see what runtime data Workgang keeps, export it redacted, purge it by category and date (gone from the database files and, if asked, from backups), or reset a project's runtime state. See docs/backup-and-data.md.
 - The fake agent gains `fake: sh <command>` and `fake: complete` (finish now; a later run, such as gate feedback, continues with the next lines), so scripted demos can repair their own work.
 - Integration candidates are reproducible and say who is blamed and why (T94): cherry-picks keep the source commit's committer date, so the same tasks on the same main give the same candidate; the candidate records each task's validated, base and applied commits; a failure blames a task only when it fails alone, with the reason in its feedback, and a batch failure blames no one.
 - A consumer's briefing now shows each contract it builds on, as it is on main, with its producer.
