@@ -20,6 +20,7 @@ from workgang.models import TRANSITIONS, Status
 from workgang.store import Store
 
 ENTRY = Path(__file__).resolve().parent / "entry.py"
+FAKE_GH = Path(__file__).resolve().parent / "fake_gh.py"
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -27,10 +28,11 @@ def git(cwd: Path, *args: str) -> str:
 
 
 class Demo:
-    def __init__(self, root: Path, scenario: str):
+    def __init__(self, root: Path, scenario: str, land: str = "merge"):
         self.root = Path(root)
         self.scenario = scenario
-        self.repo = demos.seed(self.root, scenario)
+        self.land = land
+        self.repo = demos.seed(self.root, scenario, land=land)
         self.origin = self.root / "origin.git"
         self.markers = self.root / "markers"
         self.markers.mkdir()
@@ -38,12 +40,26 @@ class Demo:
         self.runs = 0
         self.kills = 0
         self._procs: list[subprocess.Popen] = []
+        self.bin = self.root / "bin"
+        if land == "pr":   # a fake GitHub CLI on PATH, merging pull requests into origin.git
+            self.bin.mkdir()
+            (self.bin / "gh").write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE_GH}" "$@"\n', encoding="utf-8")
+            (self.bin / "gh").chmod(0o755)
+            (self.bin / "gh.cmd").write_text(f'@"{sys.executable}" "{FAKE_GH}" %*\r\n', encoding="utf-8")
 
     # -- processes ------------------------------------------------------------------------------------------------
     def env(self) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items() if k not in ("WORKGANG_CI", "GITHUB_ACTIONS")}
         env["PYTHONUNBUFFERED"] = "1"
+        if self.land == "pr":
+            env["PATH"] = str(self.bin) + os.pathsep + env.get("PATH", "")
+            env["FAKE_GH_STATE"] = str(self.root / "gh-state.json")
+            env["FAKE_GH_ORIGIN"] = str(self.origin)
         return env
+
+    def pull_requests(self) -> dict:
+        f = self.root / "gh-state.json"
+        return json.loads(f.read_text(encoding="utf-8"))["prs"] if f.exists() else {}
 
     def command(self, *args: str, holds: tuple[str, ...] = ()) -> list[str]:
         argv = [sys.executable, str(ENTRY)]
@@ -82,12 +98,41 @@ class Demo:
         assert code == 0, f"workgang exited {code}:\n{self.last_log()}"
         return code
 
-    def hold(self, point: str, timeout: float = 120) -> subprocess.Popen:
-        """Start a run that stops at ``point`` (``name`` or ``name@N``) and return it once it is there."""
+    def run_until_settled(self, runs: int = 3, timeout: float = 180) -> None:
+        """Unattended runs until no task waits on a pull request. A run exits when nothing is running, which can be
+        while a pull request it opened is still open; the next run checks it (the fake ``gh`` merges on first look,
+        like a person merging between runs)."""
+        for _ in range(runs):
+            self.run(timeout=timeout)
+            s = self.store()
+            try:
+                waiting = [t.id for t in s.tasks() if str(t.status) == "pr_open"]
+            finally:
+                s.db.close()
+            if not waiting:
+                return
+        raise AssertionError(f"still waiting on pull requests after {runs} runs: {waiting}\n{self.last_log()}")
+
+    def cli(self, *args: str, timeout: float = 120) -> str:
+        """Run a short ``workgang`` command (no fault points) and return its standard output."""
+        r = subprocess.run(self.command(*args), cwd=self.root, env=self.env(), capture_output=True, text=True,
+                           encoding="utf-8", timeout=timeout)
+        assert r.returncode == 0, f"workgang {' '.join(args)} exited {r.returncode}:\n{r.stdout}{r.stderr}"
+        return r.stdout
+
+    def hold(self, point: str, timeout: float = 120, runs: int = 3) -> subprocess.Popen:
+        """Start a run that stops at ``point`` (``name`` or ``name@N``) and return it once it is there. A run that
+        ends cleanly first (idle, for example waiting on a pull request it will check next time) is followed by
+        another, up to ``runs``, as a person would start Workgang again."""
         p = self.start(holds=(point,))
         deadline = time.time() + timeout
         while not self.marker(point).exists():
             if p.poll() is not None:
+                p.log.close()  # type: ignore[attr-defined]
+                runs -= 1
+                if p.returncode == 0 and runs > 0:
+                    p = self.start(holds=(point,))
+                    continue
                 raise AssertionError(f"workgang exited {p.returncode} before reaching {point}:\n{self.last_log()}")
             if time.time() > deadline:
                 self.kill(p)
@@ -152,6 +197,13 @@ class Demo:
         finally:
             s.db.close()
         assert git(self.repo, "status", "--porcelain", "--untracked-files=no") == "", "checkout is not at main"
+        if self.land == "pr":
+            remote_main = git(self.origin, "rev-parse", "main")
+            assert subprocess.run(["git", "merge-base", "--is-ancestor", remote_main, "main"], cwd=self.repo,
+                                  capture_output=True).returncode == 0, "local main lost the remote's commits"
+            heads = [pr["head"] for pr in self.pull_requests().values()]
+            assert len(heads) == len(set(heads)), f"a task got a second pull request: {heads}"
+            assert all(pr["state"] == "MERGED" for pr in self.pull_requests().values())
         tests = subprocess.run(demos.gate_command(), shell=True, cwd=self.repo, capture_output=True, text=True)
         assert tests.returncode == 0, f"the project's tests fail on main:\n{tests.stdout}{tests.stderr}"
 

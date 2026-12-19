@@ -30,14 +30,16 @@ class Scenario:
     summary: str
     build: Callable[[Engine], None]
     max_tasks: int = 10
+    config: str = ""   # extra TOML appended to .workgang/config.toml
+    gate: str = ""     # extra keys for its [gate] table; "{gate}" stands for the project's test command (a TOML string)
 
 
 SCENARIOS: dict[str, Scenario] = {}
 
 
-def scenario(name: str, title: str, summary: str, max_tasks: int = 10):
+def scenario(name: str, title: str, summary: str, max_tasks: int = 10, config: str = "", gate: str = ""):
     def register(fn: Callable[[Engine], None]) -> Callable[[Engine], None]:
-        SCENARIOS[name] = Scenario(name, title, summary, fn, max_tasks)
+        SCENARIOS[name] = Scenario(name, title, summary, fn, max_tasks, config, gate)
         return fn
     return register
 
@@ -51,9 +53,10 @@ def gate_command(python: str = sys.executable) -> str:
     return f'"{Path(python).as_posix()}" -m pytest -q -p no:cacheprovider'
 
 
-def seed(root: Path, name: str, *, project: str = "inventory", remote: bool = True,
+def seed(root: Path, name: str, *, project: str = "inventory", remote: bool = True, land: str = "merge",
          python: str = sys.executable) -> Path:
-    """Create ``root/repo`` (and ``root/origin.git``) for scenario ``name``; return the repository path."""
+    """Create ``root/repo`` (and ``root/origin.git``) for scenario ``name``; return the repository path.
+    ``land="pr"`` lands through pull requests on ``origin`` (the end-to-end tests put a fake ``gh`` on PATH)."""
     sc = SCENARIOS[name]
     root = Path(root)
     repo = root / "repo"
@@ -72,9 +75,10 @@ def seed(root: Path, name: str, *, project: str = "inventory", remote: bool = Tr
     gate = gate_command(python).replace("\\", "\\\\").replace('"', '\\"')
     (repo / ".workgang" / "config.toml").write_text(
         f'schema = {SCHEMA_VERSION}\n'
-        f'[git]\nworktree_root = "{(root / "wt").as_posix()}"\n'
+        f'[git]\nworktree_root = "{(root / "wt").as_posix()}"\nland = "{land}"\n'
         f'[gate]\ncommands = ["{gate}"]\n'
-        '[claude]\nrunner = "fake"\n',
+        + (sc.gate.replace("{gate}", f'"{gate}"').replace("{python}", python) + "\n" if sc.gate else "")
+        + '[claude]\nrunner = "fake"\n' + ('[pr]\npoll_s = 1\n' if land == "pr" else "") + sc.config,
         encoding="utf-8", newline="\n")
     e = Engine(repo)
     try:
