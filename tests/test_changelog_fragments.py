@@ -1,5 +1,6 @@
 """Changelog fragments in changelog.d/ are valid towncrier fragments and render (changelog.d/README.md)."""
 import re
+import os
 import subprocess
 import sys
 import tomllib
@@ -36,6 +37,7 @@ def test_changelog_keeps_the_towncrier_marker():
 def test_towncrier_renders_a_draft():
     pytest.importorskip("towncrier")
     r = subprocess.run([sys.executable, "-m", "towncrier", "build", "--draft", "--version", "9.9.9"], cwd=ROOT,
-                       capture_output=True, text=True, encoding="utf-8", check=False)
+                       capture_output=True, text=True, encoding="utf-8", check=False,
+                       env={**os.environ, "PYTHONIOENCODING": "utf-8"})   # Windows consoles default to cp1252
     assert r.returncode == 0, r.stderr
     assert "## [9.9.9] - " in r.stdout
