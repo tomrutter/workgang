@@ -22,7 +22,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from . import auth, evidence, lan, timeline
+from . import auth, evidence, lan, metrics, timeline
 from .config import redact
 from .engine import Engine
 from .integration import INTEGRATION_ID, VERIFIED
@@ -1039,6 +1039,16 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
     async def ledger_costs(_r: Request) -> Response:
         return _json(await asyncio.to_thread(engine.ledger_summary))
 
+    async def metrics_view(r: Request) -> Response:
+        """Operational metrics from the event log (T46); ``?goal=G1`` and ``?since=7d`` (or an ISO date) filter."""
+        q = r.query_params
+        try:
+            since = metrics.parse_since(q.get("since") or None)
+        except ValueError as e:
+            return _err(e)
+        goal = q.get("goal") or None
+        return _json(await asyncio.to_thread(metrics.metrics, engine.store, goal=goal, since=since))
+
     async def ledger_commits(r: Request) -> Response:
         return _json(engine.ledger_commits(int(r.query_params.get("limit", 300))))
 
@@ -1234,6 +1244,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         Route("/api/rollback", rollback, methods=["POST"]),
         Route("/api/ledger/costs", ledger_costs),
         Route("/api/ledger/commits", ledger_commits),
+        Route("/api/metrics", metrics_view),
         Route("/api/caps", caps, methods=["GET", "PUT"]),
         Route("/api/caps/reset", caps_reset, methods=["POST"]),
         Route("/api/docs", docs_tree),

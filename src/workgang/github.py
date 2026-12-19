@@ -22,6 +22,17 @@ class GitHubError(RuntimeError):
     pass
 
 
+class GitHubNetworkError(GitHubError):
+    """gh could not reach GitHub (no network, DNS, a reset connection, GitHub's 5xx). Its message says "temporarily
+    unavailable", so the merge gate's ``is_transient`` retries it without using a fix attempt (T10)."""
+
+
+# What gh (Go's net/http) prints when GitHub can't be reached
+_NETWORK = re.compile(r"error connecting to|no such host|dial tcp|i/o timeout|connection (?:reset|refused|timed out)|"
+                      r"could not resolve host|network is unreachable|TLS handshake timeout|unexpected EOF|"
+                      r"HTTP 50[0234]|server error|temporarily unavailable", re.IGNORECASE)
+
+
 @dataclass
 class PrStatus:
     state: str                    # OPEN | MERGED | CLOSED
@@ -48,7 +59,11 @@ class GitHubCli:
         except subprocess.TimeoutExpired as e:
             raise GitHubError(f"gh {' '.join(args[:3])} timed out after {timeout:g}s") from e
         if p.returncode != 0:
-            raise GitHubError(f"gh {' '.join(args[:3])} failed: {(p.stderr or p.stdout).strip()[:2000]}")
+            err = (p.stderr or p.stdout).strip()[:2000]
+            if _NETWORK.search(err):
+                raise GitHubNetworkError(f"gh {' '.join(args[:3])} failed: GitHub is temporarily unavailable from "
+                                         f"here (network error): {err}")
+            raise GitHubError(f"gh {' '.join(args[:3])} failed: {err}")
         return p.stdout
 
     def available(self) -> str | None:

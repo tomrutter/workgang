@@ -9,6 +9,9 @@ directives (ask, review, permission) end the run; the next run (resume) continue
     fake: permission rm -rf build
     fake: propose [{"key":"a","title":"A","kind":"build"}]
     fake: fail something broke
+    fake: limit 30             # a usage limit that resets in 30 s (failed{rate_limited}, retry_at); bare: unknown reset
+    fake: auth token expired   # the sign-in expired (failed{auth})
+    fake: network              # the connection dropped (failed{network}); `disconnect` raises ConnectionResetError
     fake: block need credentials
     fake: sleep 0.2
     fake: noop                 # end the turn without signalling (exercises the nudge path)
@@ -27,8 +30,8 @@ for the run: the database stays as a killed process leaves it. The cursor has al
 on after it; a new instance starts the script again.
 
 ``FakeBackend(strict_sessions=True)`` resumes only sessions it started (or was told about through ``known``): any other
-session id ends the run at once with Claude Code's "No conversation found with session ID" failure, and ``forget(ref)``
-makes a session it started unknown again. That is how tests reach the stale-session path.
+session id ends the run at once with Claude Code's "No conversation found with session ID" failure (code
+``session_not_found``), and ``forget(ref)`` makes a session it started unknown again. That is how tests reach the stale-session path.
 
 Each run records the model and effort it was given in ``runner.calls``. ``FakeBackend(capabilities=...)`` (or an
 ``[agents.<name>]`` profile with ``type = "fake"`` and a ``capabilities`` table) declares less than the full set, and
@@ -44,6 +47,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -103,7 +107,7 @@ class FakeBackend(LegacyRunner):
                                "message": message, "stale": ref})
 
             async def lost(s: StreamSession) -> None:   # what Claude Code says for a transcript it doesn't have
-                s.fail("backend_error", f"No conversation found with session ID: {ref}")
+                s.fail("session_not_found", f"No conversation found with session ID: {ref}")
             return StreamSession(lost, backend=self.name, host=host, ref=ref, resumed=True)
         return self._session(spec, profiles.guard(host, spec, self.caps, self.name), ref, message)
 
@@ -288,9 +292,19 @@ class FakeBackend(LegacyRunner):
                 s.fail("backend_error", rest or "fake failure")
                 return
             elif verb == "limit":
+                # limit [seconds]: a usage limit that resets in that many seconds (none given: the backend doesn't say)
                 self._set_cursor(cwd, t.id, i + 1)
-                s.fail("rate_limited", "usage limit reached", retry_at=None)
+                s.fail("rate_limited", "usage limit reached" + (f"; retry after {rest} s" if rest else ""),
+                       retry_at=time.time() + float(rest) if rest else None)
                 return
+            elif verb == "auth":
+                s.fail("auth", rest or "OAuth token has expired. Please run /login")
+                return
+            elif verb == "network":
+                s.fail("network", rest or "API Error: Connection error (ECONNRESET)")
+                return
+            elif verb == "disconnect":   # the transport itself dies (an exception out of the session)
+                raise ConnectionResetError(rest or "[Errno 104] Connection reset by peer")
             elif verb == "block":
                 host.signal("blocked", {"reason": rest})
                 return
