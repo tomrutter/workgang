@@ -68,7 +68,8 @@ def cmd_init(args: argparse.Namespace) -> None:
 def cmd_serve(args: argparse.Namespace) -> None:
     import uvicorn
 
-    from .server import create_app
+    from .server import create_app, make_webauth, pairing_base_url
+    from .webauth import qr_terminal
 
     e = _engine(args)
     e.recover()
@@ -76,15 +77,26 @@ def cmd_serve(args: argparse.Namespace) -> None:
     port = args.port or int(e.config.get("server.port", 8765))
     e.config.data.setdefault("server", {})["port"] = port   # sessions' commands may not reach it (profiles)
     token = args.token or e.config.get("server.token", "")
-    if host not in ("127.0.0.1", "localhost", "::1") and not token:
+    beyond = host not in ("127.0.0.1", "localhost", "::1")
+    if beyond and not token:
         token = secrets.token_urlsafe(16)
-        print(f"Listening beyond localhost: generated access token {token}")
+        print("Listening beyond localhost: generated an access token for scripts (X-Workgang-Token).")
     # T34: without a token, changes need a fresh per-run control key that only this URL carries (never a
     # session's environment), so a session's `curl` can't approve its own permission requests
     key = "" if token or e.config.get("server.require_key", True) is False else secrets.token_urlsafe(24)
     shown = token or key
     url = f"http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}/" + (f"?token={shown}" if shown else "")
     print(f"Workgang {__version__} · {e.repo} · {url}")
+    webauth = make_webauth(e)
+    if beyond:
+        # a phone pairs with a short-lived, single-use code (T107); the token stays off the phone
+        p = webauth.new_pairing()
+        link = f"{pairing_base_url(e, host, port)}/pair?code={p.code}"
+        print(f"\nPair a phone (valid 10 minutes, once): scan the QR code or open\n  {link}\n"
+              f"or type {p.short} at {pairing_base_url(e, host, port)}/pair\n"
+              "More codes: Settings → Pair a phone in the web UI on this computer.")
+        if art := qr_terminal(link):
+            print(art)
     if host in ("0.0.0.0", "::") and not e.config.get("server.allowed_hosts"):
         print("Reaching it by a host name rather than an IP address (e.g. a Tailscale name)? "
               "Add the name to server.allowed_hosts.")
@@ -96,7 +108,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
         webbrowser.open(url)
     if key:
         print("Open this URL: it carries this run's control key. A page opened without it can look but not act.")
-    uvicorn.run(create_app(e, token=token, host=host, port=port, control_key=key), host=host, port=port,
+    uvicorn.run(create_app(e, token=token, host=host, port=port, control_key=key, webauth=webauth), host=host, port=port,
                 log_level="warning")
 
 

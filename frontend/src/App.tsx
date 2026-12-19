@@ -62,6 +62,7 @@ export function App() {
     document.title = n ? `(${n}) Workgang` : "Workgang";
   }, [snap?.inbox_count]);
 
+  if (!snap && error === "unauthorised") return <SignIn />;
   if (!snap) {
     return <div className="boot">{error ? <p className="error-text">Can't reach Workgang: {error}</p> : <p className="muted">Connecting to Workgang…</p>}</div>;
   }
@@ -124,6 +125,21 @@ export function App() {
           );
         })}
       </nav>
+    </div>
+  );
+}
+
+/** A device that isn't signed in: pair it from the computer running Workgang (T107). */
+function SignIn() {
+  return (
+    <div className="boot">
+      <div className="signin">
+        <h2>Sign in to Workgang</h2>
+        <p>This device isn't signed in. On the computer running Workgang, open <strong>Settings → Pair a phone</strong> and
+          scan the QR code with this device, or type the code it shows.</p>
+        <a className="button" href="/pair">Type a pairing code</a>
+        <p className="muted small">Scripts can still use the access token in an <code>X-Workgang-Token</code> header.</p>
+      </div>
     </div>
   );
 }

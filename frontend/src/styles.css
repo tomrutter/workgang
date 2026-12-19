@@ -677,3 +677,10 @@ code { overflow-wrap: anywhere; }
   .item header .right { margin-left: 0; }
   .item .row button, .item .row .button { flex: 1 1 auto; justify-content: center; }
 }
+
+/* ---- pairing and devices (T107, T108) ------------------------------------------------------- */
+.signin { max-width: 30rem; padding: 1.5rem; }
+.pairing { display: flex; gap: 1.25rem; align-items: flex-start; flex-wrap: wrap; background: var(--sheet);
+  border: 1px solid var(--rule); border-radius: var(--r); padding: 1rem; margin-bottom: 0.75rem; }
+.qr svg { display: block; width: 220px; height: 220px; }
+.pair-code { font: 600 1.8rem/1 var(--mono); letter-spacing: 0.15em; margin: 0.25rem 0 0.75rem; }

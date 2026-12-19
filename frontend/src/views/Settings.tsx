@@ -4,6 +4,7 @@ import { live } from "../live";
 import type { AgentsReport, DoctorCheck, Snapshot } from "../types";
 import { CapabilityMatrix } from "../components/Capabilities";
 import { browserNotifications, setBrowserNotifications } from "../live";
+import { Devices } from "./Devices";
 
 interface SettingsData {
   mode: string;
@@ -72,6 +73,7 @@ export function Settings({ snap }: { snap: Snapshot }) {
         </dl>
       </section>
       <Agents />
+      <Devices />
       <section>
         <h3>Notifications</h3>
         <p>{snap.config.notify ? "Webhook or desktop notifications are on for new inbox items." : "No webhook or desktop notifications ([notify] in config.toml)."}</p>
