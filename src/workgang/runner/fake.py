@@ -17,6 +17,16 @@ directives (ask, review, permission) end the run; the next run (resume) continue
     fake: mail out.txt         # write the messages received so far to out.txt
     fake: reviewer changes Add a test for x   # what a reviewer session says, in order (default approve)
     fake: tool WebFetch {"url": "https://example.com"}   # any tool call, checked through the host first
+    fake: crash                # the Workgang process dies here, mid-session (faults.SimulatedCrash)
+
+``crash`` raises :class:`workgang.faults.SimulatedCrash` out of the session, so nothing in the engine records an end
+for the run: the database stays as a killed process leaves it. The cursor has already moved past the line, so the same
+``FakeBackend`` instance (pass it to the restarted ``Engine``, like a real agent's transcript surviving on disk) carries
+on after it; a new instance starts the script again.
+
+``FakeBackend(strict_sessions=True)`` resumes only sessions it started (or was told about through ``known``): any other
+session id ends the run at once with Claude Code's "No conversation found with session ID" failure, and ``forget(ref)``
+makes a session it started unknown again. That is how tests reach the stale-session path.
 
 Each run records the model and effort it was given in ``runner.calls``. ``FakeBackend(capabilities=...)`` (or an
 ``[agents.<name>]`` profile with ``type = "fake"`` and a ``capabilities`` table) declares less than the full set, and
@@ -36,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import profiles
+from ..faults import SimulatedCrash
 from ..models import EFFORTS, Task
 from ..questions import format_answers, normalise
 from .host import LegacyRunner
@@ -58,8 +69,10 @@ FAKE_CAPABILITIES = Capabilities(
 class FakeBackend(LegacyRunner):
     name = "fake"
 
-    def __init__(self, capabilities: Capabilities | None = None, name: str = "") -> None:
+    def __init__(self, capabilities: Capabilities | None = None, name: str = "", strict_sessions: bool = False) -> None:
         self._cursor: dict[str, int] = {}
+        self.strict_sessions = strict_sessions
+        self.known: set[str] = set()     # session ids this backend started (strict_sessions resumes only these)
         self.calls: list[dict[str, Any]] = []
         self.mail: dict[str, list[str]] = {}
         self.summaries = 0
@@ -78,7 +91,19 @@ class FakeBackend(LegacyRunner):
     async def resume(self, ref: SessionRef, message: str, spec: SessionSpec, host: Host) -> StreamSession:
         if not self.caps.resume:
             raise unsupported(self.name, "resuming a session", "resume")
+        if self.strict_sessions and ref not in self.known:
+            t = spec.task or Task(id=spec.task_id, plan_id="", title=spec.task_id)
+            self.calls.append({"task": t.id, "model": spec.model, "effort": spec.effort, "role": spec.role,
+                               "message": message, "stale": ref})
+
+            async def lost(s: StreamSession) -> None:   # what Claude Code says for a transcript it doesn't have
+                s.fail("backend_error", f"No conversation found with session ID: {ref}")
+            return StreamSession(lost, backend=self.name, host=host, ref=ref, resumed=True)
         return self._session(spec, profiles.guard(host, spec, self.caps, self.name), ref, message)
+
+    def forget(self, ref: str) -> None:
+        """Make a session this backend started unknown (its transcript was lost)."""
+        self.known.discard(ref)
 
     def _session(self, spec: SessionSpec, host: Host, ref: str, message: str) -> StreamSession:
         t = spec.task or Task(id=spec.task_id, plan_id="", title=spec.task_id)
@@ -88,6 +113,7 @@ class FakeBackend(LegacyRunner):
         if spec.role == "reviewer":
             return StreamSession(lambda s: self._review(s, t, host), backend=self.name, host=host, live_messages=live)
         sid = ref or f"fake-{t.id}-{t.handoffs}"
+        self.known.add(sid)
         return StreamSession(lambda s: self._work(s, spec, t, host, sid, message), backend=self.name, host=host,
                              ref=ref, resumed=bool(ref), live_messages=live)
 
@@ -231,6 +257,8 @@ class FakeBackend(LegacyRunner):
                 await asyncio.sleep(float(rest or 0.1))
             elif verb == "noop":
                 return
+            elif verb == "crash":
+                raise SimulatedCrash("agent.session")
             elif verb == "note":
                 kind, _, text = rest.partition(" ")
                 s.progress("tool_result", host.signal("note", {"kind": kind, "text": text}))

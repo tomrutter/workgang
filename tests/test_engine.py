@@ -2204,3 +2204,41 @@ def test_review_feedback_without_a_session(engine, repo, tmp_path, flag):
     else:
         assert task.status == Status.PR_OPEN
         assert any(i.payload.get("kind") == "pr_feedback" for i in engine.store.inbox())
+
+
+# ---- run-time recovery (T9; the full scenarios are in tests/test_recovery_runtime.py) ------------------------------
+def test_resume_of_an_unknown_session_falls_back_to_a_fresh_session(engine, repo):
+    fake = FakeRunner(strict_sessions=True)
+    engine.runner = fake
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Ask", "build", "fake: ask Go on?\nfake: write src/x.txt x")
+
+    async def go():
+        await engine.wait_idle()
+        fake.forget(engine.store.task(t.id).session_id)
+        (item,) = engine.store.inbox()
+        await engine.respond(item.id, {"answers": {"q1": "yes"}})
+        await engine.wait_idle()
+
+    run(go())
+    assert engine.store.task(t.id).status == Status.DONE and (repo / "src" / "x.txt").exists()
+    assert any(e["type"] == "reconcile" and e["data"]["code"] == "session_lost" for e in engine.store.events(t.id))
+    assert [r["result"] for r in engine.store.runs(task_id=t.id)].count("session_lost") == 1
+
+
+def test_missing_worktree_is_recreated_with_a_note_for_the_session(engine, repo):
+    import shutil
+    from workgang.gitops import _rm_readonly
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Ask", "build", "fake: write src/a.txt a\nfake: commit a\nfake: ask Go on?")
+
+    async def go():
+        await engine.wait_idle()
+        shutil.rmtree(engine.git.worktree_path(t.id), onerror=_rm_readonly)
+        (item,) = engine.store.inbox()
+        await engine.respond(item.id, {"answers": {"q1": "yes"}})
+        await engine.wait_idle()
+
+    run(go())
+    assert engine.store.task(t.id).status == Status.DONE and (repo / "src" / "a.txt").exists()
+    assert "worktree was missing" in engine.runner.calls[-1]["message"]

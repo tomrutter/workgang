@@ -238,18 +238,28 @@ class Engine:
         """Reconcile tasks left mid-flight by a previous process. Open merge operations come first: each is checked
         against the repository and rolled back, recorded or resumed (``MergeOps.reconcile``); the resumptions start
         on the next tick, before any session. A task merging with no operation whose work is already on main is
-        finished; other active tasks go back to ready."""
+        finished; other active tasks go back to ready, except a session that died waiting for the answer to a live
+        question: that task waits for the answer (needs_input). Runs the dead process never ended are closed as
+        interrupted, and branches left behind by cancelled or rejected tasks are deleted (T9)."""
         try:
             self._resume = self.merger.reconcile()
         except GitError as e:
             self._resume = []
             self.warnings.append(f"could not reconcile merge operations: {e}")
+        self._close_dead_runs()
         open_ops = {op["task_id"] for op in self.store.merge_ops(open_only=True)}
         finishing = {ref for kind, ref in self._resume if kind == "finish"}
         for t in self.store.tasks():
             if t.id in open_ops or t.id in finishing:
                 continue
-            if t.status in ACTIVE:
+            asked = [it for it in self.store.inbox(task_id=t.id) if it.type == InboxType.QUESTION]
+            if t.status == Status.RUNNING and asked and not t.taken_over:
+                for it in asked:    # nobody is waiting live any more: the answer resumes the session
+                    if it.payload.get("live"):
+                        self.store.update_inbox_payload(it.id, live=False)
+                self.store.set_status(t.id, Status.NEEDS_INPUT, actor="system", code="restart",
+                                      reason="Workgang restarted while the session waited for an answer")
+            elif t.status in ACTIVE:
                 msg = ("Workgang restarted while you were working. Check the worktree state and continue the task."
                        if t.status == Status.RUNNING else
                        "Workgang restarted during the merge. Make sure everything is committed, then call complete_task again.")
@@ -267,8 +277,27 @@ class Engine:
             removed = self.git.prune_orphans(live)
             if removed:
                 log.info("pruned orphan worktrees: %s", removed)
+            # a process that died between a cancel's status change and its clean-up, or a worktree deleted by
+            # hand before the cancel, leaves the task's branch: a reopened task would start from that old work
+            dead = {t.id for t in self.store.tasks() if t.status in (Status.CANCELLED, Status.REJECTED)}
+            for tid in sorted((self.git.task_branches() & dead) - live):
+                self.git.delete_branch(tid)
+                self.store.emit("reconcile", {"code": "branch_deleted", "branch": self.git.branch(tid)},
+                                task_id=tid, actor="system",
+                                reason=f"deleted {self.git.branch(tid)}, left behind by a cancelled or rejected task")
         except GitError as e:
             self.warnings.append(str(e))
+
+    def _close_dead_runs(self) -> None:
+        """End the runs a killed process left open, with a session event saying so (the session is gone)."""
+        with self.store._lock:
+            rows = self.store.db.execute("SELECT id, task_id, session_id FROM runs WHERE ended_at IS NULL "
+                                         "ORDER BY id").fetchall()
+        for r in rows:
+            self.store.emit("session", {"event": "interrupted", "reason": "Workgang stopped during the session",
+                                        "by": "restart"},
+                            task_id=r["task_id"], actor="system", session_id=r["session_id"] or "", run_id=r["id"])
+            self.store.end_run(r["id"], result="interrupted")
 
     # ==== settings =============================================================================
     @property
@@ -1248,7 +1277,9 @@ class Engine:
                               reason="started a session" + (f" (handoff: {reason})" if reason else ""))
         try:
             backend = self.backend_for(t)
-            cwd = await asyncio.to_thread(self.git.create_worktree, t.id)
+            cwd, lost = await asyncio.to_thread(self._worktree_for, t)
+            if lost:
+                pending = "\n\n".join([lost, *([pending] if pending else [])])
             if t.consumes:   # T26: record which version of each consumed contract this run builds on
                 await asyncio.to_thread(contracts.pin, self, t)
         except Exception as e:
@@ -1270,7 +1301,28 @@ class Engine:
         model, effort = self.model_for(t)
         self.store.emit("run_start", {"message": message[:4000], "resume": resumes, "model": model,
                                       "effort": effort, "agent": t.agent}, task_id=t.id)
-        self.running[t.id] = self._track(asyncio.create_task(self._run(t.id, cwd, message), name=f"run-{t.id}"))
+        self.running[t.id] = self._track(asyncio.create_task(self._run(t.id, cwd, message, pending=pending),
+                                                             name=f"run-{t.id}"))
+
+    def _worktree_for(self, t: Task) -> tuple[Path, str]:
+        """The task's worktree, created if need be. A task that has run before (a session, or its branch) whose
+        worktree is gone was cleaned up by hand: it is recreated from the branch (or main, if that went too), the
+        event history says so, and the second value is a note for the session (T9)."""
+        if self.git.worktree_exists(t.id):
+            return self.git.worktree_path(t.id), ""
+        had_branch = self.git.has_branch(t.id)
+        cwd = self.git.create_worktree(t.id)
+        if not (t.session_id or had_branch):
+            return cwd, ""     # a first run
+        head = self.git.worktree_head(t.id)
+        base = f"its branch {self.git.branch(t.id)}" if had_branch else f"{self.git.main} (its branch was gone too)"
+        self.store.emit("reconcile", {"code": "worktree_recreated", "branch_kept": had_branch, "head": head},
+                        task_id=t.id, actor="system",
+                        reason=f"the worktree of {t.id} was missing; recreated from {base} at {head[:12]}")
+        return cwd, (f"Your worktree was missing (deleted outside Workgang) and has been recreated from {base} at "
+                     f"commit {head[:12]}. Uncommitted changes from earlier runs are gone"
+                     + ("" if had_branch else ", and so are earlier commits") +
+                     ". Check the worktree and git log before you continue.")
 
     def _warn_unknown_cost(self, t: Task, caps: Capabilities) -> None:
         """T38 decision 3, attended side: say once per agent that dollar caps can't see what it spends."""
@@ -1483,10 +1535,38 @@ class Engine:
             return None
         return validate
 
-    async def _run(self, task_id: str, cwd: Path, message: str) -> None:
+    async def _run(self, task_id: str, cwd: Path, message: str, pending: str = "") -> None:
+        """One run of the task's session. A resume the backend refuses because it doesn't know the session (its
+        transcript was deleted, or it came from another machine or agent) is not the task's failure: the session
+        id is dropped and the same run starts a fresh session with the full briefing plus ``pending`` (T9)."""
+        if not await self._run_once(task_id, cwd, message):
+            return
+        t = self.store.task(task_id)
+        if t is None or t.status != Status.RUNNING or t.taken_over:
+            self.running.pop(task_id, None)
+            return
+        old = t.session_id or ""
+        t = self.store.update_task(task_id, session_id=None, context_tokens=0)
+        self.store.emit("reconcile", {"code": "session_lost", "session_id": old}, task_id=task_id, actor="system",
+                        reason=f"the agent no longer knows session {old}; starting a fresh session with the full "
+                               "briefing")
+        queued = self.store.get_setting(f"mail:{task_id}", [])
+        if queued:
+            self.store.set_setting(f"mail:{task_id}", [])
+        now = "\n\n".join([*([pending] if pending else []), *queued])
+        fresh = ctxmod.build_prompt(self.repo, self.store, t, self.config, now=now)
+        model, effort = self.model_for(t)
+        self.store.emit("run_start", {"message": fresh[:4000], "resume": False, "session_lost": True,
+                                      "model": model, "effort": effort, "agent": t.agent}, task_id=task_id)
+        await self._run_once(task_id, cwd, fresh)
+
+    async def _run_once(self, task_id: str, cwd: Path, message: str) -> bool:
+        """Run one session to its end and act on the outcome. True (and nothing acted on): a resume failed because
+        the backend doesn't know the session; the caller starts a fresh one."""
         task = self.store.task(task_id)
         assert task is not None
         backend = self.backend_for(task)
+        resumes = bool(task.session_id) and backend.capabilities().resume
         spec = self._spec(task, cwd, message)
         host = self._host(task, spec)
         bridge = host.bridge
@@ -1497,8 +1577,8 @@ class Engine:
             self.store.emit("budget", {"usd": spec.budget_usd}, task_id=task_id)
         session: Session | None = None
         try:
-            if task.session_id and backend.capabilities().resume:
-                session = await backend.resume(task.session_id, message, spec, host)
+            if resumes:
+                session = await backend.resume(task.session_id or "", message, spec, host)
             else:
                 session = await backend.start(spec, host)
             self.sessions[task_id] = session
@@ -1513,11 +1593,19 @@ class Engine:
         except Exception as e:
             self._record_end(task_id, spec, session, "failed", code="crashed", message=f"{type(e).__name__}: {e}",
                              retry_at=None)
+            if resumes and _stale_session(str(e)):
+                self.store.end_run(run_id, result="session_lost")
+                self._stash_mail(task_id, session)
+                return True
             self.store.end_run(run_id, result="crashed")
             self.running.pop(task_id, None)
             self._stash_mail(task_id, session)
             self._fail(task_id, f"runner crashed: {type(e).__name__}: {e}", actor="backend")
-            return
+            return False
+        if resumes and terminal.event == "failed" and _stale_session(str(terminal.payload.get("message") or "")):
+            self.store.end_run(run_id, result="session_lost")
+            self._stash_mail(task_id, session)
+            return True
         self.running.pop(task_id, None)
         self._stash_mail(task_id, session)
         result = to_result(terminal, session.usage(), session.ref or task.session_id)
@@ -1534,6 +1622,7 @@ class Engine:
             log.exception("handling result failed")
             self._fail(task_id, f"internal error handling result: {e}", actor="system")
         self.poke()
+        return False
 
     async def _handle_result(self, task_id: str, bridge: Bridge, result: Any) -> None:
         t = self.store.task(task_id)
@@ -2612,8 +2701,12 @@ class Engine:
                 self.store.set_status(task_id, Status.REJECTED if action == "reject" else Status.CANCELLED,
                                       taken_over=False, actor="user", reason=f"the user chose {action}"
                                       + (f": {text}" if text else ""))
-            if self.git.worktree_exists(task_id):
+            # the branch goes too when the worktree is already gone (deleted by hand): else a reopened task would
+            # start again from the cancelled work
+            if self.git.worktree_exists(task_id) or self.git.has_branch(task_id):
                 await asyncio.to_thread(self.git.remove_worktree, task_id)
+            if t.status == Status.PR_OPEN and t.pr_number:
+                await self._abandon_pr(t, action)
             self._flag_dependants(task_id)
         elif action == "message":   # send a free-text message (live chat) to the session
             if not text:
@@ -2653,6 +2746,23 @@ class Engine:
         t2 = self.store.task(task_id)
         assert t2 is not None
         return t2
+
+    async def _abandon_pr(self, t: Task, action: str) -> None:
+        """A task cancelled or rejected with its pull request open: delete the pushed branch, which closes the pull
+        request on GitHub, so that nobody merges work Workgang has given up on (T9). Best effort."""
+        if not self.config.get("pr.delete_branch", True):
+            self.store.emit("warning", {"text": f"pull request #{t.pr_number} is still open: close it by hand "
+                                                f"(pr.delete_branch is off)"}, task_id=t.id)
+            return
+        remote = str(self.config.get("git.remote", "origin"))
+        try:
+            await asyncio.to_thread(self.git.delete_remote_branch, t.id, remote)
+        except GitError as e:
+            self.store.emit("warning", {"text": f"could not delete the branch of pull request #{t.pr_number}: {e}"},
+                            task_id=t.id)
+            return
+        self.store.emit("pr", {"state": "abandoned", "url": t.pr_url, "number": t.pr_number,
+                               "reason": f"the user chose {action}"}, task_id=t.id, actor="user")
 
     def _flag_dependants(self, task_id: str) -> None:
         deps = dag.dependants(self.store.tasks()).get(task_id, [])
@@ -2855,6 +2965,17 @@ def _item_words(item: Any) -> set[str]:
     parts = [str(q.get("question", "")) for q in p.get("questions") or [] if isinstance(q, dict)]
     parts += [str(p.get(k) or "") for k in ("summary", "describe", "reason", "body", "path")]
     return {w for w in re.findall(r"[a-z0-9_./-]{3,}", " ".join(parts).lower()) if w not in _STOPWORDS}
+
+
+# What agents say when asked to resume a session they have no transcript for (Claude Code: "No conversation found with
+# session ID: ..."). Matched case-insensitively against the failure of a resumed run only.
+STALE_SESSION_WORDS = ("no conversation found", "session not found", "unknown session", "no such session",
+                       "invalid session id")
+
+
+def _stale_session(message: str) -> bool:
+    low = message.lower()
+    return any(w in low for w in STALE_SESSION_WORDS)
 
 
 def _run_label(bridge: Bridge, result: Any) -> str:
