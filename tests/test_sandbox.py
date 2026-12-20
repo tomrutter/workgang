@@ -20,7 +20,9 @@ IMAGE = "example.org/agent:1"
 
 
 @pytest.fixture(autouse=True)
-def _fresh_cache():
+def _fresh_cache(monkeypatch):
+    if sys.platform == "win32":     # the unit tests describe Linux and macOS; native Windows has its own test below
+        monkeypatch.setattr(sandbox, "_platform", lambda: "linux")
     sandbox.clear_cache()
     yield
     sandbox.clear_cache()

@@ -255,8 +255,7 @@ def git_mounts(worktree: Path, common_dir: Path | None) -> list[Mount]:
     if common_dir is None:
         return []
     common = str(common_dir)
-    wt = str(worktree)
-    if common == wt or common.startswith(wt.rstrip("/") + "/"):
+    if Path(common_dir).is_relative_to(Path(worktree)):
         mounts: list[Mount] = []          # inside the worktree mount already
     else:
         mounts = [Mount(common, common)]

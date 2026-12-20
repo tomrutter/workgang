@@ -214,11 +214,16 @@ def run_minutes(r: dict[str, Any], now: float | None = None) -> float:
 def charged_usd(r: dict[str, Any], fallback: float | None = None) -> float | None:
     """What a run counts for against dollar caps (T45). A known cost (reported, estimated, local) counts as itself.
     An unknown one counts as the dollar allowance the run was started with (``budget_usd``): the most it was allowed
-    to spend. A run started with no allowance (no dollar cap applied then) counts as ``fallback``; None means there
+    to spend, except a run ``interrupted`` because Workgang itself stopped, which counts as nothing. A run started with no allowance (no dollar cap applied then) counts as ``fallback``; None means there
     is nothing to charge it at, and callers treat the cap it falls under as reached."""
     if r.get("cost_usd") is not None:
         return float(r["cost_usd"])
     if r.get("cost_source") == pricing.LOCAL:
+        return 0.0
+    if r.get("result") == "interrupted":
+        # Workgang itself stopped (crash, kill, restart) before the backend could report: the session's spend so far
+        # is lost with it. Charging the whole allowance here would let one crash use up a day's unattended budget,
+        # so such a run counts as nothing; the restarted session is charged as usual.
         return 0.0
     if r.get("budget_usd") is not None:
         return float(r["budget_usd"])

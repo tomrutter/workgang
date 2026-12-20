@@ -66,7 +66,7 @@ Mode caps other than tasks and spending are set in the config or through `Engine
 
 A run whose cost is unknown (`unavailable`: the agent reported no cost and Workgang could not estimate one from its tokens) is **never counted as $0** against a dollar cap. The policy:
 
-1. A finished run with an unknown cost counts as **the dollar allowance it was started with**: the most it was allowed to spend. Two such runs started with a $0.50 session cap use up a $1 daily cap.
+1. A finished run with an unknown cost counts as **the dollar allowance it was started with**: the most it was allowed to spend. Two such runs started with a $0.50 session cap use up a $1 daily cap. The exception is a run that was interrupted because Workgang itself stopped (a crash, a kill, a restart) or you stopped it: whatever it had reported so far counts, and nothing more, so one crash doesn't use up the day's unattended budget.
 2. A run started with **no dollar allowance** (no dollar cap applied when it started) has nothing to be charged at. A dollar cap that covers it counts as **reached** until it is reset (mode caps) or the day ends, rather than assuming the run was free.
 3. A run that is still going has no cost yet. Its own allowance limits it while it runs (where the agent enforces dollar budgets), and its cost counts once it ends.
 
