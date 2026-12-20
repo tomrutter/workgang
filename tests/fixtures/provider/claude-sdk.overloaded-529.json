@@ -1,0 +1,18 @@
+{
+  "backend": "claude-sdk",
+  "source": "https://docs.anthropic.com/en/api/errors (529 overloaded_error)",
+  "sdk": [
+    {
+      "result": {
+        "is_error": true,
+        "subtype": "success",
+        "api_error_status": 529,
+        "result": "API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}"
+      }
+    }
+  ],
+  "expect": {
+    "code": "rate_limited",
+    "retry_after_s": null
+  }
+}

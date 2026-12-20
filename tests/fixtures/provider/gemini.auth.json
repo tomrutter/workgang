@@ -1,0 +1,10 @@
+{
+  "backend": "cli",
+  "stream": "stderr",
+  "exit_code": 1,
+  "source": "Gemini CLI when the Google sign-in is refused (Google API 401 UNAUTHENTICATED)",
+  "output": "[API Error: {\"error\":{\"code\":401,\"message\":\"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential.\",\"status\":\"UNAUTHENTICATED\"}}]\n",
+  "expect": {
+    "code": "auth"
+  }
+}

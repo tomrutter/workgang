@@ -1,0 +1,11 @@
+{
+  "backend": "cli",
+  "stream": "stderr",
+  "exit_code": 1,
+  "source": "https://github.com/google-gemini/gemini-cli/issues/22545 and discuss.ai.google.dev reports: the generic 429 body",
+  "output": "[API Error: {\"error\":{\"code\":429,\"message\":\"Resource has been exhausted (e.g. check quota).\",\"errors\":[{\"reason\":\"rateLimitExceeded\"}],\"status\":\"RESOURCE_EXHAUSTED\"}}]\n",
+  "expect": {
+    "code": "rate_limited",
+    "retry_after_s": null
+  }
+}

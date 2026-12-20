@@ -209,9 +209,11 @@ _FAILURE_WORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("auth", ("authentication_error", "authentication failed", "invalid api key", "invalid x-api-key",
               "oauth token has expired", "token has expired", "token expired", "please run /login", "not logged in",
               "login required", "unauthorized", "invalid bearer token", "credentials have expired",
-              "permission_error: invalid")),
+              "permission_error: invalid", "invalid authentication credentials", "unauthenticated",
+              "refresh token has expired", "sign in again")),
     ("rate_limited", ("usage limit", "rate limit", "rate_limit", "overloaded", "limit reached", "too many requests",
-                      "quota exceeded")),
+                      "quota exceeded", "hit your limit", "resource_exhausted", "resource has been exhausted",
+                      "ratelimitexceeded", "exhausted your capacity")),
     ("network", ("connection error", "connection reset", "connection refused", "connection aborted",
                  "connection closed", "connection timed out", "network is unreachable", "could not resolve host",
                  "name or service not known", "getaddrinfo", "no such host", "temporary failure in name resolution",
@@ -219,8 +221,17 @@ _FAILURE_WORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
                  "fetch failed", "apiconnectionerror", "remote end closed", "broken pipe", "tls handshake timeout")),
 )
 _STATUS_CODES = {401: "auth", 403: "auth", 429: "rate_limited", 529: "rate_limited"}
-_RETRY_AFTER = re.compile(r"retry[- ]after[\"':= ]+(\d+(?:\.\d+)?)|try again in (\d+(?:\.\d+)?) ?(s|sec|second|"
-                          r"m|min|minute|h|hour)", re.IGNORECASE)
+# How agents say when a limit resets (T92: from recorded responses): a retry-after header; "try again in 4 days 2 hours",
+# "Please retry in 39.8s", "reset after 2h47m"; Claude Code's "usage limit reached|<epoch>"; "resets 3pm" (local).
+_RETRY_AFTER = re.compile(r"retry[- ]after[\"':= ]+(\d+(?:\.\d+)?)", re.IGNORECASE)
+_UNIT = r"(?:d|days?|h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)(?![a-z])"
+_RETRY_IN = re.compile(rf"(?:try again|retry|reset|resets) (?:in|after) ((?:\d+(?:\.\d+)? ?{_UNIT}[ ,]*(?:and )?)+)",
+                       re.IGNORECASE)
+_PART = re.compile(rf"(\d+(?:\.\d+)?) ?({_UNIT})", re.IGNORECASE)
+_EPOCH = re.compile(r"limit reached\|(\d{10})")
+_RESETS_AT = re.compile(r"resets(?: at)? (\d{1,2})(?::(\d{2}))? ?(am|pm)(?![a-z])(?: \(([A-Za-z_]+/[A-Za-z_/]+)\))?",
+                        re.IGNORECASE)
+_SECONDS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
 
 
 def classify_failure(message: str, status: int | None = None) -> str | None:
@@ -245,16 +256,35 @@ def classify_exception(exc: BaseException) -> str | None:
 
 
 def retry_after(message: str, now: float | None = None) -> float | None:
-    """When a rate limit resets, from a ``retry-after: 30`` header or "try again in 5 minutes" in the error text, as
-    an epoch time; None when the text doesn't say."""
-    m = _RETRY_AFTER.search(message or "")
-    if not m:
-        return None
+    """When a rate limit resets, as an epoch time, from what the agent said (see the patterns above); None when it
+    doesn't say. A clock time without a date ("resets 3pm") is the next such time, in the zone named after it when
+    there is one, else on this machine's clock."""
+    import datetime as _dt
+    text = message or ""
     base = time.time() if now is None else now
-    if m.group(1):
+    if m := _RETRY_AFTER.search(text):
         return base + float(m.group(1))
-    unit = (m.group(3) or "s").lower()[0]
-    return base + float(m.group(2)) * {"s": 1, "m": 60, "h": 3600}[unit]
+    if m := _RETRY_IN.search(text):
+        secs = sum(float(n) * _SECONDS[u[0].lower()] for n, u in _PART.findall(m.group(1)))
+        if secs > 0:
+            return base + secs
+    if m := _EPOCH.search(text):
+        return float(m.group(1))
+    if m := _RESETS_AT.search(text):
+        hour = int(m.group(1)) % 12 + (12 if m.group(3).lower() == "pm" else 0)
+        tz = None
+        if m.group(4):   # "resets 3pm (Europe/London)": that zone, when this machine knows it
+            try:
+                from zoneinfo import ZoneInfo
+                tz = ZoneInfo(m.group(4))
+            except Exception:  # noqa: BLE001 - no tz database (Windows without tzdata): the local clock
+                tz = None
+        local = _dt.datetime.fromtimestamp(base, tz) if tz else _dt.datetime.fromtimestamp(base).astimezone()
+        at = local.replace(hour=hour, minute=int(m.group(2) or 0), second=0, microsecond=0)
+        if at.timestamp() <= base:
+            at += _dt.timedelta(days=1)
+        return at.timestamp()
+    return None
 
 
 class UnsupportedOperation(BackendError, ValueError):

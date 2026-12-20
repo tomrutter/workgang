@@ -144,14 +144,18 @@ def test_batch_failure_in_ask_mode_holds_both_and_asks_once(engine, repo, tmp_pa
         assert op["state"] == "AWAITING_INTEGRATION" and op["held"] == 1
         assert engine.schedule_reason(t.id)["rule"] == "needs_human"
     items = [i for i in engine.store.inbox() if i.payload.get("kind") == "integration_batch"]
-    assert len(items) == 1 and items[0].payload["tasks"] == [a.id, b.id]
+    # the batch is in queue order, which is whichever session finished first (both run at once)
+    order = items[0].payload["tasks"]
+    assert len(items) == 1 and sorted(order) == sorted([a.id, b.id])
+    first, second = order
+    second_file = {a.id: "a.txt", b.id: "b.txt"}[second]
 
     async def decide():
         await engine.respond(items[0].id, {"action": "split"})
         await engine.wait_idle()
 
-    run(decide())
-    assert engine.store.task(a.id).status == Status.DONE and "b.txt" not in main_files(repo)
+    run(decide())   # split: retried alone in the same order, so the first lands and the second can't join it
+    assert engine.store.task(first).status == Status.DONE and second_file not in main_files(repo)
 
 
 def test_task_gate_and_integration_gate_are_separate_evidence(engine, repo, tmp_path):

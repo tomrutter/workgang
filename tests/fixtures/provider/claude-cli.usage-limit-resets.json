@@ -1,0 +1,15 @@
+{
+  "backend": "cli",
+  "stream": "stdout",
+  "exit_code": 1,
+  "source": "Claude Code's current usage-limit line ('You've hit your limit · resets <time> (<zone>)')",
+  "output": "You've hit your limit · resets 3pm (Europe/London)\n",
+  "expect": {
+    "code": "rate_limited",
+    "resets_at": {
+      "hour": 15,
+      "minute": 0,
+      "zone": "Europe/London"
+    }
+  }
+}
