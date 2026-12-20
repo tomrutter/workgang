@@ -504,3 +504,65 @@ def test_gates_off_without_integration_and_human_gate_from_checks(engine):
         assert g["human"]["state"] == "passed" and g["human"]["waived"] == 1
         assert c.get("/api/integration").json()["enabled"] is False
         assert "gates" not in {x["id"]: x for x in c.get("/api/state").json()["tasks"]}[plain.id]
+
+
+# ---- /api/v1 from the service registry (T52), legacy /api/... as aliases ---------------------------------------
+def test_v1_round_trip_and_error_shape(engine):
+    from workgang.service import OPERATIONS
+    app = create_app(engine, start_engine=False)
+    paths = {(r.path, m) for r in app.routes if getattr(r, "methods", None) for m in r.methods}
+    for o in OPERATIONS:
+        assert (f"/api/v1{o.path}", o.method) in paths, o.name
+    with TestClient(app, base_url=LOCAL) as c:
+        assert c.get("/api/v1/ping").json()["api_version"] == 1
+        g = c.post("/api/v1/goals", json={"title": "G", "auto_plan": False})
+        assert g.status_code == 201 and "deprecation" not in g.headers
+        p = c.post("/api/v1/plans", json={"goal_id": g.json()["id"], "title": "P", "with_planner": False}).json()
+        t = c.post("/api/v1/tasks", json={"plan_id": p["id"], "title": "T", "kind": "external",
+                                          "deadline": "2027-03-01"}).json()
+        assert t["deadline"] == "2027-03-01"
+        engine.refresh()
+        assert c.get("/api/v1/status").json()["api_version"] == 1
+        listed = c.get("/api/v1/tasks", params={"status": "waiting_external,ready", "plan": p["id"]}).json()
+        assert [x["id"] for x in listed["items"]] == [t["id"]]
+        got = c.get(f"/api/v1/tasks/{t['id']}", params={"events": 1}).json()
+        assert len(got["events"]["items"]) == 1 and got["merge_ops"] == []
+        (item,) = c.get("/api/v1/inbox").json()["items"]
+        out = c.post(f"/api/v1/inbox/{item['id']}/respond", json={"response": {"note": "here"}}).json()
+        assert out == {"ok": True, "applied": [], "skipped": [], "standing": False}
+        assert c.put("/api/v1/mode", json={"mode": "unattended"}).json()["mode"] == "unattended"
+        assert c.post("/api/v1/pause").json()["mode"] == "paused"
+        assert c.post("/api/v1/resume", json={}).json()["mode"] == "attended"
+        t2 = c.post("/api/v1/tasks", json={"plan_id": p["id"], "title": "S"}).json()
+        assert c.post(f"/api/v1/tasks/{t2['id']}/cancel", json={}).json()["status"] == "cancelled"
+        assert c.patch(f"/api/v1/tasks/{t2['id']}", json={"priority": 2}).json()["priority"] == 2
+        # errors: {"error": {"code", "message", "details"}} with the status of their class
+        r = c.get("/api/v1/tasks/T99")
+        assert r.status_code == 404 and r.json()["error"]["code"] == "not_found"
+        assert r.json()["error"]["details"] == {"kind": "task", "id": "T99"}
+        r = c.post("/api/v1/tasks", json={"plan_id": p["id"], "title": "x", "colour": "red"})
+        assert r.status_code == 400 and r.json()["error"]["details"]["field"] == "colour"
+        r = c.post("/api/v1/goals", content="{not json", headers={"content-type": "application/json"})
+        assert r.status_code == 400 and r.json()["error"]["code"] == "bad_request"
+        r = c.post(f"/api/v1/tasks/{t['id']}/review", json={"verdict": "approve"})
+        assert r.status_code == 409 and r.json()["error"]["code"] == "no_open_item"
+        assert c.get("/api/v1/tasks", params={"bogus": "1"}).status_code == 400
+        # the legacy aliases keep the string error shape and say they are deprecated
+        r = c.get("/api/tasks/T99")
+        assert r.status_code == 404 and isinstance(r.json()["error"], str) and r.headers["deprecation"] == "true"
+        assert isinstance(c.get("/api/inbox").json(), list)
+        assert isinstance(c.get(f"/api/tasks/{t['id']}/events").json(), list)
+
+
+def test_v1_keeps_the_control_key_and_the_request_guard(engine):
+    app = create_app(engine, start_engine=False, port=8765, control_key="k3y")
+    with TestClient(app, base_url=LOCAL) as c:
+        assert c.get("/api/v1/status").status_code == 200          # reads need no key
+        assert c.get("/api/v1/settings").json()["config"]
+        r = c.post("/api/v1/pause")
+        assert r.status_code == 401 and r.json()["error"]["code"] == "unauthorised"
+        assert c.post("/api/v1/pause", headers={"x-workgang-token": "k3y"}).status_code == 200
+        r = c.post("/api/v1/resume", json={}, headers={"x-workgang-token": "k3y", "origin": "https://evil.test"})
+        assert r.status_code == 403 and r.json()["error"]["code"] == "forbidden_origin"
+        r = c.put("/api/settings", json={"max_parallel": 3})            # legacy shape on the alias
+        assert r.status_code == 401 and "control key" in r.json()["error"]
