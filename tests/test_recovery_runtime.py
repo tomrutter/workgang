@@ -33,7 +33,7 @@ from workgang import store as storemod
 from workgang.engine import Engine
 from workgang.faults import SimulatedCrash
 from workgang.github import GitHubNetworkError, PrStatus
-from workgang.gitops import _rm_readonly
+from workgang.gitops import GitError, _rm_readonly
 from workgang.models import TRANSITIONS, InboxType, Mode, Status
 from workgang.runner.fake import FakeRunner
 
@@ -723,6 +723,71 @@ def test_spec_file_write_fails_when_a_task_finishes(engine, repo, monkeypatch):
     assert git(repo, "status", "--porcelain") == ""        # written and committed on main
     assert "spec files written" in git(repo, "log", "--format=%s", "-1")
     assert events(engine, t.id, "reconcile", code="spec_written")
+
+
+def test_spec_commit_fails_on_a_full_disk_and_is_retried(engine, repo, monkeypatch):
+    """T91: the spec file was written but git could not commit it (the disk filled up between the two): the file
+    is queued like an unwritten one, and committed once git can write again, never left staged on main."""
+    t = engine.create_task(plan_of(engine).id, "Feature", "build", "fake: write src/a.txt a")
+    real = engine.git.commit_paths_on_main
+    full = {"on": True}
+
+    def commit(paths, message):
+        if full["on"] and "done" in message:
+            raise GitError("git commit failed (128): fatal: unable to write file: No space left on device")
+        if full["on"] and "after a write error" in message:
+            raise GitError("git commit failed (128): error: unable to write file .workgang/x.md")
+        return real(paths, message)
+
+    monkeypatch.setattr(engine.git, "commit_paths_on_main", commit)
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE
+    assert engine.store.get_setting("specs_unwritten") == [t.id]
+    run(engine.tick())                                     # git still refuses: kept for later
+    assert engine.store.get_setting("specs_unwritten") == [t.id]
+    full["on"] = False
+    run(engine.tick())
+    assert engine.store.get_setting("specs_unwritten") == []
+    assert git(repo, "status", "--porcelain") == ""
+    assert "Fake outcome" in git(repo, "show", f"main:.workgang/plans/{t.plan_id}/tasks/{t.id}.md")
+
+
+def test_worktree_creation_on_a_full_disk_puts_the_task_back_not_in_error(engine, repo, monkeypatch):
+    """T91: git cannot create the worktree because the disk is full. That is not the task's fault: it goes back
+    to ready (no error, no inbox item) and starts once there is room."""
+    t = engine.create_task(plan_of(engine).id, "Feature", "build", "fake: write src/a.txt a")
+    real = engine.git.create_worktree
+    full = {"on": True}
+
+    def create(task_id):
+        if full["on"]:
+            raise GitError("git worktree add failed (128): fatal: sha1 file 'index.lock' write error. "
+                           "Out of diskspace")
+        return real(task_id)
+
+    monkeypatch.setattr(engine.git, "create_worktree", create)
+    run(engine.tick())
+    assert engine.store.task(t.id).status == Status.RUNNING and t.id in engine._reclaim
+    assert not engine.store.inbox(task_id=t.id)
+    full["on"] = False
+    run(engine.wait_idle())                                # reclaimed: ready again, then started
+    assert_clean_finish(engine, repo, t.id, "src/a.txt")
+    assert events(engine, t.id, "reconcile", code="storage_error")
+
+
+def test_fail_is_all_or_nothing(engine, monkeypatch):
+    """T91: an error status is never recorded without its inbox item (a full disk between the two writes)."""
+    t = engine.create_task(plan_of(engine).id, "Feature", "build", "fake: write src/a.txt a")
+
+    def full(*a, **k):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    engine.store.set_status(t.id, Status.READY)
+    engine.store.set_status(t.id, Status.RUNNING)
+    monkeypatch.setattr(engine.store, "add_inbox", full)
+    with pytest.raises(sqlite3.OperationalError):
+        engine._fail(t.id, "boom")
+    assert engine.store.task(t.id).status == Status.RUNNING
 
 
 # ---- the network, during a session -------------------------------------------------------------------------------

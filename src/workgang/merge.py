@@ -110,12 +110,13 @@ IDLE_OPS = (S.QUEUED, S.AWAITING_CHECKS, S.AWAITING_PR, S.AWAITING_INTEGRATION) 
 
 MAX_MAIN_MOVES = 5                       # re-validations in a row before asking the user (decision T2/6)
 RETRY_DELAYS = (30.0, 120.0, 600.0)      # retryable failures: retried after these, then error + inbox (T2/6)
-# Failures worth retrying unchanged: lock files, timeouts, the network, GitHub's side, a busy database.
+# Failures worth retrying unchanged: lock files, timeouts, the network, GitHub's side, a busy database, a git that
+# was killed part-way (gitops: "git rebase was killed (exit 137)", T91).
 TRANSIENT = re.compile(
     r"index\.lock|\.lock'?: File exists|Unable to create .*\.lock|another git process|timed? ?out|"
     r"Could not resolve host|Connection (?:reset|refused|timed out|closed)|Network is unreachable|early EOF|"
     r"RPC failed|remote end hung up|HTTP 5\d\d|\b50[234]\b|rate limit|database is locked|SQLITE_BUSY|"
-    r"temporarily unavailable", re.IGNORECASE)
+    r"temporarily unavailable|git \w+ was killed", re.IGNORECASE)
 
 
 def is_transient(error: BaseException | str) -> bool:

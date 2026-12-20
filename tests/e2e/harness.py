@@ -10,6 +10,8 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -21,6 +23,7 @@ from workgang.store import Store
 
 ENTRY = Path(__file__).resolve().parent / "entry.py"
 FAKE_GH = Path(__file__).resolve().parent / "fake_gh.py"
+SHIM = Path(__file__).resolve().parent / "shim.py"
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -28,7 +31,7 @@ def git(cwd: Path, *args: str) -> str:
 
 
 class Demo:
-    def __init__(self, root: Path, scenario: str, land: str = "merge"):
+    def __init__(self, root: Path, scenario: str, land: str = "merge", shim: bool = False):
         self.root = Path(root)
         self.scenario = scenario
         self.land = land
@@ -41,18 +44,34 @@ class Demo:
         self.kills = 0
         self._procs: list[subprocess.Popen] = []
         self.bin = self.root / "bin"
-        if land == "pr":   # a fake GitHub CLI on PATH, merging pull requests into origin.git
+        self.shim_dir = self.root / "shim"
+        self.shim_hold = ""
+        self.logs = self.root          # where run<N>.log goes (the disk-full test keeps it off the full disk)
+        if land == "pr" or shim:
             self.bin.mkdir()
-            (self.bin / "gh").write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE_GH}" "$@"\n', encoding="utf-8")
+        gh = f'"{sys.executable}" "{FAKE_GH}"'
+        if shim:   # T91: git and gh behind tests/e2e/shim.py, which can hold or kill one chosen call (POSIX only)
+            self.shim_dir.mkdir()
+            real_git = shutil.which("git")
+            (self.bin / "git").write_text(f'#!/bin/sh\nexec "{sys.executable}" "{SHIM}" "{real_git}" "$@"\n',
+                                          encoding="utf-8")
+            (self.bin / "git").chmod(0o755)
+            gh = f'"{sys.executable}" "{SHIM}" "{sys.executable}" "{FAKE_GH}"'
+        if land == "pr":   # a fake GitHub CLI on PATH, merging pull requests into origin.git
+            (self.bin / "gh").write_text(f'#!/bin/sh\nexec {gh} "$@"\n', encoding="utf-8")
             (self.bin / "gh").chmod(0o755)
-            (self.bin / "gh.cmd").write_text(f'@"{sys.executable}" "{FAKE_GH}" %*\r\n', encoding="utf-8")
+            (self.bin / "gh.cmd").write_text(f'@{gh} %*\r\n', encoding="utf-8")
 
     # -- processes ------------------------------------------------------------------------------------------------
     def env(self) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items() if k not in ("WORKGANG_CI", "GITHUB_ACTIONS")}
         env["PYTHONUNBUFFERED"] = "1"
-        if self.land == "pr":
+        if self.bin.is_dir():
             env["PATH"] = str(self.bin) + os.pathsep + env.get("PATH", "")
+        if self.shim_dir.is_dir():
+            env["WG_SHIM_DIR"] = str(self.shim_dir)
+            env["WG_SHIM_HOLD"] = self.shim_hold
+        if self.land == "pr":
             env["FAKE_GH_STATE"] = str(self.root / "gh-state.json")
             env["FAKE_GH_ORIGIN"] = str(self.origin)
         return env
@@ -63,8 +82,9 @@ class Demo:
 
     def command(self, *args: str, holds: tuple[str, ...] = ()) -> list[str]:
         argv = [sys.executable, str(ENTRY)]
-        for h in holds:
-            argv += ["--hold", h, str(self.marker(h))]
+        for h in holds:   # "bulk-write@N": the Nth transaction becomes a large write that never ends (entry.py)
+            flag, spec = ("--bulk-write", h.partition("@")[2]) if h.startswith("bulk-write@") else ("--hold", h)
+            argv += [flag, spec, str(self.marker(h))]
         return argv + list(args)
 
     def marker(self, hold: str) -> Path:
@@ -73,7 +93,7 @@ class Demo:
     def start(self, *args: str, holds: tuple[str, ...] = ()) -> subprocess.Popen:
         """Start ``workgang <args>`` (default: an unattended run until idle)."""
         args = args or ("run", "--repo", str(self.repo), "--mode", "unattended", "--fake", "--timeout", "120")
-        log = open(self.root / f"run{self.runs + 1}.log", "w", encoding="utf-8")   # noqa: SIM115
+        log = open(self.logs / f"run{self.runs + 1}.log", "w", encoding="utf-8")   # noqa: SIM115
         p = subprocess.Popen(self.command(*args, holds=holds), cwd=self.root, env=self.env(),
                              stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         p.log = log  # type: ignore[attr-defined]
@@ -140,6 +160,45 @@ class Demo:
             time.sleep(0.05)
         return p
 
+    def hold_call(self, spec: str, timeout: float = 120, runs: int = 3) -> subprocess.Popen:
+        """Like :meth:`hold`, at a real subprocess call instead of a fault point: ``spec`` is ``word@N:mode`` for
+        tests/e2e/shim.py (``update-ref@1:after``). Returns the run once the call is held, died or was killed."""
+        word = spec.partition("@")[0]
+        for f in self.shim_dir.glob("*"):
+            if f.is_file():
+                f.unlink()
+        done = (self.shim_dir / f"{word}.held", self.shim_dir / f"{word}.killed")
+        self.shim_hold = spec
+        try:
+            p = self.start()
+            deadline = time.time() + timeout
+            while not any(f.exists() for f in done):
+                if p.poll() is not None:
+                    p.log.close()  # type: ignore[attr-defined]
+                    runs -= 1
+                    if p.returncode == 0 and runs > 0:
+                        p = self.start()
+                        continue
+                    raise AssertionError(f"workgang exited {p.returncode} before `{spec}`:\n{self.last_log()}")
+                if time.time() > deadline:
+                    self.kill(p)
+                    raise AssertionError(f"workgang never made the call `{spec}` in {timeout}s:\n{self.last_log()}")
+                time.sleep(0.05)
+        finally:
+            self.shim_hold = ""
+        return p
+
+    def kill_held_call(self, p: subprocess.Popen) -> None:
+        """Kill Workgang and the held call (the shim process whose id its marker holds)."""
+        self.kill(p)
+        for marker in self.shim_dir.glob("*.held"):
+            text = marker.read_text(encoding="utf-8").strip()
+            if text.isdigit():
+                try:
+                    os.kill(int(text), getattr(signal, "SIGKILL", signal.SIGTERM))
+                except OSError:
+                    pass   # already gone
+
     def kill(self, p: subprocess.Popen) -> None:
         """Kill the process outright (TerminateProcess on Windows, SIGKILL elsewhere): no clean-up runs."""
         if p.poll() is None:
@@ -154,7 +213,7 @@ class Demo:
                 self.kill(p)
 
     def last_log(self) -> str:
-        return (self.root / f"run{self.runs}.log").read_text(encoding="utf-8", errors="replace")[-6000:]
+        return (self.logs / f"run{self.runs}.log").read_text(encoding="utf-8", errors="replace")[-6000:]
 
     # -- state ----------------------------------------------------------------------------------------------------
     def store(self) -> Store:

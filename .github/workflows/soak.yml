@@ -1,0 +1,60 @@
+name: Soak
+
+# T91: seeded runs of tests/e2e/soak.py, each killing the real `workgang` process at random points of a landing
+# and of its recovery, restarting it every time. Nightly on Linux and macOS (the git shim it uses for killing
+# git is POSIX only), and by hand with a chosen seed. A failure prints its seed; replay it locally with
+#   python tests/e2e/soak.py --runs 1 --seed <seed>
+
+on:
+  schedule:
+    - cron: "43 3 * * *"
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: "Seeded runs per OS"
+        default: "25"
+      seed:
+        description: "First seed (empty: the date)"
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      WORKGANG_E2E_REPORTS: ${{ github.workspace }}/soak-reports
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Configure git identity for tests
+        run: |
+          git config --global user.email "ci@example.com"
+          git config --global user.name "CI"
+          git config --global init.defaultBranch main
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+      - name: Soak
+        shell: bash
+        run: |
+          seed="${{ inputs.seed }}"
+          if [ -z "$seed" ]; then seed=$(date -u +%Y%m%d)00; fi
+          python tests/e2e/soak.py --runs "${{ inputs.runs || '25' }}" --seed "$seed" | tee soak.log
+          rc=${PIPESTATUS[0]}
+          tail -n 1 soak.log >> "$GITHUB_STEP_SUMMARY"
+          grep -h "replay:" soak.log >> "$GITHUB_STEP_SUMMARY" || true
+          exit "$rc"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: soak-reports-${{ matrix.os }}
+          path: soak-reports/
+          if-no-files-found: ignore
