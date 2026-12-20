@@ -1,0 +1,10 @@
+{
+  "backend": "cli",
+  "stream": "stderr",
+  "exit_code": 1,
+  "source": "Codex CLI when its ChatGPT sign-in can no longer be refreshed",
+  "output": "[2026-12-20T10:00:00] ERROR: Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again.\n",
+  "expect": {
+    "code": "auth"
+  }
+}

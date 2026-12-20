@@ -1,0 +1,17 @@
+{
+  "backend": "claude-sdk",
+  "source": "https://github.com/anthropics/claude-code/issues/19078 and #33291: print mode and the Agent SDK report 'Failed to authenticate. API Error: 401 ...'",
+  "sdk": [
+    {
+      "result": {
+        "is_error": true,
+        "subtype": "success",
+        "api_error_status": 401,
+        "result": "Failed to authenticate. API Error: 401 {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"OAuth token has expired. Please obtain a new token or refresh your existing token.\"}}"
+      }
+    }
+  ],
+  "expect": {
+    "code": "auth"
+  }
+}
