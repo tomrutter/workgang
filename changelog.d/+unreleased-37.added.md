@@ -1,0 +1,1 @@
+The web UI can be added to a phone's home screen: a web app manifest (opening on the inbox, standalone, no token or session in its start URL), icons for Android and iOS, and the iOS home-screen tags. There is no service worker or offline mode.

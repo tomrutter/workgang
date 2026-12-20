@@ -1,0 +1,1 @@
+The allowlist check splits shell commands at line breaks and a lone `&` too (not the `&` of `2>&1`), so `git status` on one line and `rm -rf ~` on the next needs both allowed. Process substitution (`<(`, `>(`) needs approval like `$(`. Allowlist patterns now match `WebFetch` URLs, and file paths are normalised before matching.

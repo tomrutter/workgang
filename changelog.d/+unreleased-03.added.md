@@ -1,0 +1,1 @@
+`workgang doctor` on macOS checks git (Command Line Tools or Homebrew, 2.30+), finds agent CLIs that are installed but missing from a launcher's PATH and names the setting to fix, and warns about an x86_64 Python under Rosetta (T78). The installation guide has a macOS section.

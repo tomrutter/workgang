@@ -1,0 +1,1 @@
+`GET /api/settings` no longer returns secrets: `server.token`, webhook URLs, keys, the values of agent `env` tables and passwords in URLs come back as `***`, and a new `token_set` says whether a token is set. `PUT /api/settings` never writes config, so the redacted values can't replace the real ones.

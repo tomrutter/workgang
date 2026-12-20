@@ -1,0 +1,1 @@
+Cancelling a task in the merge gate now works (`merging` → `cancelled`). It takes effect at the next step boundary, up to the compare-and-swap. After that the landing stands, and the cancel is refused as too late. Taking over a merging task likewise stops the merge before it lands.

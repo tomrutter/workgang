@@ -1,0 +1,1 @@
+Changelog entries are now small files in `changelog.d/`, collected into `CHANGELOG.md` by [towncrier](https://towncrier.readthedocs.io/) when a release is prepared, so pull requests no longer conflict on the changelog. The release workflow builds the release notes from them too.
