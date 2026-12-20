@@ -307,6 +307,7 @@ class ClaudeBackend:
         if spec.budget_usd is not None and tracks_cost:
             opts_kwargs["max_budget_usd"] = max(0.01, spec.budget_usd)
         options = ClaudeAgentOptions(**opts_kwargs)
+        s.set_usage(auth_mode=auth.mode(cfg), model=model or "")
         if tracks_cost:
             s.set_usage(cost_usd=0.0, cost_source="backend")
 
@@ -355,7 +356,9 @@ class ClaudeBackend:
                     s.set_ref(msg.session_id or "")
                     if tracks_cost:
                         s.add_usage(cost_usd=float(msg.total_cost_usd or 0))
-                    s.add_usage(turns=int(msg.num_turns or 0))
+                    s.add_usage(turns=int(msg.num_turns or 0), **result_tokens(msg.usage))
+                    if top := main_model(getattr(msg, "model_usage", None)):
+                        s.set_usage(model=top)
                     if msg.subtype == "error_max_budget_usd":
                         st["budget"] = True
                     st["summary"] = msg.result or ""
@@ -445,7 +448,7 @@ class ClaudeBackend:
 
 
 def claude_capabilities(config: Any = None) -> Capabilities:
-    """Claude Code through the SDK. Token counts arrive with T43; cost is known unless ``claude.auth = "local"``
+    """Claude Code through the SDK. Token counts come from each result (T43); cost is known unless ``claude.auth = "local"``
     (Claude Code prices local models at Anthropic's rates, which means nothing). ``restricted`` arrived with T34,
     ``sandboxed`` comes with T36. Cancelling closes the SDK client (T39 decision 6), so ``interrupt`` is ``kill``."""
     cost = config is None or auth.tracks_cost(config)
@@ -500,6 +503,29 @@ def followup(mailbox: Mailbox, bridge: Bridge) -> str:
 def auth_problem(cfg: Any) -> str | None:
     return auth.problem(cfg)
 
+
+
+def result_tokens(usage: Any) -> dict[str, int]:
+    """A ``ResultMessage.usage`` as the protocol's token counts (T43)."""
+    if not isinstance(usage, dict):
+        return {}
+    return {"input_tokens": int(usage.get("input_tokens") or 0),
+            "output_tokens": int(usage.get("output_tokens") or 0),
+            "cache_read_tokens": int(usage.get("cache_read_input_tokens") or 0),
+            "cache_write_tokens": int(usage.get("cache_creation_input_tokens") or 0)}
+
+
+def main_model(model_usage: Any) -> str:
+    """The model that produced most output in a ``ResultMessage.model_usage`` (its canonical id when given)."""
+    if not isinstance(model_usage, dict) or not model_usage:
+        return ""
+
+    def out(item: tuple[str, Any]) -> int:
+        v = item[1]
+        return int(v.get("outputTokens") or 0) if isinstance(v, dict) else 0
+
+    name, v = max(model_usage.items(), key=out)
+    return str((v.get("canonicalModel") if isinstance(v, dict) else "") or name)
 
 
 def context_size(usage: Any) -> int:

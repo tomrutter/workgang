@@ -1485,7 +1485,8 @@ class Engine:
                 got = await backend.summarise(t.session_id or "", spec)
                 summary, cost = got.text.strip(), float(got.cost_usd or 0.0)
                 self.store.add_spend(task_id, cost)
-                self.store.end_run(run_id, cost_usd=cost, result="handoff")
+                self.store.end_run(run_id, cost_usd=got.cost_usd, reported_usd=got.cost_usd, result="handoff",
+                                   cost_source="unavailable" if got.cost_usd is None else "reported")
             except asyncio.CancelledError:
                 self.store.end_run(run_id, result="cancelled")
                 self.running.pop(task_id, None)
@@ -1754,9 +1755,9 @@ class Engine:
         self.running.pop(task_id, None)
         self._stash_mail(task_id, session)
         result = to_result(terminal, session.usage(), session.ref or task.session_id)
-        self.store.end_run(run_id, session_id=result.session_id, cost_usd=result.cost_usd, turns=result.turns,
+        self.store.end_run(run_id, session_id=result.session_id, turns=result.turns, **result.ledger(),
                            context_tokens=result.context_tokens, result=_run_label(bridge, result))
-        self.store.add_spend(task_id, result.cost_usd)
+        self.store.add_spend(task_id, result.cost_usd, result.cost_source)
         if result.session_id:
             self.store.update_task(task_id, session_id=result.session_id)
         if result.context_tokens:
@@ -2095,9 +2096,9 @@ class Engine:
             if self.running.get(task_id) is me:
                 self.running.pop(task_id, None)
         verdict = bridge.review_verdict
-        self.store.end_run(run_id, cost_usd=result.cost_usd, turns=result.turns,
+        self.store.end_run(run_id, turns=result.turns, **result.ledger(),
                            result="critique" if verdict else "error")
-        self.store.add_spend(task_id, result.cost_usd)
+        self.store.add_spend(task_id, result.cost_usd, result.cost_source)
         if verdict is None:
             return done(state="failed", cost_usd=result.cost_usd,
                         reason="the critic ended without giving its objections" + (f": {result.error}" if result.error else ""))
@@ -2344,9 +2345,9 @@ class Engine:
             if self.running.get(task_id) is me:
                 self.running.pop(task_id, None)
         verdict = bridge.review_verdict
-        self.store.end_run(run_id, cost_usd=result.cost_usd, turns=result.turns,
+        self.store.end_run(run_id, turns=result.turns, **result.ledger(),
                            result=f"review_{verdict['verdict']}" if verdict else "error")
-        self.store.add_spend(task_id, result.cost_usd)
+        self.store.add_spend(task_id, result.cost_usd, result.cost_source)
         if verdict is None:
             self._fail(task_id, "The reviewer session ended without a verdict"
                                 + (f": {result.error}" if result.error else ".") + " Retry to review again.",

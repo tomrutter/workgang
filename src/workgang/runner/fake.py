@@ -14,6 +14,8 @@ directives (ask, review, permission) end the run; the next run (resume) continue
     fake: network              # the connection dropped (failed{network}); `disconnect` raises ConnectionResetError
     fake: block need credentials
     fake: sleep 0.2
+    fake: cost 0.25            # the backend reports $0.25 more for this run
+    fake: tokens 1000 200 claude-sonnet-5-5   # token usage (input, output[, cache read, cache write]) and model
     fake: noop                 # end the turn without signalling (exercises the nudge path)
     fake: note interface POST /users returns {id}     # share_note
     fake: wait_mail 2          # wait up to 2 s for a message from the user / another session
@@ -61,7 +63,7 @@ from .protocol import (PERMISSION_REQUIRED, TOOL_REQUESTED, USER_QUESTION, Capab
 
 
 # steps that are safe to run twice; their place is saved only once they are done (see ``_work``)
-_REPEATABLE = {"write", "commit", "sh", "sleep", "context", "cost", "note", "wait_mail", "mail"}
+_REPEATABLE = {"write", "commit", "sh", "sleep", "context", "cost", "tokens", "note", "wait_mail", "mail"}
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -71,7 +73,7 @@ def _git(cwd: Path, *args: str) -> None:
 # everything the fake can do; takeover_argv opens a plain shell, so no take-over
 FAKE_CAPABILITIES = Capabilities(
     resume=True, summarise=True, live_messages="tool_boundary", live_questions=True, workgang_tools="native",
-    tool_gating="per_call", transcript="structured", interrupt="kill", usage=frozenset({"cost", "context", "turns"}),
+    tool_gating="per_call", transcript="structured", interrupt="kill", usage=frozenset({"tokens", "cost", "context", "turns"}),
     budget_enforcement="backend", reviewer=True, takeover=False, efforts=EFFORTS,
     security_profiles=frozenset({"trusted-local", "restricted"}), session_identity="at_start", model_selection=True, worktree=True)
 
@@ -239,6 +241,17 @@ class FakeBackend(LegacyRunner):
             elif verb == "context":
                 if "context" in self.caps.usage:
                     s.set_usage(context_tokens=int(rest))
+            elif verb == "tokens":
+                # tokens <input> <output> [<cache read> <cache write>] [<model>]: token usage for the run (T43)
+                if "tokens" not in self.caps.usage:
+                    continue
+                words = rest.split()
+                nums = [int(w) for w in words if w.isdigit()]
+                names = [w for w in words if not w.isdigit()]
+                s.add_usage(**dict(zip(("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"),
+                                       nums)))
+                if names or not s.usage().model:
+                    s.set_usage(model=names[0] if names else spec.model)
             elif verb == "cost":
                 if not self.caps.reports_cost:
                     continue

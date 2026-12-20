@@ -1,5 +1,11 @@
 """Ledgers: what each Claude session cost, and every commit that landed on main.
 
+Costs carry their provenance (T43, :mod:`workgang.pricing`): each run is ``reported``, ``estimated``,
+``unavailable`` or ``local``. Every cost figure :func:`summary` returns has a source label beside it
+(``cost_source``, ``total_source``, ``today_source``): one of those four, ``mixed`` for an aggregate of several, or
+``none`` when nothing ran. Unknown (``unavailable``) costs are never added into totals as 0: they are counted in
+``unavailable_runs`` instead. :func:`recalculate` re-prices recorded usage with another price table.
+
 Areas: costs and commits are attributed to parts of the repo, which is useful in monorepos.
 A file's area is the first match of
 
@@ -15,7 +21,7 @@ import time
 from collections import defaultdict
 from typing import Any
 
-from . import scopes
+from . import pricing, scopes
 
 DEFAULT_AREA_ROOTS = ["packages", "apps", "libs", "services", "modules", "projects"]
 
@@ -61,6 +67,20 @@ def split_lines(files: list[dict[str, Any]], areas: Areas) -> dict[str, int]:
     return dict(out)
 
 
+def _sources(runs: list[dict[str, Any]]) -> dict[str, float]:
+    """USD per cost source over these runs (an ``unavailable`` run counts with 0, so its label shows)."""
+    out: dict[str, float] = defaultdict(float)
+    for r in runs:
+        out[r.get("cost_source") or pricing.UNAVAILABLE] += float(r.get("cost_usd") or 0.0)
+    return {k: round(v, 6) for k, v in out.items()}
+
+
+def _labelled(row: dict[str, Any], sources: dict[str, float]) -> dict[str, Any]:
+    row["cost_source"] = pricing.combine(sources)
+    row["sources"] = dict(sources)
+    return row
+
+
 def cost_by_area(store: Any, areas: Areas) -> list[dict[str, Any]]:
     """Each task's spend split over the areas it changed (by lines), or over its scope's areas if it
     has merged nothing yet, else '(unattributed)'."""
@@ -72,11 +92,18 @@ def cost_by_area(store: Any, areas: Areas) -> list[dict[str, Any]]:
             # only the task's own work attracts its cost, not Workgang's bookkeeping commits
             if c["task_id"] and c["kind"] in ("task", "rolled_back"):
                 lines_by_task[c["task_id"]][a] += n
+    runs_by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in store.runs(limit=100_000):
+        runs_by_task[r["task_id"]].append(r)
     totals: dict[str, dict[str, Any]] = {}
 
     def bucket(a: str) -> dict[str, Any]:
         return totals.setdefault(a, {"area": a, "cost_usd": 0.0, "tasks": set(), "lines": 0,
-                                     "commits": commits_by_area.get(a, 0)})
+                                     "commits": commits_by_area.get(a, 0), "sources": defaultdict(float)})
+
+    def attribute(b: dict[str, Any], task_id: str, share: float) -> None:
+        for src, usd in _sources(runs_by_task.get(task_id, [])).items():
+            b["sources"][src] += usd * share
 
     for t in store.tasks():
         lines = lines_by_task.get(t.id)
@@ -87,6 +114,7 @@ def cost_by_area(store: Any, areas: Areas) -> list[dict[str, Any]]:
                 b["cost_usd"] += t.cost_usd * n / total
                 b["lines"] += n
                 b["tasks"].add(t.id)
+                attribute(b, t.id, n / total)
         elif t.cost_usd:
             plan = store.plan(t.plan_id)
             targets = areas.of_scope(t.scope or (plan.scope if plan else [])) or ["(unattributed)"]
@@ -94,38 +122,75 @@ def cost_by_area(store: Any, areas: Areas) -> list[dict[str, Any]]:
                 b = bucket(a)
                 b["cost_usd"] += t.cost_usd / len(targets)
                 b["tasks"].add(t.id)
+                attribute(b, t.id, 1 / len(targets))
     for a, n in commits_by_area.items():
         bucket(a)
-    rows = [{**b, "tasks": len(b["tasks"])} for b in totals.values()]
+    rows = [_labelled({**b, "tasks": len(b["tasks"])}, {k: round(v, 6) for k, v in b["sources"].items()})
+            for b in totals.values()]
     return sorted(rows, key=lambda r: (-r["cost_usd"], -r["lines"], r["area"]))
 
 
 def summary(store: Any, areas: Areas, days: int = 14) -> dict[str, Any]:
     runs = store.runs(limit=100_000)
-    by_day: dict[str, float] = defaultdict(float)
-    by_mode: dict[str, float] = defaultdict(float)
+    by_day: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_mode: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in runs:
-        day = time.strftime("%Y-%m-%d", time.localtime(r["started_at"]))
-        by_day[day] += r["cost_usd"] or 0
-        by_mode[r["mode"] or "?"] += r["cost_usd"] or 0
+        by_day[time.strftime("%Y-%m-%d", time.localtime(r["started_at"]))].append(r)
+        by_mode[r["mode"] or "?"].append(r)
+        by_task[r["task_id"]].append(r)
+
+    def usd(rs: list[dict[str, Any]]) -> float:
+        return sum(float(r["cost_usd"] or 0) for r in rs)
+
     today = time.time()
     day_rows = []
     for i in range(days - 1, -1, -1):
         d = time.strftime("%Y-%m-%d", time.localtime(today - i * 86400))
-        day_rows.append({"day": d, "cost_usd": round(by_day.get(d, 0.0), 4)})
+        day_rows.append(_labelled({"day": d, "cost_usd": round(usd(by_day.get(d, [])), 4)}, _sources(by_day.get(d, []))))
     tasks = sorted(store.tasks(), key=lambda t: -t.cost_usd)
+    today_runs = by_day.get(time.strftime("%Y-%m-%d"), [])
+    total_sources, today_sources = _sources(runs), _sources(today_runs)
     return {
-        "total_usd": sum(r["cost_usd"] or 0 for r in runs),
-        "today_usd": by_day.get(time.strftime("%Y-%m-%d"), 0.0),
+        "total_usd": usd(runs),
+        "total_source": pricing.combine(total_sources),
+        "total_sources": total_sources,
+        "today_usd": usd(today_runs),
+        "today_source": pricing.combine(today_sources),
+        "today_sources": today_sources,
+        "unavailable_runs": sum(1 for r in runs if (r.get("cost_source") or pricing.UNAVAILABLE) == pricing.UNAVAILABLE
+                                and r.get("ended_at") is not None),
         "sessions": len({r["session_id"] for r in runs if r["session_id"]}),
         "runs": len(runs),
         "by_day": day_rows,
-        "by_mode": [{"mode": m, "cost_usd": v} for m, v in sorted(by_mode.items(), key=lambda x: -x[1])],
+        "by_mode": [_labelled({"mode": m, "cost_usd": usd(rs)}, _sources(rs))
+                    for m, rs in sorted(by_mode.items(), key=lambda x: -usd(x[1]))],
         "by_area": cost_by_area(store, areas),
-        "by_task": [{"id": t.id, "title": t.title, "status": str(t.status), "cost_usd": t.cost_usd}
+        "by_task": [_labelled({"id": t.id, "title": t.title, "status": str(t.status), "cost_usd": t.cost_usd},
+                              _sources(by_task.get(t.id, [])))
                     for t in tasks if t.cost_usd][:15],
         "recent_runs": runs[:40],
     }
+
+
+def recalculate(store: Any, table: "pricing.PriceTable | None" = None) -> dict[str, Any]:
+    """Re-price every run that recorded tokens with ``table`` (default: the bundled one). Each run's estimate,
+    price version and time are replaced; an ``estimated`` run's cost (and its task's total) follows the new estimate.
+    Reported, local and unavailable figures never change. Returns what changed."""
+    table = table or pricing.bundled()
+    now = time.time()
+    repriced, delta = 0, 0.0
+    with store.transaction():
+        for r in store.runs(limit=1_000_000):
+            if r.get("cost_source") == pricing.LOCAL:
+                continue
+            tokens = {k: int(r.get(k) or 0) for k in pricing.TOKEN_FIELDS}
+            est = table.estimate(r.get("model") or "", tokens)
+            if est is None and not r.get("price_version"):
+                continue          # never priced and still can't be
+            delta += store.reprice_run(r["id"], est, table.version if est is not None else "", now)
+            repriced += 1
+    return {"price_version": table.version, "runs": repriced, "delta_usd": round(delta, 6)}
 
 
 def dumps(o: Any) -> str:

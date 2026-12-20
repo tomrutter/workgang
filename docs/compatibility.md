@@ -47,6 +47,7 @@ for this. A database from a newer Workgang is refused.
 | 7 | Unreleased | Tasks have `produces` and `consumes` columns (their interface contracts, as JSON). |
 | 8 | Unreleased | Integration candidates: `merge_ops` gains `candidate_sha`, `candidate_branch`, `parent_op`, `integration_seq`, `single_only` and `held`; a new `op_tasks` table links an integration operation to its tasks in order; evidence rows get a `stage` (`task` or `integration`). |
 | 9 | Unreleased | Tasks have `sizing` and `actuals` columns (sizing metadata and the figures recorded when a task finishes, as JSON). |
+| 10 | Unreleased | Runs record cost provenance: `cost_source` (`reported`, `estimated`, `unavailable` or `local`), the backend and its auth mode, input, output and cache token counts, the backend-reported cost, Workgang's estimate, and the price-table version and time it was priced at. `cost_usd` is NULL when the cost is unknown. Runs recorded before keep a positive cost as `reported`; a zero cost becomes NULL (`unavailable`). Spend rows gain `cost_source`. |
 
 ## What Workgang does with older and newer files
 

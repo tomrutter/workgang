@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 
-from .. import permissions, profiles
+from .. import permissions, pricing, profiles
 from ..questions import normalise
 from .base import AskLive, Bridge, RunContext, RunResult, _never
 from .protocol import (FAILED, INTERRUPTED, PERMISSION_REQUIRED, PROGRESS, STARTED, TOOL_REQUESTED,
@@ -98,8 +98,9 @@ class BridgeHost:
 def to_result(terminal: SessionEvent, usage: Usage, ref: str | None) -> RunResult:
     """The terminal event and usage as the legacy ``RunResult`` the engine's outcome logic reads."""
     p = terminal.payload
-    res = RunResult(session_id=ref or None, cost_usd=float(usage.cost_usd or 0.0), turns=usage.turns,
-                    context_tokens=usage.context_tokens)
+    record = pricing.resolve(usage)
+    res = RunResult(session_id=ref or None, cost_usd=float(record.cost_usd or 0.0), turns=usage.turns,
+                    context_tokens=usage.context_tokens, record=record)
     if terminal.event == FAILED:
         res.is_error, res.error = True, str(p.get("message") or "")
         res.code = str(p.get("code") or "")

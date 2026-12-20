@@ -105,6 +105,8 @@ class Usage:
     cost_source: Literal["backend", "estimated", "none"] = "none"
     model: str = ""
     wall_s: float = 0.0
+    backend: str = ""                # the backend that ran the session (set by StreamSession)
+    auth_mode: str = ""              # how it signed in, when the backend knows ("local": nothing is billed)
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -379,8 +381,8 @@ class StreamSession:
         self.resumed = resumed
         self.live_messages = live_messages
         self.mailbox = mailbox if mailbox is not None else Mailbox()
-        self._usage = Usage()
-        self._usage_sent: dict[str, Any] | None = {k: v for k, v in Usage().as_dict().items() if k != "wall_s"}
+        self._usage = Usage(backend=backend)
+        self._usage_sent: dict[str, Any] | None = {k: v for k, v in self._usage.as_dict().items() if k != "wall_s"}
         self._queue: asyncio.Queue[SessionEvent] = asyncio.Queue()
         self._task: asyncio.Task[None] | None = None
         self._status = "starting"
