@@ -115,12 +115,12 @@ What is missing: there are no tests for `gh` failures, network outages or a rest
 
 ## Windows, macOS and Linux
 
-**Partial.** Workgang is developed on native Windows. CI runs the whole test suite on Windows and Ubuntu, with Python 3.12. Windows needs are handled in code: retries when removing worktrees, `newline="\n"` when writing repository files, a ConPTY branch for the take-over terminal, and a `workgang doctor` warning for long worktree paths.
+**Partial.** Workgang is developed on native Windows. CI runs the whole test suite on Windows, macOS (Apple silicon) and Ubuntu with Python 3.11, 3.12 and the newest release, and the end-to-end demonstrations on all three. Platform needs are handled in code and tested: Windows worktree-removal retries and line endings; macOS symlinked temp folders, case-insensitive and NFD file names, Command Line Tools and PATH checks in `workgang doctor`; whole process trees stopped on timeouts and interrupts; open-file and path-length limits. [Platform support](platforms.md) lists every feature with the CI job and tests behind it.
 
-What is missing: macOS is not tested in CI or anywhere else; that it works is a claim, not a result. Python 3.11, the stated minimum, is not tested in CI either.
+What is missing: nobody has tried it by hand on a real Mac yet (T81); Intel Macs aren't in CI; the Windows take-over terminal (ConPTY), desktop notifications on Windows and Linux, the real `gh` CLI and real third-party agent CLIs have no automated tests; the sandboxed profile isn't built (T36, T79).
 
-- Tests: the whole suite, run by `.github/workflows/ci.yml` on `windows-latest` and `ubuntu-latest`.
-- Docs: [Installation](installation.md#prerequisites).
+- Tests: the whole suite, run by `.github/workflows/ci.yml` on `windows-latest`, `macos-latest` and `ubuntu-latest`; `tests/test_platform_paths.py`, `test_platform_processes.py`, `test_doctor_macos.py`; the demonstrations in `e2e.yml`.
+- Docs: [Platform support](platforms.md), [Installation](installation.md#prerequisites).
 - Changed by: T75 (macOS and Python 3.11 to the newest release in CI), T76 (macOS paths), T77 (processes, terminal and locking), T78 (notifications and doctor), T79 (sandbox on macOS), T80 (support matrix), T81 (hand smoke test on a Mac).
 
 ## Upgrade compatibility

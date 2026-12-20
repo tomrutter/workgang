@@ -8,7 +8,7 @@
 - **An Anthropic API key** in `ANTHROPIC_API_KEY`, or one of the other [authentication modes](configuration.md#authentication)
 - **Node.js 20.19 or newer**, only if you install from source
 
-Workgang is developed on native Windows. CI runs the test suite and the end-to-end demonstrations on Windows, macOS (Apple silicon) and Linux, with Python 3.11, 3.12 and the newest release.
+Workgang is developed on native Windows. CI runs the test suite on Windows, macOS (Apple silicon) and Linux with Python 3.11, 3.12 and the newest release, and the end-to-end demonstrations on all three with Python 3.12. [Platform support](platforms.md) lists what is tested where, feature by feature, and what isn't.
 
 ## macOS
 
