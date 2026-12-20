@@ -14,6 +14,11 @@ Under the ``restricted`` security profile (T34) a profile must give a ``restrict
 ``restricted_resume_command``) that uses the CLI's own limits, e.g. ``codex exec --sandbox workspace-write``;
 without one the agent can't run restricted. The CLI then gets only the minimal environment, the names in
 ``security.env`` and the profile's ``pass_env``, plus the values in its ``env`` table.
+
+Under the ``sandboxed`` profile (T36) the CLI runs in a container (``workgang.sandbox``) built from
+``security.sandbox.image``, which must have the CLI installed. The command is the profile's ``sandboxed_command``
+(and ``sandboxed_resume_command``), else its plain ``command``: the container, not the CLI's own flags, confines it.
+The same environment as under restricted is passed into the container by name.
 """
 from __future__ import annotations
 
@@ -24,7 +29,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from .. import procs, profiles
+from .. import procs, profiles, sandbox
 from ..gitops import Git
 from ..models import EFFORTS
 from .host import LegacyRunner
@@ -140,7 +145,8 @@ def cli_capabilities(raw: dict[str, Any]) -> Capabilities:
         resume=resume, summarise=False, live_messages="none", live_questions=False, workgang_tools="markers",
         tool_gating="none", transcript="lines", interrupt="kill", usage=frozenset(), budget_enforcement="none",
         reviewer=True, takeover=False, efforts=EFFORTS if prof.get("effort_args") else (),
-        security_profiles=frozenset({"trusted-local", *(("restricted",) if prof.get("restricted_command") else ())}),
+        security_profiles=frozenset({"trusted-local", "sandboxed",
+                                     *(("restricted",) if prof.get("restricted_command") else ())}),
         session_identity="at_exit" if prof.get("session_pattern") else "none",
         model_selection=bool(prof.get("model_args")), worktree=True)
     over = prof.get("capabilities")
@@ -193,13 +199,18 @@ class CliBackend(LegacyRunner):
     def takeover_argv(self, ref: SessionRef | None, spec: SessionSpec) -> list[str] | None:
         return None
 
-    def _argv(self, ctx: Any, prompt: str, restricted: bool = False) -> list[str]:
+    def _argv(self, ctx: Any, prompt: str, restricted: bool = False, sandboxed: bool = False) -> list[str]:
         """The command line; ``ctx`` needs ``session_id``, ``model``, ``effort`` and ``cwd``. ``restricted`` uses
-        the profile's ``restricted_command``/``restricted_resume_command`` (ValueError when it has none)."""
+        the profile's ``restricted_command``/``restricted_resume_command`` (ValueError when it has none);
+        ``sandboxed`` its ``sandboxed_command``/``sandboxed_resume_command`` when set, else the plain command, and
+        leaves the executable unresolved (it is looked up inside the container)."""
         resume = bool(ctx.session_id and self._resume)
         key = ("restricted_resume_command" if resume else "restricted_command") if restricted else \
             ("resume_command" if resume else "command")
-        if not self.profile.get(key):
+        if sandboxed:
+            own = "sandboxed_resume_command" if resume else "sandboxed_command"
+            key = own if self.profile.get(own) else ("resume_command" if resume else "command")
+        elif not self.profile.get(key):
             raise ValueError(f"agent '{self.name}' can't run under the restricted security profile: its profile "
                              f"needs `{key}`, a command line that uses the CLI's own limits")
         template = list(self.profile[key])
@@ -210,9 +221,10 @@ class CliBackend(LegacyRunner):
             argv += _fill(list(self.profile["model_args"]), values)
         if ctx.effort and self.profile.get("effort_args"):
             argv += _fill(list(self.profile["effort_args"]), values)
-        exe = shutil.which(argv[0])   # resolves .cmd / .exe on Windows
-        if exe:
-            argv[0] = exe
+        if not sandboxed:
+            exe = shutil.which(argv[0])   # resolves .cmd / .exe on Windows
+            if exe:
+                argv[0] = exe
         return argv
 
     def _write_briefing(self, cwd: Path, message: str, role: str) -> Path:
@@ -242,16 +254,26 @@ class CliBackend(LegacyRunner):
                        "End with the report it asks for.")
         prompt = message if mode == "arg" else instruction
         security = profiles.of(spec)
+        boxed = security.name == "sandboxed"
         try:
             argv = self._argv(SimpleNamespace(session_id=ref, model=spec.model, effort=spec.effort, cwd=cwd), prompt,
-                              restricted=security.restricted)
+                              restricted=security.restricted and not boxed, sandboxed=boxed)
         except ValueError as e:
             s.fail("backend_error", str(e))
             return
         passed = [str(x) for x in (self.profile.get("pass_env") or [])]
         env = {**profiles.filtered_env(security, passed),
                **{str(k): str(v) for k, v in (self.profile.get("env") or {}).items()}}
-        shown = [Path(argv[0]).name, *argv[1:]][:40]
+        launch: sandbox.Launch | None = None
+        if boxed:
+            try:
+                launch = await asyncio.to_thread(_sandbox_launch, security, argv, Path(cwd), env, spec.task_id,
+                                                 mode == "stdin")
+            except ValueError as e:
+                s.fail("backend_error", str(e))
+                return
+            argv, env = launch.argv, launch.env
+        shown = [Path(argv[0]).name, *argv[1:]][:80]
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv, cwd=str(cwd), env=env,
@@ -282,6 +304,8 @@ class CliBackend(LegacyRunner):
             await proc.wait()
         except asyncio.CancelledError:   # interrupted (the engine's watchdog, take-over, cancel)
             _kill(proc)
+            if launch is not None:       # killing the runtime client leaves the container running
+                sandbox.kill(launch)
             raise
         if chunk:
             s.progress("output", "\n".join(chunk)[-6000:])
@@ -317,6 +341,26 @@ class CliBackend(LegacyRunner):
             _fail_exit(s, proc.returncode, text)
         else:
             s.fail("no_signal", f"the agent ended without a `{MARK}` line. Its last output:\n{text[-1500:]}")
+
+
+def _sandbox_launch(security: Any, argv: list[str], cwd: Path, env: dict[str, str], task_id: str,
+                    interactive: bool) -> sandbox.Launch:
+    """The container command for a sandboxed run; ValueError (with "sandboxed profile unavailable") when the
+    sandbox can't run here."""
+    settings = sandbox.settings_of(security)
+    st = sandbox.status(settings)
+    if not st.available or st.runtime is None:
+        raise ValueError(st.reason)
+    git_dir = sandbox.common_dir_of(cwd)
+    worktree = cwd
+    if git_dir is not None:
+        try:
+            top = Git(cwd).out("rev-parse", "--show-toplevel", cwd=cwd).strip()
+            worktree = Path(top) if top else cwd
+        except Exception:
+            worktree = cwd
+    return sandbox.build(st.runtime, settings, argv, worktree=worktree, cwd=cwd, env=env, common_dir=git_dir,
+                         task_id=task_id, interactive=interactive)
 
 
 def _fail_exit(s: StreamSession, code: int, text: str) -> None:
