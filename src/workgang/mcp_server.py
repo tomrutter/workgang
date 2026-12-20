@@ -23,17 +23,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
-from . import __version__, evidence
+from . import __version__, service
 from .config import Config
-from .models import ACCEPTANCE_SCHEMA, EFFORTS, Kind, Mode, Status
-from .models import SIZING_OBJECT_SCHEMA as SIZING_OBJ
+from .models import Kind, Mode, Status
 
 log = logging.getLogger(__name__)
 
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-TASK_ACTIONS = ("message", "retry", "restart", "resolve", "widen", "reopen", "reject", "cancel")
-EDITABLE = ("title", "body", "depends_on", "estimate", "priority", "kind", "scope", "model", "effort", "agent",
-            "acceptance", "sizing")
+TASK_ACTIONS = service.TASK_ACTIONS
+EDITABLE = tuple(service.TASK_FIELDS)
 
 INSTRUCTIONS = (
     "Tools for a Workgang-managed repository: read the board, the inbox and tasks; create goals, plans and "
@@ -60,7 +58,7 @@ def find_project(start: Path) -> Path:
 
 # ==== backends =================================================================================
 class Http:
-    """A running `workgang serve`."""
+    """A running `workgang serve`, on the legacy ``/api`` paths (a contract the API keeps for all of 0.x)."""
 
     def __init__(self, base: str, token: str = "") -> None:
         self.base = base.rstrip("/")
@@ -98,17 +96,12 @@ class Http:
 
 
 def server_url(repo: Path) -> tuple[str, str]:
-    cfg = Config.load(repo)
-    host = str(cfg.get("server.host", "127.0.0.1") or "127.0.0.1")
-    if host in ("0.0.0.0", "::", ""):
-        host = "127.0.0.1"
-    if ":" in host:
-        host = f"[{host}]"
-    return f"http://{host}:{int(cfg.get('server.port', 8765) or 8765)}", str(cfg.get("server.token", "") or "")
+    return service.server_url(repo)
 
 
 class Project:
-    """One Workgang project, reached over HTTP when it is being served, else through a local engine."""
+    """One Workgang project, reached over HTTP when it is being served, else through the service layer on a local
+    engine (T52)."""
 
     def __init__(self, repo: Path, http: Http | None = None) -> None:
         self.repo = repo
@@ -133,6 +126,14 @@ class Project:
         e.sync_from_files()
         return e
 
+    def local(self, name: str, args: dict[str, Any] | None = None, **context: Any) -> Any:
+        """Operation ``name`` through the service layer on a fresh local engine; its errors as tool errors."""
+        client = service.LocalClient(self.engine, wait=False)
+        try:
+            return client.call(name, args, **context)
+        except service.ServiceError as e:
+            raise ToolError(e.message) from None
+
 
 # ==== tools ====================================================================================
 @dataclass
@@ -154,13 +155,18 @@ def _obj(props: dict[str, Any] | None = None, required: list[str] | None = None)
     return {"type": "object", "properties": props or {}, "required": required or [], "additionalProperties": False}
 
 
+def _schema(name: str) -> dict[str, Any]:
+    """A tool's input schema from the service registry (so new fields such as ``deadline`` reach MCP too)."""
+    return service.op(name).schema()
+
+
 STR = {"type": "string"}
 STRS = {"type": "array", "items": {"type": "string"}}
 
 
 def _task_row(t: dict[str, Any]) -> dict[str, Any]:
     keys = ("id", "plan_id", "title", "kind", "status", "depends_on", "priority", "critical_path", "is_running",
-            "effective_scope", "effective_model", "cost_usd", "error", "pr_url")
+            "effective_scope", "effective_model", "cost_usd", "error", "pr_url", "schedule_reason")
     row = {k: t.get(k) for k in keys if t.get(k) not in (None, "", [], 0, 0.0, False)}
     if row.get("error"):
         row["error"] = str(row["error"])[-500:]
@@ -170,9 +176,7 @@ def _task_row(t: dict[str, Any]) -> dict[str, Any]:
 def _snapshot(p: Project) -> dict[str, Any]:
     if h := p.http():
         return h.call("GET", "/api/state")
-    e = p.engine()
-    e.refresh()
-    return e.snapshot()
+    return p.local("project.status")
 
 
 def t_status(p: Project, a: dict[str, Any]) -> Any:
@@ -199,6 +203,9 @@ def t_status(p: Project, a: dict[str, Any]) -> Any:
 
 
 def t_list_tasks(p: Project, a: dict[str, Any]) -> Any:
+    if p.http() is None:
+        q = {"status": a.get("status") or None, "plan": a.get("plan_id") or None, "kind": a.get("kind") or None}
+        return [_task_row(t) for t in p.local("tasks.list", q)["items"]]
     s = _snapshot(p)
     out = [t for t in s["tasks"]
            if (not a.get("status") or t["status"] in a["status"]) and (not a.get("plan_id") or t["plan_id"] == a["plan_id"])
@@ -211,12 +218,11 @@ def t_get_task(p: Project, a: dict[str, Any]) -> Any:
     if h := p.http():
         d = h.call("GET", f"/api/tasks/{tid}")
     else:
+        client = service.LocalClient(p.engine, wait=False)
         try:
-            e = p.engine()
-            d = e.task_detail(tid)
-        except KeyError:
-            raise ToolError(f"no task {tid}") from None
-        d["acceptance"] = evidence.task_report(e, e.store.task(tid))   # what GET /api/tasks/<id> adds (T17)
+            d = asyncio.run(client.service.task_detail(tid))
+        except service.ServiceError as e:
+            raise ToolError(e.message) from None
     d = dict(d)
     d["events"] = d.get("events", [])[-int(a.get("events", 20)):]
     d["runs"] = d.get("runs", [])[:10]
@@ -227,15 +233,7 @@ def t_get_task(p: Project, a: dict[str, Any]) -> Any:
 def t_inbox(p: Project, a: dict[str, Any]) -> Any:
     if h := p.http():
         return h.call("GET", "/api/inbox")
-    e = p.engine()
-    tasks = {t.id: t for t in e.store.tasks()}
-    out = []
-    for i in e.store.inbox():
-        d = i.to_dict()
-        t = tasks.get(i.task_id)
-        d["task"] = {"id": t.id, "title": t.title, "kind": str(t.kind), "status": str(t.status)} if t else None
-        out.append(d)
-    return out
+    return p.local("inbox.list")["items"]
 
 
 PERSON_ONLY = ("Acceptance checks are confirmed, failed or waived by a person only (T16): ask the user to answer "
@@ -251,6 +249,7 @@ def t_respond(p: Project, a: dict[str, Any]) -> Any:
     if isinstance(response, dict) and str(response.get("action", "")) == "waive":
         raise ToolError(PERSON_ONLY)
     approves = not (isinstance(response, dict) and str(response.get("decision", "")) == "deny")
+    extra = {k: a[k] for k in ("apply_to", "standing") if a.get(k)}
     if h := p.http():
         items = h.call("GET", "/api/inbox")
         if any(isinstance(i, dict) and i.get("id") == item and i.get("type") == "check" for i in items or []):
@@ -258,12 +257,9 @@ def t_respond(p: Project, a: dict[str, Any]) -> Any:
         if approves and any(isinstance(i, dict) and i.get("id") == item and i.get("type") == "permission"
                             for i in items or []):
             raise ToolError(GRANT_PERSON_ONLY)
-        return h.call("POST", f"/api/inbox/{item}/respond", response)
-    try:
-        asyncio.run(p.engine().respond(item, response, actor="agent"))
-    except (KeyError, ValueError) as e:
-        raise ToolError(str(e)) from None
-    return {"ok": True}
+        return h.call("POST", f"/api/inbox/{item}/respond", {**response, **extra})
+    out = p.local("inbox.respond", {"item_id": item, "response": response, **extra}, actor="agent")
+    return {k: v for k, v in out.items() if k == "ok" or v}
 
 
 def _local(fn: Callable[[], Any]) -> Any:
@@ -274,58 +270,57 @@ def _local(fn: Callable[[], Any]) -> Any:
     return r.to_dict() if hasattr(r, "to_dict") else r
 
 
+def _body(name: str, a: dict[str, Any]) -> dict[str, Any]:
+    props = service.op(name).props
+    return {k: v for k, v in a.items() if k in props and v is not None}
+
+
 def t_create_goal(p: Project, a: dict[str, Any]) -> Any:
-    body = {"title": a["title"], "body": a.get("body", ""), "auto_plan": a.get("auto_plan", True)}
+    body = _body("goals.create", a)
     if h := p.http():
         return h.call("POST", "/api/goals", body)
-    return _local(lambda: p.engine().create_goal(body["title"], body["body"], auto_plan=body["auto_plan"]))
+    return p.local("goals.create", body)
 
 
 def t_create_plan(p: Project, a: dict[str, Any]) -> Any:
-    body = {"goal_id": a["goal_id"], "title": a["title"], "body": a.get("body", ""),
-            "with_planner": a.get("with_planner", True), "scope": a.get("scope") or None}
+    body = _body("plans.create", a)
     if h := p.http():
         return h.call("POST", "/api/plans", body)
-    return _local(lambda: p.engine().create_plan(body["goal_id"], body["title"], body["body"], body["with_planner"],
-                                                 scope=body["scope"]))
+    return p.local("plans.create", body)
 
 
 def t_create_task(p: Project, a: dict[str, Any]) -> Any:
-    body = {"plan_id": a["plan_id"], "title": a["title"], "kind": a.get("kind", "build"), "body": a.get("body", ""),
-            "depends_on": a.get("depends_on") or [], "estimate": float(a.get("estimate", 1.0)),
-            "priority": int(a.get("priority", 0)), "scope": a.get("scope") or None,
-            "model": a.get("model", ""), "effort": a.get("effort", ""), "agent": a.get("agent", ""),
-            "acceptance": a.get("acceptance") or None, "sizing": a.get("sizing") or None}
+    body = _body("tasks.create", a)
     if h := p.http():
         return h.call("POST", "/api/tasks", body)
-    return _local(lambda: p.engine().create_task(
-        body["plan_id"], body["title"], body["kind"], body["body"], body["depends_on"], body["estimate"],
-        body["priority"], scope=body["scope"], model=body["model"], effort=body["effort"], agent=body["agent"],
-        acceptance=body["acceptance"], sizing=body["sizing"]))
+    return p.local("tasks.create", body)
 
 
 def t_edit_task(p: Project, a: dict[str, Any]) -> Any:
-    fields = {k: v for k, v in a.items() if k in EDITABLE}
+    fields = {k: v for k, v in _body("tasks.edit", a).items() if k != "task_id"}
     if not fields:
         raise ToolError(f"nothing to change; give any of {', '.join(EDITABLE)}")
     if h := p.http():
         return h.call("PATCH", f"/api/tasks/{a['task_id']}", fields)
-    return _local(lambda: p.engine().edit_task(a["task_id"], **fields))
+    return p.local("tasks.edit", {"task_id": a["task_id"], **fields})
 
 
 def t_task_action(p: Project, a: dict[str, Any]) -> Any:
     body = {"action": a["action"], "text": a.get("text", "")}
     if h := p.http():
         return h.call("POST", f"/api/tasks/{a['task_id']}/action", body)
-    return _local(lambda: asyncio.run(p.engine().task_action(a["task_id"], body["action"], body["text"])))
+    return p.local("tasks.action", {"task_id": a["task_id"], **body})
 
 
 def t_set_mode(p: Project, a: dict[str, Any]) -> Any:
-    mode = str(Mode(a["mode"]))
+    try:
+        mode = str(Mode(a["mode"]))
+    except ValueError:
+        raise ToolError(f"mode must be one of {', '.join(str(m) for m in Mode)}") from None
     if h := p.http():
         h.call("PUT", "/api/settings", {"mode": mode})
     else:
-        p.engine().set_mode(mode)
+        p.local("project.set_mode", {"mode": mode})
     return {"mode": mode}
 
 
@@ -334,7 +329,7 @@ def t_notes(p: Project, a: dict[str, Any]) -> Any:
     if h := p.http():
         qs = "&".join(f"{'plan' if k == 'plan_id' else 'task'}={v}" for k, v in q.items())
         return h.call("GET", "/api/notes" + (f"?{qs}" if qs else ""))
-    return p.engine().store.notes(task_id=q.get("task_id"), plan_id=q.get("plan_id"), limit=300)
+    return p.local("notes.list", {"plan": q.get("plan_id"), "task": q.get("task_id")})["items"]
 
 
 def t_init_project(p: Project, a: dict[str, Any]) -> Any:
@@ -411,34 +406,24 @@ TOOLS = [
          '"approve" | "changes" | "reject", "text": "..."}; permission: {"decision": "deny"} only (approving one '
          'is for the user, in the inbox or the CLI); external: {"note": "..."}; error: {"action": "retry" | "restart" | '
          '"reject" | "cancel", "text": "..."}. Only send what the user decided.',
-         _obj({"item_id": {"type": "integer"}, "response": {"type": "object"}}, ["item_id", "response"]), t_respond),
+         _schema("inbox.respond"), t_respond),
     Tool("create_goal", "Create a goal. With auto_plan (default) Workgang also creates a plan and a planning task "
          "that proposes the task graph for the user to approve.",
-         _obj({"title": STR, "body": STR, "auto_plan": {"type": "boolean"}}, ["title"]), t_create_goal),
+         _schema("goals.create"), t_create_goal),
     Tool("create_plan", "Create a plan under a goal, optionally with a default write scope. with_planner (default) "
          "adds a planning task; set it false to add the tasks yourself.",
-         _obj({"goal_id": STR, "title": STR, "body": STR, "with_planner": {"type": "boolean"}, "scope": STRS},
-              ["goal_id", "title"]), t_create_plan),
+         _schema("plans.create"), t_create_plan),
     Tool("create_task", "Add a task to a plan. Describe the work in the body, give build tasks at least one command "
          "acceptance check and a write scope (globs), and list only real dependencies.",
-         _obj({"plan_id": STR, "title": STR, "kind": {"type": "string", "enum": KINDS}, "body": STR,
-               "depends_on": STRS, "scope": STRS, "estimate": {"type": "number"}, "priority": {"type": "integer"},
-               "model": STR, "effort": {"type": "string", "enum": list(EFFORTS)}, "agent": STR,
-               "acceptance": ACCEPTANCE_SCHEMA, "sizing": SIZING_OBJ},
-              ["plan_id", "title"]), t_create_task),
+         _schema("tasks.create"), t_create_task),
     Tool("edit_task", "Change a task's spec fields. Don't edit a running task; message it instead.",
-         _obj({"task_id": STR, "title": STR, "body": STR, "depends_on": STRS, "scope": STRS,
-               "estimate": {"type": "number"}, "priority": {"type": "integer"}, "kind": {"type": "string", "enum": KINDS},
-               "model": STR, "effort": {"type": "string", "enum": ["", *EFFORTS]}, "agent": STR,
-               "acceptance": ACCEPTANCE_SCHEMA, "sizing": SIZING_OBJ}, ["task_id"]),
-         t_edit_task),
+         _schema("tasks.edit"), t_edit_task),
     Tool("task_action", "Act on a task: message (send text to its session), retry (with text as a hint), restart "
          "(fresh session), resolve (an external task, text = outcome), widen (add the globs in text to its scope), "
          "reopen, reject or cancel. Reject, cancel and reopen need the user's go-ahead.",
-         _obj({"task_id": STR, "action": {"type": "string", "enum": list(TASK_ACTIONS)}, "text": STR},
-              ["task_id", "action"]), t_task_action, destructive=True),
+         _schema("tasks.action"), t_task_action, destructive=True),
     Tool("set_mode", "Set the scheduling mode: attended, unattended or paused. Only when the user asks.",
-         _obj({"mode": {"type": "string", "enum": [str(m) for m in Mode]}}, ["mode"]), t_set_mode),
+         _schema("project.set_mode"), t_set_mode),
     Tool("init_project", "Set up Workgang in this repository (.workgang/ folder, config, context files), committed "
          "on main. Only when the user asks.", _obj(), t_init_project),
     Tool("migrate_inventory", "Find the repository's existing plans and tasks (Task Master, Backlog.md, spec-kit, "

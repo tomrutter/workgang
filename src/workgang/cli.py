@@ -35,6 +35,29 @@ def _engine(args: argparse.Namespace) -> Engine:
     return e
 
 
+def _client(args: argparse.Namespace):
+    """The service layer (T52): a running `workgang serve` for this project when there is one, else a local engine."""
+    from .service import connect
+    return connect(Path(args.repo).resolve(), lambda: _engine(args))
+
+
+def _call(args: argparse.Namespace, name: str, payload: dict | None = None):
+    """Run one service operation for a command; a failure prints ``error: ...`` and exits with its class's code."""
+    from .service import ServiceError, call_with_fallback
+    try:
+        return call_with_fallback(_client(args), name, payload, lambda: _engine(args),
+                                  warn=lambda m: print(f"warning: {m}", file=sys.stderr))
+    except ServiceError as e:
+        if getattr(args, "json", False):
+            print(json.dumps(e.to_dict(), indent=2), file=sys.stderr)
+        print(f"error: {e.message}", file=sys.stderr)
+        sys.exit(e.exit_code)
+
+
+def _csv(value: str) -> list[str]:
+    return [x.strip() for x in (value or "").split(",") if x.strip()]
+
+
 def _check_schema(repo: Path) -> None:
     """Refuse files newer than this Workgang understands; warn about older ones."""
     from .specs import SchemaError
@@ -148,30 +171,77 @@ def _lan_host(requested: str) -> str:
 
 
 def cmd_goal(args: argparse.Namespace) -> None:
-    g = _engine(args).create_goal(args.title, args.body or "", auto_plan=not args.no_plan)
-    print(f"{g.id} created" + ("" if args.no_plan else " with a planning task"))
+    g = _call(args, "goals.create", {"title": args.title, "body": args.body or "", "auto_plan": not args.no_plan})
+    print(f"{g['id']} created" + ("" if args.no_plan else " with a planning task"))
 
 
 def cmd_plan(args: argparse.Namespace) -> None:
-    p = _engine(args).create_plan(args.goal, args.title, args.body or "", with_planner=not args.no_plan,
-                                  scope=args.scope or None)
-    print(f"{p.id} created")
+    p = _call(args, "plans.create", {"goal_id": args.goal, "title": args.title, "body": args.body or "",
+                                     "with_planner": not args.no_plan, "scope": _csv(args.scope) or None})
+    print(f"{p['id']} created")
 
 
 def cmd_task(args: argparse.Namespace) -> None:
-    deps = [d.strip() for d in (args.after or "").split(",") if d.strip()]
-    t = _engine(args).create_task(args.plan, args.title, args.kind, args.body or "", deps, args.estimate,
-                                  scope=args.scope or None, model=args.model, effort=args.effort,
-                                  agent=args.agent)
-    print(f"{t.id} created ({t.kind})")
+    t = _call(args, "tasks.create", {
+        "plan_id": args.plan, "title": args.title, "kind": args.kind, "body": args.body or "",
+        "depends_on": _csv(args.after), "estimate": args.estimate, "priority": args.priority,
+        "scope": _csv(args.scope) or None, "model": args.model, "effort": args.effort, "agent": args.agent,
+        "deadline": args.deadline})
+    print(f"{t['id']} created ({t['kind']})")
+
+
+def cmd_edit(args: argparse.Namespace) -> None:
+    fields = {k: getattr(args, k) for k in ("title", "body", "kind", "model", "effort", "agent", "deadline",
+                                            "estimate", "priority") if getattr(args, k) is not None}
+    if args.after is not None:
+        fields["depends_on"] = _csv(args.after)
+    if args.scope is not None:
+        fields["scope"] = _csv(args.scope)
+    t = _call(args, "tasks.edit", {"task_id": args.task, **fields})
+    print(json.dumps(t, indent=2, default=str) if args.json else f"{t['id']} updated")
+
+
+def cmd_action(args: argparse.Namespace) -> None:
+    """``workgang cancel T5``, ``retry``, ``restart``, ``reopen``, ``resolve``, ``widen``, ``message``, or
+    ``workgang action T5 <action>``."""
+    action = getattr(args, "action", None) or args.cmd
+    t = _call(args, "tasks.action", {"task_id": args.task, "action": action, "text": args.text or ""})
+    print(json.dumps(t, indent=2, default=str) if args.json else f"{t['id']} {action}: now {t['status']}")
+
+
+def cmd_review(args: argparse.Namespace) -> None:
+    """``workgang approve T5`` / ``changes T5 -m ...`` / ``reject T5 -m ...``: decide the task's open review."""
+    out = _call(args, "tasks.review", {"task_id": args.task, "verdict": {"approve": "approve", "changes": "changes",
+                                                                         "reject": "reject"}[args.cmd],
+                                       "text": args.text or ""})
+    print(json.dumps(out, indent=2, default=str) if args.json else f"{args.task}: {args.cmd} sent (#{out['item_id']})")
+
+
+def cmd_plan_decide(args: argparse.Namespace) -> None:
+    """``workgang plan-approve P2`` / ``plan-reject P2 -m ...``: the tasks a plan's planning task proposed."""
+    name = "plans.approve" if args.cmd == "plan-approve" else "plans.reject"
+    out = _call(args, name, {"plan_id": args.plan, "text": args.text or ""})
+    print(json.dumps(out, indent=2, default=str) if args.json else
+          f"plan {args.plan}: {'approved' if name == 'plans.approve' else 'rejected'} (#{out['item_id']})")
+
+
+def cmd_pause(args: argparse.Namespace) -> None:
+    _call(args, "project.pause")
+    print("paused: no new sessions start")
+
+
+def cmd_resume(args: argparse.Namespace) -> None:
+    out = _call(args, "project.resume", {"mode": args.mode or "attended"})
+    print(f"resumed ({out['mode']})")
+
+
+def cmd_rollback(args: argparse.Namespace) -> None:
+    out = _call(args, "rollback.run", {"task_id": args.task})
+    print(json.dumps(out, indent=2) if args.json else f"rolled back; reopened {', '.join(out['reopened']) or 'nothing'}")
 
 
 def cmd_status(args: argparse.Namespace) -> None:
-    from .evidence import add_summaries
-
-    e = _engine(args)
-    e.refresh()
-    snap = add_summaries(e, e.snapshot())
+    snap = _call(args, "project.status")
     if args.json:
         print(json.dumps(snap, indent=2, default=str))
         return
@@ -315,8 +385,12 @@ def cmd_notify(args: argparse.Namespace) -> None:
 
 
 def cmd_inbox(args: argparse.Namespace) -> None:
-    for i in _engine(args).store.inbox():
-        print(f"#{i.id} {i.task_id} {i.type}: {json.dumps(i.payload, default=str)[:200]}")
+    items = _call(args, "inbox.list", {"all": args.all})["items"]
+    if args.json:
+        print(json.dumps(items, indent=2, default=str))
+        return
+    for i in items:
+        print(f"#{i['id']} {i['task_id']} {i['type']}: {json.dumps(i['payload'], default=str)[:200]}")
 
 
 def cmd_events(args: argparse.Namespace) -> None:
@@ -363,14 +437,19 @@ def cmd_metrics(args: argparse.Namespace) -> None:
 
 
 def cmd_respond(args: argparse.Namespace) -> None:
-    e = _engine(args)
-
-    async def go() -> None:
-        await e.respond(args.item, json.loads(args.response))
-        await asyncio.gather(*list(e.inflight), return_exceptions=True)   # e.g. a merge a verdict carried on
-
-    asyncio.run(go())
-    print("ok")
+    try:
+        response = json.loads(args.response)
+    except ValueError as e:
+        sys.exit(f"error: the response is not valid JSON: {e}")
+    out = _call(args, "inbox.respond", {"item_id": args.item, "response": response,
+                                        "apply_to": [int(x) for x in _csv(args.apply_to)] or None,
+                                        "standing": args.standing or None})
+    if args.json:
+        print(json.dumps(out, indent=2, default=str))
+        return
+    print("ok" + (f"; also applied to #{', #'.join(map(str, out['applied']))}" if out.get("applied") else "")
+          + (f"; skipped #{', #'.join(map(str, out['skipped']))}" if out.get("skipped") else "")
+          + ("; saved as standing guidance" if out.get("standing") else ""))
 
 
 def cmd_waive(args: argparse.Namespace) -> None:
@@ -497,7 +576,7 @@ def _print_lint(found: list, as_json: bool, errors_only: bool = False) -> None:
 
 
 def cmd_mode(args: argparse.Namespace) -> None:
-    _engine(args).set_mode(Mode(args.mode))
+    _call(args, "project.set_mode", {"mode": args.mode})
     print(f"mode set to {args.mode}")
 
 
@@ -915,11 +994,60 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--model", default="", help="model for this task's sessions, e.g. 'haiku' or 'opus'")
     p.add_argument("--effort", default="", choices=["", "low", "medium", "high", "xhigh", "max"])
     p.add_argument("--agent", default="", help="agent profile from [agents.<name>] in config.toml")
+    p.add_argument("--priority", type=int, default=0, help="higher runs first among ready tasks")
+    p.add_argument("--deadline", default="", help="YYYY-MM-DD")
+    p = add("edit", cmd_edit, "change a task's spec fields")
+    p.add_argument("task")
+    for flag in ("title", "body", "model", "agent", "deadline"):
+        p.add_argument(f"--{flag}")
+    p.add_argument("--kind", choices=["build", "grill", "review", "external", "plan"])
+    p.add_argument("--effort", choices=["", "low", "medium", "high", "xhigh", "max"])
+    p.add_argument("--estimate", type=float)
+    p.add_argument("--priority", type=int)
+    p.add_argument("--after", help="comma-separated task ids it depends on (replaces the list; '' for none)")
+    p.add_argument("--scope", help="write scope: comma-separated globs (replaces it; '' for the plan's)")
+    p.add_argument("--json", action="store_true")
+    actions = {"cancel": "cancel a task", "retry": "retry a task (-m: a hint for the session)",
+               "restart": "restart a task with a fresh session", "reopen": "reopen a finished task",
+               "resolve": "resolve an external task (-m: the outcome)",
+               "widen": "add globs (-m 'a/**,b/**') to a task's write scope",
+               "message": "send a message to a task's session (-m: the text)"}
+    for name, help_ in actions.items():
+        p = add(name, cmd_action, help_)
+        p.add_argument("task")
+        p.add_argument("-m", "--text", default="", required=name in ("message", "widen"))
+        p.add_argument("--json", action="store_true")
+    p = add("action", cmd_action, "act on a task: retry, restart, reopen, reject, cancel, resolve, widen, message")
+    p.add_argument("task")
+    p.add_argument("action", choices=["retry", "restart", "reopen", "reject", "cancel", "resolve", "widen", "message"])
+    p.add_argument("-m", "--text", default="")
+    p.add_argument("--json", action="store_true")
+    for name, help_ in (("approve", "approve a task's open review"),
+                        ("changes", "ask for changes on a task's open review (-m: what to change)"),
+                        ("reject", "reject a task's open review")):
+        p = add(name, cmd_review, help_)
+        p.add_argument("task")
+        p.add_argument("-m", "--text", default="")
+        p.add_argument("--json", action="store_true")
+    for name, help_ in (("plan-approve", "approve the tasks a plan's planning task proposed"),
+                        ("plan-reject", "reject the tasks a plan's planning task proposed")):
+        p = add(name, cmd_plan_decide, help_)
+        p.add_argument("plan")
+        p.add_argument("-m", "--text", default="")
+        p.add_argument("--json", action="store_true")
+    add("pause", cmd_pause, "pause: no new sessions start")
+    p = add("resume", cmd_resume, "resume after a pause (attended unless --mode) and clear a rate-limit pause")
+    p.add_argument("--mode", choices=["attended", "unattended"])
+    p = add("rollback", cmd_rollback, "move main back to just before a task landed, reopening it and later tasks")
+    p.add_argument("task")
+    p.add_argument("--json", action="store_true")
     p = add("doctor", cmd_doctor, "check that git, Claude Code, auth, the gate and the UI are ready")
     p.add_argument("--json", action="store_true")
     p = add("status", cmd_status, "print plans and tasks")
     p.add_argument("--json", action="store_true")
-    add("inbox", cmd_inbox, "list items waiting on you")
+    p = add("inbox", cmd_inbox, "list items waiting on you")
+    p.add_argument("--all", action="store_true", help="answered items too")
+    p.add_argument("--json", action="store_true")
     p = add("notify", cmd_notify, "send a test notification, or suggest a private ntfy topic")
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--test", action="store_true", help="send one notification now and print the result")
@@ -944,6 +1072,9 @@ def main(argv: list[str] | None = None) -> None:
     p = add("respond", cmd_respond, "respond to an inbox item with JSON")
     p.add_argument("item", type=int)
     p.add_argument("response", help='e.g. \'{"answers": {"q1": "yes"}}\' or \'{"verdict": "approve"}\'')
+    p.add_argument("--apply-to", default="", help="comma-separated linked items to give the same answer")
+    p.add_argument("--standing", default="", help="also save this text as standing guidance (questions only)")
+    p.add_argument("--json", action="store_true")
     p = add("waive", cmd_waive, "waive a task's acceptance check (a person only; the reason is logged)")
     p.add_argument("task")
     p.add_argument("check")

@@ -21,7 +21,7 @@ from .specs import SchemaError
 # SCHEMA_VERSION (decision T2/1A): ``Store`` migrates an older database in place when it opens it, after copying
 # it to ``<git dir>/workgang-backups/``. ``user_version`` 0 or 1 is the 0.1/0.2 layout (1 was written by
 # ``workgang upgrade`` for file schema 1), with any subset of the ad-hoc columns below.
-DB_VERSION = 9
+DB_VERSION = 10
 EVENT_V = 1   # the structured event record; ``v = 0`` marks rows written before it
 
 SCHEMA = """
@@ -300,6 +300,29 @@ def _db_migration_9(con: sqlite3.Connection) -> None:
     _add_missing_columns(con, "tasks", [("sizing", "TEXT DEFAULT '{}'"), ("actuals", "TEXT DEFAULT '{}'")])
 
 
+# T43: each run records where its cost came from (``pricing.COST_SOURCES``), its token counts, the backend and how it
+# signed in, what the backend reported, Workgang's estimate and the price table that made it. ``cost_usd`` is the
+# figure that counts and is NULL when the cost is unknown (``unavailable``), never 0.
+RUN_USAGE_COLUMNS = [("backend", "TEXT DEFAULT ''"), ("auth_mode", "TEXT DEFAULT ''"),
+                     ("input_tokens", "INTEGER DEFAULT 0"), ("output_tokens", "INTEGER DEFAULT 0"),
+                     ("cache_read_tokens", "INTEGER DEFAULT 0"), ("cache_write_tokens", "INTEGER DEFAULT 0"),
+                     ("cost_source", "TEXT DEFAULT 'unavailable'"), ("reported_usd", "REAL"), ("estimate_usd", "REAL"),
+                     ("price_version", "TEXT DEFAULT ''"), ("priced_at", "REAL")]
+
+
+def _db_migration_10(con: sqlite3.Connection) -> None:
+    """9 -> 10: usage records with cost provenance (T43). Runs recorded before keep their cost: a positive one was
+    reported by the backend; a zero one is unknown, so it becomes NULL (``unavailable``). Spend rows say their
+    source too."""
+    have = {r[1] for r in con.execute("PRAGMA table_info(runs)")}
+    _add_missing_columns(con, "runs", RUN_USAGE_COLUMNS)
+    if "cost_source" not in have:
+        con.execute("UPDATE runs SET cost_source = 'reported', reported_usd = cost_usd WHERE cost_usd > 0")
+        con.execute("UPDATE runs SET cost_source = 'unavailable', cost_usd = NULL "
+                    "WHERE cost_usd IS NULL OR cost_usd <= 0")
+    _add_missing_columns(con, "spend", [("cost_source", "TEXT DEFAULT 'reported'")])
+
+
 # Entry n takes the database from version n to n + 1. Every step must be safe to re-run on a database that
 # already has its changes: a ``user_version`` of 1 may or may not have had migration 1 applied (see above).
 DB_MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None]]] = [
@@ -312,6 +335,7 @@ DB_MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None]]] = [
     ("tasks keep their interface contracts (produces, consumes)", _db_migration_7),
     ("integration candidates: the integration queue, op_tasks and evidence stages", _db_migration_8),
     ("tasks keep sizing metadata and recorded actuals (sizing, actuals)", _db_migration_9),
+    ("usage records with cost provenance (tokens, cost source, estimate, price-table version)", _db_migration_10),
 ]
 assert len(DB_MIGRATIONS) == DB_VERSION
 
@@ -1136,8 +1160,8 @@ class Store:
                   handoff: bool = False, model: str = "") -> int:
         with self._lock:
             cur = self.db.execute(
-                "INSERT INTO runs(task_id,session_id,mode,kind,started_at,budget_usd,handoff,model) "
-                "VALUES(?,?,?,?,?,?,?,?)",
+                "INSERT INTO runs(task_id,session_id,mode,kind,started_at,budget_usd,handoff,model,cost_usd,"
+                "cost_source) VALUES(?,?,?,?,?,?,?,?,NULL,'unavailable')",
                 (task_id, session_id, mode, kind, time.time(), budget_usd, int(handoff), model))
         return int(cur.lastrowid)
 
@@ -1186,6 +1210,23 @@ class Store:
             rows = self.db.execute(q + " ORDER BY id DESC LIMIT ?", [*args, limit]).fetchall()
         return [dict(r) for r in rows]
 
+    def reprice_run(self, run_id: int, estimate_usd: float | None, price_version: str, priced_at: float) -> float:
+        """Record a new estimate for a run (``ledger.recalculate``). An ``estimated`` run's cost follows it and its
+        task's total moves by the difference, which is returned; any other run's cost is left alone (0.0)."""
+        with self._lock:
+            r = self.db.execute("SELECT task_id, cost_source, cost_usd FROM runs WHERE id=?", (run_id,)).fetchone()
+            if r is None:
+                return 0.0
+            self.db.execute("UPDATE runs SET estimate_usd=?, price_version=?, priced_at=? WHERE id=?",
+                            (estimate_usd, price_version, priced_at, run_id))
+            if r["cost_source"] != "estimated" or estimate_usd is None:
+                return 0.0
+            delta = float(estimate_usd) - float(r["cost_usd"] or 0.0)
+            self.db.execute("UPDATE runs SET cost_usd=? WHERE id=?", (estimate_usd, run_id))
+            if delta:
+                self.db.execute("UPDATE tasks SET cost_usd = cost_usd + ? WHERE id=?", (delta, r["task_id"]))
+        return delta
+
     def window_usage(self, mode: str, since: float) -> dict[str, Any]:
         with self._lock:
             r = self.db.execute("SELECT COUNT(DISTINCT task_id) n, COALESCE(SUM(cost_usd),0) usd FROM runs "
@@ -1218,12 +1259,13 @@ class Store:
         return out
 
     # ---- spend --------------------------------------------------------------------------------
-    def add_spend(self, task_id: str, usd: float) -> None:
+    def add_spend(self, task_id: str, usd: float | None, source: str = "reported") -> None:
         if not usd:
             return
         day = time.strftime("%Y-%m-%d")
         with self._lock:
-            self.db.execute("INSERT INTO spend(day,task_id,usd) VALUES(?,?,?)", (day, task_id, usd))
+            self.db.execute("INSERT INTO spend(day,task_id,usd,cost_source) VALUES(?,?,?,?)",
+                            (day, task_id, usd, source))
             self.db.execute("UPDATE tasks SET cost_usd = cost_usd + ? WHERE id=?", (usd, task_id))
 
     def spend_today(self) -> float:

@@ -163,6 +163,17 @@ class RunResult:
     turns: int = 0
     budget_exceeded: bool = False
     code: str = ""              # the failure code (protocol.FAILURE_CODES) of a failed run, "" otherwise
+    record: Any = None          # pricing.CostRecord: the run's usage with its cost provenance (T43)
+
+    @property
+    def cost_source(self) -> str:
+        return str(getattr(self.record, "cost_source", "") or ("reported" if self.cost_usd else "unavailable"))
+
+    def ledger(self) -> dict[str, Any]:
+        """The ``runs`` columns for this result: cost (NULL when unknown), its source, tokens and pricing."""
+        if self.record is None:
+            return {"cost_usd": self.cost_usd, "cost_source": self.cost_source}
+        return self.record.columns()
 
 
 class Runner(Protocol):
