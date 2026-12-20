@@ -26,6 +26,8 @@ from .runner import (AgentBackend, Bridge, BridgeHost, Capabilities, Session, Se
 from .store import CANCEL_TAKEOVER, CANCEL_USER, Store
 
 log = logging.getLogger("workgang")
+# a write refused because the disk is full (git, the OS or SQLite say it their own way; T91)
+_DISK_FULL = re.compile(r"No space left on device|unable to write file|disk is full|out of disk ?space|ENOSPC", re.IGNORECASE)
 
 GITIGNORE_LINES = [".workgang/state.db", ".workgang/state.db-*", ".workgang/STATUS.md", ".workgang/uploads/",
                    ".workgang/evidence/"]
@@ -1367,6 +1369,11 @@ class Engine:
         except sqlite3.Error:
             raise
         except Exception as e:
+            if _DISK_FULL.search(str(e)):   # T91: not the task's fault; it goes back to ready once there is room
+                log.warning("could not create %s's worktree: the disk is full", t.id)
+                self._reclaim[t.id] = f"could not create the worktree, the disk is full: {str(e)[:500]}"
+                self.warnings.append(f"{t.id}: could not create its worktree (disk full); it is retried later")
+                return
             self._fail(t.id, f"could not start: {e}" if isinstance(e, ValueError) else f"could not create worktree: {e}",
                        actor="system" if isinstance(e, ValueError) else "git")
             return
@@ -1947,13 +1954,14 @@ class Engine:
         t = self.store.task(task_id)
         if t is None:
             return
-        if t.status != Status.ERROR:
-            first = next((line for line in error.splitlines() if line.strip()), "failed")
-            self.store.set_status(task_id, Status.ERROR, error=error[:20_000], actor=actor, code="error",
-                                  reason=first)
-        self.store.close_inbox_for(task_id)
-        self.store.add_inbox(task_id, InboxType.ERROR, {"kind": "error", "reason": error[:20_000], **(extra or {})})
-        self.store.emit("error", {"error": error[:2000]}, task_id=task_id)
+        with self.store.transaction():   # all or nothing: never an error status without its inbox item (T91)
+            if t.status != Status.ERROR:
+                first = next((line for line in error.splitlines() if line.strip()), "failed")
+                self.store.set_status(task_id, Status.ERROR, error=error[:20_000], actor=actor, code="error",
+                                      reason=first)
+            self.store.close_inbox_for(task_id)
+            self.store.add_inbox(task_id, InboxType.ERROR, {"kind": "error", "reason": error[:20_000], **(extra or {})})
+            self.store.emit("error", {"error": error[:2000]}, task_id=task_id)
 
     # ==== proposals (planner output) ===========================================================
     def _drafts_of(self, task_id: str) -> list[str]:
@@ -2578,8 +2586,8 @@ class Engine:
             except OSError:
                 break           # still failing: try again on the next tick
             done.append(tid)
-        if files:
-            await self._main_commit_async(files, "workgang: spec files written after a write error")
+        if files and not await self._main_commit_async(files, "workgang: spec files written after a write error"):
+            return              # git still refuses (the disk is still full): try again on the next tick
         if done:
             self.store.set_setting("specs_unwritten", [x for x in pending if x not in done])
             for tid in done:
@@ -2596,7 +2604,9 @@ class Engine:
                                    "areas": ledger.split_lines(c["files"], areas)})
         self.store.emit("ledger", {"task_id": task_id, "kind": kind}, persist=False)
 
-    def _commit_main(self, paths: list[Path], message: str, task_id: str | None = None) -> None:
+    def _commit_main(self, paths: list[Path], message: str, task_id: str | None = None) -> bool:
+        """Commit ``paths`` on main; False if git refused. A task's spec file that could not be committed (a full
+        disk) is queued like one that could not be written, so a later tick commits it (T91)."""
         try:
             before = self.git.run("rev-parse", "--verify", "--quiet", self.git.main, check=False).stdout.strip()
             if self.git.commit_paths_on_main([p for p in paths], message):
@@ -2609,10 +2619,14 @@ class Engine:
         except GitError as e:
             self.warnings.append(f"could not commit spec files: {e}")
             self.store.emit("warning", {"text": str(e)}, persist=False)
+            if task_id and _DISK_FULL.search(str(e)) and any(p.name == f"{task_id}.md" for p in paths):
+                self._spec_unwritten(task_id, e)
+            return False
+        return True
 
-    async def _main_commit_async(self, paths: list[Path], message: str, task_id: str | None = None) -> None:
+    async def _main_commit_async(self, paths: list[Path], message: str, task_id: str | None = None) -> bool:
         async with self.merge_lock:
-            await asyncio.to_thread(self._commit_main, paths, message, task_id)
+            return await asyncio.to_thread(self._commit_main, paths, message, task_id)
 
     # ==== human responses ======================================================================
     def propagation_targets(self, item_id: int, apply_to: list[int]) -> list[Any]:

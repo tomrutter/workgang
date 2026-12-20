@@ -1,6 +1,13 @@
+import os
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
 from conftest import git
 
-from workgang.gitops import Git
+from workgang import merge
+from workgang.gitops import Git, GitError
 
 
 def _commit(cwd, name, text, msg):
@@ -115,3 +122,55 @@ def test_sync_main_fast_forwards_with_a_swap_and_keeps_edits(repo, tmp_path):
     assert ok, why
     assert g.head() == remote_tip and (repo / "merged.txt").exists()
     assert (repo / "README.md").read_text() == "mine\n"
+
+
+def _stale(lock):
+    lock.write_text("")
+    old = time.time() - 60
+    os.utime(lock, (old, old))
+
+
+def test_a_killed_gits_stale_lock_in_a_task_worktree_is_cleared_once(repo, tmp_path):
+    """T91: a git killed in a task worktree leaves index.lock behind; the next call removes it and retries."""
+    g, wt, _tip = _setup(repo, tmp_path)
+    gitdir = Path(git(wt, "rev-parse", "--absolute-git-dir"))
+    lock = gitdir / "index.lock"
+    _stale(lock)
+    (wt / "more.txt").write_text("m\n")
+    g.run("add", "-A", cwd=wt)
+    assert not lock.exists()
+    # a fresh lock may belong to a live git: left alone
+    lock.write_text("")
+    with pytest.raises(GitError):
+        g.run("add", "-A", cwd=wt)
+    assert lock.exists()
+
+
+def test_the_primary_checkouts_lock_is_never_removed(repo, tmp_path):
+    g, _wt, _tip = _setup(repo, tmp_path)
+    lock = repo / ".git" / "index.lock"
+    _stale(lock)
+    (repo / "x.txt").write_text("x\n")
+    with pytest.raises(GitError):
+        g.run("add", "x.txt")
+    assert lock.exists()
+    lock.unlink()
+
+
+def test_a_killed_rebase_is_aborted_and_raised_not_reported_as_a_conflict(repo, tmp_path, monkeypatch):
+    g, wt, _tip = _setup(repo, tmp_path)
+    _commit(repo, "other.txt", "o\n", "main moved")
+    gitdir = Path(git(wt, "rev-parse", "--absolute-git-dir"))
+    real = Git.run
+
+    def run(self, *args, **kw):
+        if args[:1] == ("rebase",) and args[1:2] != ("--abort",):
+            _stale(gitdir / "index.lock")
+            return subprocess.CompletedProcess(["git", *args], 137, "", "")
+        return real(self, *args, **kw)
+
+    monkeypatch.setattr(Git, "run", run)
+    with pytest.raises(GitError, match="was killed") as e:
+        g.rebase_onto_main("T1")
+    assert not (gitdir / "index.lock").exists()
+    assert merge.is_transient(e.value)

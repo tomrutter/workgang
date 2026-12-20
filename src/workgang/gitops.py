@@ -11,6 +11,7 @@ own worktree on branch ``workgang/<task-id>``.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -27,6 +28,10 @@ TAG_PREFIX = "workgang/pre-"
 TRAILER = "Workgang-Task"
 INTEGRATION_DIR = "_integration"        # <worktree_root>/_integration: the reusable integration worktree (T19)
 INTEGRATION_BRANCH_PREFIX = "workgang/int/"
+# T91: a git that was killed leaves its lock file behind, and every later git call in that worktree then fails.
+STALE_LOCK_S = 2.0                                  # a live git holds a lock for moments, not seconds
+_LOCK_HELD = re.compile(r"Unable to create '([^']+\.lock)': File exists")
+KILLED_EXIT = (137, 143)                            # 128 + SIGKILL / SIGTERM, as a shell reports a killed git
 
 
 class GitError(RuntimeError):
@@ -63,12 +68,60 @@ class Git:
     # ---- plumbing -----------------------------------------------------------------------------
     def run(self, *args: str, cwd: Path | None = None, check: bool = True,
             timeout: float | None = 300, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true", **(env or {})}
+        full_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true", **(env or {})}
         p = subprocess.run(["git", *args], cwd=str(cwd or self.repo), capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", env=env, timeout=timeout)
+                           encoding="utf-8", errors="replace", env=full_env, timeout=timeout)
+        if p.returncode != 0 and self._clear_stale_lock(p.stderr):   # once: a killed git's lock in a task worktree
+            p = subprocess.run(["git", *args], cwd=str(cwd or self.repo), capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", env=full_env, timeout=timeout)
         if check and p.returncode != 0:
             raise GitError(f"git {' '.join(args)} failed ({p.returncode}): {p.stderr.strip() or p.stdout.strip()}")
         return p
+
+    def _worktrees_admin(self) -> Path | None:
+        """``<git common dir>/worktrees``: where git keeps each linked worktree's index and locks."""
+        if not hasattr(self, "_admin"):
+            p = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=str(self.repo), capture_output=True,
+                               text=True, encoding="utf-8", errors="replace")
+            common = Path(p.stdout.strip()) if p.returncode == 0 else None
+            if common is not None and not common.is_absolute():
+                common = self.repo / common
+            self._admin = (common.resolve() / "worktrees") if common is not None else None
+        return self._admin
+
+    def _clear_stale_lock(self, stderr: str, max_age: float = STALE_LOCK_S) -> bool:
+        """Remove the lock named in a "File exists" error when it belongs to a linked worktree's admin folder and is
+        older than ``max_age`` seconds (T91). The primary checkout's locks are never touched: you may be using git
+        there yourself."""
+        m = _LOCK_HELD.search(stderr or "")
+        admin = self._worktrees_admin() if m else None
+        if not m or admin is None:
+            return False
+        lock = Path(m.group(1))
+        try:
+            if admin not in lock.resolve().parents or time.time() - lock.stat().st_mtime < max_age:
+                return False
+            lock.unlink()
+        except OSError:
+            return False
+        return True
+
+    def clear_worktree_locks(self, wt: Path) -> list[str]:
+        """Remove every lock file in a task worktree's admin folder, after the git that held them was killed."""
+        admin = self._worktrees_admin()
+        p = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=str(wt), capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
+        gitdir = Path(p.stdout.strip()).resolve() if p.returncode == 0 else None
+        if admin is None or gitdir is None or admin not in gitdir.parents:
+            return []
+        removed = []
+        for lock in gitdir.glob("*.lock"):
+            try:
+                lock.unlink()
+                removed.append(lock.name)
+            except OSError:
+                pass
+        return removed
 
     def out(self, *args: str, cwd: Path | None = None) -> str:
         return self.run(*args, cwd=cwd).stdout.strip()
@@ -286,7 +339,12 @@ class Git:
         p = self.run("rebase", onto or self.main, cwd=wt, check=False, timeout=600)
         if p.returncode != 0:
             out = p.stdout + p.stderr
+            killed = p.returncode < 0 or p.returncode in KILLED_EXIT
+            if killed:   # not a conflict: git itself died, leaving its locks and the rebase behind (T91)
+                self.clear_worktree_locks(wt)
             self.run("rebase", "--abort", cwd=wt, check=False)
+            if killed:
+                raise GitError(f"git rebase was killed (exit {p.returncode}); it was aborted and will be retried")
             return GateResult(False, "rebase", out)
         return GateResult(True, "rebase", p.stdout)
 
