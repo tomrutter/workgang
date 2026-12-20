@@ -96,7 +96,8 @@ def test_restore_after_a_write_interrupted_mid_transaction(engine, repo, tmp_pat
     con = sqlite3.connect(str(repo / ".workgang" / "state.db"), isolation_level=None)
     con.execute("BEGIN IMMEDIATE")
     con.execute("UPDATE tasks SET status='running' WHERE id=?", (t.id,))
-    snapshot = {p.name: p.read_bytes() for p in (repo / ".workgang").glob("state.db*")}
+    # the database and its WAL; not the -shm index, which SQLite rebuilds from the WAL (and Windows keeps locked)
+    snapshot = {p.name: p.read_bytes() for p in (repo / ".workgang").glob("state.db*") if not p.name.endswith("-shm")}
     con.execute("ROLLBACK")
     con.close()
     for name, data in snapshot.items():   # the files exactly as the dead process left them
