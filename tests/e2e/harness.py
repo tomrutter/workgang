@@ -10,6 +10,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -300,7 +301,9 @@ class Demo:
                       f"${t['cost_usd']:.2f} | {t['fix_attempts']} |")
         out_dirs = [self.root]
         if os.environ.get("WORKGANG_E2E_REPORTS"):
-            out_dirs.append(Path(os.environ["WORKGANG_E2E_REPORTS"]) / (name or self.scenario))
+            # a folder name any OS and upload-artifact accept (the kill tests name runs "commit@1:before")
+            safe = re.sub(r'[^A-Za-z0-9._-]+', "-", name or self.scenario)
+            out_dirs.append(Path(os.environ["WORKGANG_E2E_REPORTS"]) / safe)
         for d in out_dirs:
             d.mkdir(parents=True, exist_ok=True)
             (d / "report.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
