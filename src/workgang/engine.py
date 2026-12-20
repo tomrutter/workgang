@@ -122,6 +122,11 @@ class Schedule:
         return sorted(out)
 
 
+# git could not read a file another process still holds open (Windows), or was refused it for a moment
+_FILE_BUSY = re.compile(r"unable to access '|being used by another process|Permission denied", re.IGNORECASE)
+GIT_BUSY_RETRIES = 3
+
+
 class Engine:
     def __init__(self, repo: Path | str, runner: AgentBackend | None = None, config: Config | None = None):
         self.repo = Path(repo).resolve()
@@ -154,6 +159,7 @@ class Engine:
         self._on_main: dict[str, str] = {}            # consumed contract paths on main -> blob (last refresh, T26)
         self.sessions: dict[str, Session] = {}        # running backend sessions, by task id
         self._reclaim: dict[str, str] = {}             # task id -> storage error that lost its run's end (T10)
+        self._git_busy_count: dict[str, int] = {}      # task id -> results lost to a busy git in a row (T91)
         self._backends: dict[str, AgentBackend] = {}  # per [agents.<name>] profile
         self._stop_by: dict[str, str] = {}            # why a run is being stopped: user | takeover
         if self.config.get("gate.reviewer") or self.config.get("gate.reviewer_agent"):
@@ -1744,9 +1750,32 @@ class Engine:
             raise           # the database refused a write: _guarded puts the task back once it takes writes again
         except Exception as e:
             log.exception("handling result failed")
+            if self._git_busy(task_id, e):
+                self.poke()
+                return False
             self._fail(task_id, f"internal error handling result: {e}", actor="system")
+        else:
+            self._git_busy_count.pop(task_id, None)
         self.poke()
         return False
+
+    def _git_busy(self, task_id: str, error: BaseException) -> bool:
+        """A git call failed for a passing reason while the session's result was handled (a lock file, a file another
+        process still holds open: on Windows a killed process's child can keep one for a moment). If the task is still
+        running, it goes back to ready like a lost run end (``_reclaim_runs``), at most ``GIT_BUSY_RETRIES`` times in
+        a row, instead of into error (T91)."""
+        t = self.store.task(task_id)
+        if not (isinstance(error, GitError) and t is not None and t.status == Status.RUNNING
+                and (merge.is_transient(error) or _FILE_BUSY.search(str(error)))):
+            return False
+        n = self._git_busy_count.get(task_id, 0) + 1
+        if n > GIT_BUSY_RETRIES:
+            self._git_busy_count.pop(task_id, None)
+            return False
+        self._git_busy_count[task_id] = n
+        self._reclaim[task_id] = f"git was busy ({n} of {GIT_BUSY_RETRIES}): {str(error)[:500]}"
+        self.warnings.append(f"{task_id}: git was busy while its result was handled; the task is retried")
+        return True
 
     async def _handle_result(self, task_id: str, bridge: Bridge, result: Any) -> None:
         t = self.store.task(task_id)

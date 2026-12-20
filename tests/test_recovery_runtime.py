@@ -33,7 +33,7 @@ from workgang import store as storemod
 from workgang.engine import Engine
 from workgang.faults import SimulatedCrash
 from workgang.github import GitHubNetworkError, PrStatus
-from workgang.gitops import _rm_readonly
+from workgang.gitops import GitError, _rm_readonly
 from workgang.models import TRANSITIONS, InboxType, Mode, Status
 from workgang.runner.fake import FakeRunner
 
@@ -694,6 +694,36 @@ def test_spec_file_write_fails_when_adding_a_task(engine, repo, monkeypatch):
     t = engine.create_task(p.id, "Feature", "build", "fake: write src/a.txt a")
     run(engine.wait_idle())
     assert_clean_finish(engine, repo, t.id, "src/a.txt")
+
+
+def test_a_busy_git_while_handling_the_result_retries_the_task_not_errors_it(engine, repo, monkeypatch):
+    """A file still held open by another process (Windows) makes a git call fail while the session's result is
+    handled: the task goes back to ready and finishes on the next run, at most three times before an error."""
+    t = engine.create_task(plan_of(engine).id, "Feature", "build", "fake: write src/a.txt a")
+    real = engine._handle_result
+    calls = {"n": 0}
+
+    async def busy_once(task_id, bridge, result):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise GitError("git rev-parse HEAD failed (128): warning: unable to access 'C:/x/.gitattributes': "
+                           "Permission denied")
+        return await real(task_id, bridge, result)
+
+    monkeypatch.setattr(engine, "_handle_result", busy_once)
+    run(engine.wait_idle())
+    assert calls["n"] == 2
+    assert_clean_finish(engine, repo, t.id, "src/a.txt")
+    assert events(engine, t.id, "reconcile", code="storage_error")
+
+    u = engine.create_task(plan_of(engine).id, "Other", "build", "fake: write src/b.txt b")
+
+    async def always_busy(task_id, bridge, result):
+        raise GitError("unable to access 'C:/x/config': Permission denied")
+
+    monkeypatch.setattr(engine, "_handle_result", always_busy)
+    run(engine.wait_idle())
+    assert engine.store.task(u.id).status == Status.ERROR      # three retries, then an error to look at
 
 
 def test_spec_file_write_fails_when_a_task_finishes(engine, repo, monkeypatch):

@@ -1,0 +1,1 @@
+A git call that fails for a moment while a session's result is handled (a file another process still holds open, as a killed process's child can on Windows) retries the task, up to three times, instead of putting it in error.
