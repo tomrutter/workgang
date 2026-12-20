@@ -27,6 +27,7 @@ from .config import redact
 from .engine import Engine
 from .integration import INTEGRATION_ID, VERIFIED
 from .models import InboxType, Mode, Status, normalise_sizing
+from .profiles import effective as effective_security
 from .pty_bridge import PtySession, takeover_command
 from .webauth import COOKIE, WebAuth, clear_cookie_header, cookie_header, is_loopback, qr_svg
 
@@ -747,6 +748,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         d["capabilities"] = caps_view(agent_caps(t)) if t is not None else None
         if t is not None:
             d["gates"] = task_gates(engine, t, full=True, report=d["acceptance"], events=d["events"])
+            d["security"] = effective_security(engine, t)    # T35: env var names only, never values
         return _json(d)
 
     async def integration(_r: Request) -> Response:
