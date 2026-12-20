@@ -8,13 +8,14 @@ import { AcceptancePanel } from "../components/Acceptance";
 import { GatesPanel } from "../components/Gates";
 import { Terminal } from "../components/Terminal";
 import { CapabilityStrip, agentLabel, missingWhy } from "../components/Capabilities";
+import { SecurityChip, SecurityPanel } from "../components/Security";
 import { Item } from "./Inbox";
 import { RunsTable } from "./Ledger";
 
-const TABS = ["activity", "timeline", "review", "spec", "diff", "cost", "terminal"] as const;
+const TABS = ["activity", "timeline", "review", "spec", "diff", "cost", "security", "terminal"] as const;
 type Tab = (typeof TABS)[number];
 const TAB_LABEL: Record<Tab, string> = { activity: "Activity", timeline: "Timeline", review: "Review doc", spec: "Spec & outcome", diff: "Changes",
-  cost: "Sessions & commits", terminal: "Take over" };
+  cost: "Sessions & commits", security: "Security", terminal: "Take over" };
 
 export function TaskView({ id, tab }: { id: string; tab?: string }) {
   const [d, setD] = useState<TaskDetail | null>(null);
@@ -68,6 +69,7 @@ export function TaskView({ id, tab }: { id: string; tab?: string }) {
           <span>{money(t.cost_usd)}</span>
           {t.session_id && <span className="muted">session {t.session_id.slice(0, 8)}</span>}
           {d.worktree && <span className="muted" title={d.worktree}>worktree kept</span>}
+          <SecurityChip sec={d.security} taskId={id} />
           {t.pr_url && <a href={t.pr_url} target="_blank" rel="noreferrer">Pull request #{t.pr_number}</a>}
           <WhyNot reason={d.schedule_reason ?? t.schedule_reason} />
           <ContextMeter tokens={t.context_tokens} limit={live.snapshot?.handoff_context_tokens ?? 0} handoffs={t.handoffs} />
@@ -121,6 +123,7 @@ export function TaskView({ id, tab }: { id: string; tab?: string }) {
         </div>
       )}
       {current === "diff" && <Diff id={id} />}
+      {current === "security" && <SecurityPanel sec={d.security} taskId={id} />}
       {current === "cost" && (
         <div className="taskcost">
           <h3>Sessions <span className="muted">{money(t.cost_usd)} in total</span></h3>

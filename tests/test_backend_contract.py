@@ -1,9 +1,11 @@
-"""The agent backend contract (T38 section 3, T39): one suite run against the fake backend and the Claude
-backend with a stand-in for the SDK client. Each scenario checks the event-order rules: ``started`` first
-(unless the run fails before a session exists), exactly one terminal event, and it is last.
+"""The agent backend contract (T38 section 3, T39, T41): one suite run against the fake backend, the Claude
+backend with a stand-in for the SDK client, and the CLI backend with a scripted Python "agent" (portable on
+Windows). Each scenario checks the event-order rules: ``started`` first (unless the run fails before a session
+exists), exactly one terminal event, and it is last. Where a backend lacks a capability the scenario needs, the
+test checks the documented fallback instead (``docs/models-and-agents.md``).
 
 The last tests are the "scheduler depends only on the protocol" check: an import lint over the engine and
-the task state machine."""
+the task state machine, and a lint that the engine never branches on a backend's name, type or profile type."""
 import ast
 import asyncio
 import dataclasses
@@ -79,12 +81,35 @@ class FakeClient:
             yield item
 
 
+# what the scripted CLI agent does in each scenario (its output is all a CLI backend has to go on)
+CLI_SCRIPTS = {
+    "complete": "print('working'); print('session id: S2'); print('WORKGANG-RESULT: done'); print('did it')",
+    "question_parked": "print('WORKGANG-RESULT: question Which DB?')",
+    "question_live": "print('WORKGANG-RESULT: question Which DB?')",
+    "failure": "import sys; print('boom'); sys.exit(1)",
+    "rate_limited": "import sys; print('Claude usage limit reached'); sys.exit(1)",
+    "hang": "import time; print('waiting', flush=True); time.sleep(60)",
+    "mail": "print('WORKGANG-RESULT: done'); print('ok')",
+}
+
+
+def cli_config(code, name="cli"):
+    """A config with one CLI agent profile that runs ``code`` (and can resume: it prints a session id)."""
+    py = sys.executable
+    prof = {"type": "cli", "command": [py, "-c", code, "{prompt}"],
+            "resume_command": [py, "-c", code, "--resume", "{session_id}", "{prompt}"],
+            "session_pattern": r"session id:\s*(\S+)"}
+    return Config({"agents": {name: prof}})
+
+
 class Scenario:
-    """Builds the same scenario for each backend: a backend, a spec and (for Claude) the SDK script."""
+    """Builds the same scenario for each backend: a backend, a spec and (for Claude) the SDK script, (for the
+    CLI) the agent's script."""
 
     def __init__(self, kind, tmp_path, monkeypatch):
         self.kind, self.tmp_path, self.monkeypatch = kind, tmp_path, monkeypatch
         self.host = None
+        self.code = CLI_SCRIPTS["complete"]
         if kind == "claude":
             self.sdk = pytest.importorskip("claude_agent_sdk")
             monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
@@ -94,7 +119,17 @@ class Scenario:
     def backend(self) -> AgentBackend:
         if self.kind == "fake":
             return FakeBackend()
+        if self.kind == "cli":
+            return make_backend("cli", cli_config(self.code))
         return make_backend("claude", Config.load(self.tmp_path))
+
+    def caps(self) -> Capabilities:
+        return self.backend().capabilities()
+
+    def needs(self, capability, ok):
+        """Skip a scenario that only means something with a capability the backend doesn't declare."""
+        if not ok:
+            pytest.skip(f"the {self.kind} backend lacks `{capability}`; its fallback is tested separately")
 
     def result(self, **kw):
         if self.kind != "claude":
@@ -118,6 +153,7 @@ class Scenario:
 
     # the scenarios: (fake: lines, Claude script); the Claude script gets the host through self.host
     def setup(self, name):
+        self.code = CLI_SCRIPTS.get(name, CLI_SCRIPTS["complete"])
         h = lambda: self.host  # noqa: E731
         if name == "complete":
             async def complete(_o):
@@ -169,7 +205,7 @@ class Scenario:
         return await backend.start(spec, self.host), spec
 
 
-@pytest.fixture(params=["fake", "claude"])
+@pytest.fixture(params=["fake", "claude", "cli"])
 def scenario(request, tmp_path, monkeypatch):
     return Scenario(request.param, tmp_path, monkeypatch)
 
@@ -193,9 +229,11 @@ def check_order(events, *, started=True):
 # ---- the contract ------------------------------------------------------------------------------------
 def test_backends_implement_the_protocol(scenario):
     backend = scenario.backend()
-    assert isinstance(backend, AgentBackend)
+    assert isinstance(backend, AgentBackend) and backend.name == scenario.kind
     caps = backend.capabilities()
-    assert caps.resume and caps.live_messages != "none"
+    assert isinstance(caps, Capabilities) and caps.resume      # every scenario backend here can resume
+    if not caps.takeover:          # no interactive resume: take-over opens a plain shell instead
+        assert backend.takeover_argv("S1", spec_for(scenario.tmp_path)) is None
 
 
 def test_start_progress_and_completion(scenario):
@@ -206,13 +244,19 @@ def test_start_progress_and_completion(scenario):
         return session, events, terminal
     session, events, terminal = asyncio.run(go())
     check_order(events)
+    caps = scenario.caps()
     assert events[0].payload["backend"] == scenario.kind and events[0].payload["resumed"] is False
-    assert any(e.event == "progress" and e.payload["kind"] == "text" for e in events)
+    kind = "text" if caps.transcript == "structured" else "output"
+    assert any(e.event == "progress" and e.payload["kind"] == kind for e in events)
     assert terminal.event == "completed" and terminal.payload["signal"] == "complete"
     assert scenario.host.bridge.completed is not None
-    assert session.status() == "ended" and session.ref
+    assert session.status() == "ended" and bool(session.ref) == (caps.session_identity != "none")
     usage = [e for e in events if e.event == "usage"]
-    assert usage and usage[-1].payload["cost_usd"] == session.usage().cost_usd > 0
+    assert usage, "every run reports usage at least once"
+    if caps.reports_cost:
+        assert usage[-1].payload["cost_usd"] == session.usage().cost_usd > 0
+    else:      # T38 decision 3: unknown, never zero
+        assert usage[-1].payload["cost_usd"] is None and session.usage().cost_source == "none"
 
 
 def test_question_parked(scenario):
@@ -221,11 +265,15 @@ def test_question_parked(scenario):
         return await collect(session)
     events, terminal = asyncio.run(go())
     check_order(events)
+    caps = scenario.caps()
     (q,) = [e for e in events if e.event == "user_question"]
-    assert q.payload["source"] == "AskUserQuestion" and q.payload["questions"][0]["question"] == "Which DB?"
+    assert q.payload["questions"][0]["question"] == "Which DB?"
     assert terminal.event == "completed" and terminal.payload["signal"] == "question"
     assert scenario.host.bridge.questions[0]["question"] == "Which DB?"
-    assert scenario.host.asked == ["AskUserQuestion"]
+    if caps.live_questions:
+        assert q.payload["source"] == "AskUserQuestion" and scenario.host.asked == ["AskUserQuestion"]
+    else:      # the event says the question isn't live, and nobody waits for an answer
+        assert q.payload["live"] is False and scenario.host.asked == []
 
 
 def test_question_answered_live(scenario):
@@ -234,11 +282,17 @@ def test_question_answered_live(scenario):
         return await collect(session)
     events, terminal = asyncio.run(go())
     check_order(events)
-    assert scenario.host.bridge.questions is None             # answered in the run: nothing parked
-    assert terminal.event == "completed" and terminal.payload["signal"] == "complete"
+    if scenario.caps().live_questions:
+        assert scenario.host.bridge.questions is None             # answered in the run: nothing parked
+        assert terminal.event == "completed" and terminal.payload["signal"] == "complete"
+    else:      # no live window even when an answer is ready: the question is parked and the run ends
+        assert scenario.host.bridge.questions[0]["question"] == "Which DB?" and scenario.host.asked == []
+        assert terminal.event == "completed" and terminal.payload["signal"] == "question"
 
 
 def test_permission_denied_once_by_the_host(scenario):
+    scenario.needs("tool_gating", scenario.caps().tool_gating == "per_call")
+
     async def go():
         session, _ = await scenario.start("permission")
         return await collect(session)
@@ -302,14 +356,19 @@ def test_watchdog_interrupts_a_stalled_session(scenario):
 
 
 def test_live_message_is_delivered(scenario):
+    live = scenario.caps().live_messages != "none"
+
     async def go():
         session, _ = await scenario.start("mail")
-        assert session.send_message("Message from the user: use tabs") == "live"
+        assert session.send_message("Message from the user: use tabs") == ("live" if live else "queued")
         return await collect(session), session
     (events, terminal), session = asyncio.run(go())
     check_order(events)
     delivered = [e for e in events if e.event == "progress" and e.payload["kind"] == "message_delivered"]
-    assert delivered and "use tabs" in delivered[0].payload["text"]
+    if scenario.caps().live_messages != "none":
+        assert delivered and "use tabs" in delivered[0].payload["text"]
+    else:      # queued from the start: the engine keeps it for the next run
+        assert not delivered and terminal.payload["signal"] == "complete"
     assert session.pending_messages() == []
     assert session.send_message("too late") == "queued"       # the session has ended
 
@@ -325,8 +384,12 @@ def test_resume_reports_the_reference(scenario):
     events, terminal = asyncio.run(go())
     check_order(events)
     assert events[0].payload["resumed"] is True and events[0].payload["ref"] in ("S1",)
+    assert terminal.event == "completed" and terminal.payload["signal"] == "complete"
     if scenario.kind == "claude":
         assert FakeClient.last_options.resume == "S1" and FakeClient.current.queries[0] == "carry on"
+    if scenario.kind == "cli":       # the resume command line, with the session id filled in
+        argv = events[0].payload["argv"]
+        assert argv[argv.index("--resume") + 1] == "S1"
 
 
 def test_claude_auth_failure_comes_before_any_session(tmp_path, monkeypatch):
@@ -522,7 +585,7 @@ def test_host_without_live_questions_parks_at_once(tmp_path):
 CORE = ["engine.py", "models.py", "store.py", "dag.py", "merge.py", "scopes.py", "ledger.py"]
 PROTOCOL_NAMES = {"AgentBackend", "Bridge", "BridgeHost", "Capabilities", "Host", "Session", "SessionEvent",
                   "SessionRef", "SessionSpec", "Summary", "Timeouts", "ToolDecision", "Usage", "default_backend_name",
-                  "drive", "make_backend", "profile_backend", "record", "to_result"}
+                  "drive", "fallback_model", "make_backend", "profile_backend", "record", "setup_problem", "to_result"}
 BACKEND_WORDS = re.compile(r"\b(ClaudeRunner|CliRunner|FakeRunner|ClaudeBackend|CliBackend|FakeBackend|"
                            r"claude_agent_sdk|supports_resume|make_runner|RunContext|RunResult)\b|getattr\(runner")
 
@@ -544,3 +607,76 @@ def test_core_names_no_backend(name):
     text = (SRC / name).read_text(encoding="utf-8")
     hits = sorted({m.group(0) for m in BACKEND_WORDS.finditer(text)})
     assert not hits, f"{name} mentions {hits}; go through runner.protocol"
+
+
+# ---- no backend branching in the scheduler (T41) ------------------------------------------------------
+# The scheduler decides from a backend's declared Capabilities and the registry's answers (runner/__init__.py),
+# never by comparing backend names, profile types or classes.
+BACKEND_NAMES = {"claude", "fake", "cli", "codex", "gemini", "copilot"}
+
+
+def _backend_branches(source: str) -> list[str]:
+    """Each comparison or type test in ``source`` that depends on which backend is in use, as ``line: code``."""
+    tree = ast.parse(source)
+    hits = []
+
+    def named(n: ast.AST) -> str:
+        return ast.unparse(n).lower()
+
+    def literals(n: ast.AST) -> set[str]:
+        items = n.elts if isinstance(n, (ast.Tuple, ast.List, ast.Set)) else [n]
+        return {i.value for i in items if isinstance(i, ast.Constant) and isinstance(i.value, str)}
+
+    for node in ast.walk(tree):
+        bad = False
+        if isinstance(node, ast.Compare):
+            sides = [node.left, *node.comparators]
+            bad = any(literals(s) & BACKEND_NAMES for s in sides)                       # x == "claude", in ("fake",)
+            bad = bad or any(isinstance(s, ast.Call) and named(s.func) == "type" for s in sides)   # type(b) is X
+            bad = bad or any(isinstance(s, ast.Attribute) and (s.attr in ("__class__", "__name__") or (
+                s.attr == "name" and any(w in named(s.value) for w in ("runner", "backend", "session"))))
+                for s in sides)                                                       # backend.name == ...
+        elif isinstance(node, ast.Call) and named(node.func) in ("isinstance", "issubclass") and len(node.args) == 2:
+            bad = bool(re.search(r"(backend|runner|session)\b", named(node.args[1])))   # isinstance(b, CliBackend)
+        if bad:
+            hits.append(f"{node.lineno}: {ast.unparse(node)}")
+    return hits
+
+
+@pytest.mark.parametrize("name", CORE)
+def test_core_does_not_branch_on_the_backend(name):
+    hits = _backend_branches((SRC / name).read_text(encoding="utf-8"))
+    assert not hits, (f"{name} branches on the backend in use; decide from backend.capabilities() or ask the "
+                      "runner registry instead:\n" + "\n".join(hits))
+
+
+@pytest.mark.parametrize("code", [
+    'if default_backend_name(self.config) != "claude":\n    pass',
+    'm = "" if prof.get("type") == "cli" else model',
+    'ok = name in ("fake", "claude")',
+    'ok = isinstance(self.runner, CliBackend)',
+    'ok = type(backend) is FakeBackend',
+    'ok = self.runner.name == default',
+    'ok = backend.__class__.__name__ == "X"',
+])
+def test_the_branching_lint_catches_backend_checks(code):
+    assert _backend_branches(code)
+
+
+def test_the_branching_lint_allows_capability_decisions():
+    code = ('caps = backend.capabilities()\nok = caps.live_messages == "none" or caps.tool_gating != "per_call"\n'
+            'ok = t.agent == default_backend_name(cfg) and isinstance(prof, dict) and e["type"] == "merge"')
+    assert _backend_branches(code) == []
+
+
+def test_registry_answers_what_depends_on_the_kind_of_backend(monkeypatch):
+    from workgang.runner import backend_kind, fallback_model, setup_problem
+    cfg = Config({"claude": {"model": "claude-sonnet", "auth": "api_key"},
+                  "agents": {"codex": {"type": "cli", "preset": "codex"}, "opus": {"model": "claude-opus"},
+                             "lite": {"type": "fake"}}})
+    assert [backend_kind(n, cfg) for n in ("claude", "fake", "codex", "opus", "lite", "nope")] == \
+        ["claude", "fake", "cli", "claude", "fake", None]
+    assert fallback_model("codex", cfg) == "" and fallback_model("opus", cfg) == "claude-sonnet"
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    assert "ANTHROPIC_API_KEY" in setup_problem("opus", cfg) and "ANTHROPIC_API_KEY" in setup_problem("claude", cfg)
+    assert setup_problem("codex", cfg) is None and setup_problem("fake", cfg) is None

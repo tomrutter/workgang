@@ -272,3 +272,120 @@ def guard(host: Any, spec: Any, capabilities: Any = None, backend: str = "") -> 
     if isinstance(host, GuardedHost):
         return host
     return GuardedHost(host, profile, getattr(spec, "cwd", None))
+
+
+# ---- what a task's sessions run under, for people (T35) ------------------------------------------------------
+def sandbox_enforcing(profile: SecurityProfile) -> bool:
+    """Is an OS sandbox actually confining this profile's sessions? Nothing does yet: the container sandbox
+    arrives with T36. The UI and API say "sandboxed" only when this is true, never because of the profile's name."""
+    return False
+
+
+def _backend_type(engine: Any, task: Any) -> str:
+    """``claude``, ``cli``, ``fake`` or another registered type: what runs the task's sessions."""
+    from .runner import default_backend_name
+    agents = engine.config.get("agents") or {}
+    name = str(getattr(task, "agent", "") or "") or default_backend_name(engine.config)
+    prof = agents.get(name) if isinstance(agents, Mapping) else None
+    if isinstance(prof, Mapping):
+        return str(prof.get("type") or "claude")
+    return name if name in ("claude", "fake") else "claude"
+
+
+def _env_view(engine: Any, task: Any, profile: SecurityProfile, backend: str,
+              base: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """The names (never the values) of the environment variables a session gets."""
+    base = dict(os.environ if base is None else base)
+    added: list[str] = []          # set explicitly for the session, whatever Workgang's own environment holds
+    extra: list[str] = []          # passed through from Workgang's environment when present
+    if backend == "claude":
+        from . import auth
+        extra += claude_env_names(engine.config)
+        added += [k for k, v in auth.session_env(engine.config).items() if v]
+    elif backend == "cli":
+        prof = {}
+        try:
+            prof = engine.agent_profile(task)
+        except (ValueError, KeyError):
+            pass
+        from .runner.cli import profile as cli_profile
+        prof = cli_profile(prof) if prof else {}
+        extra += [str(x) for x in (prof.get("pass_env") or [])]
+        added += [str(k) for k in (prof.get("env") or {})]
+    if not profile.restricted:
+        names = sorted({*base, *added})
+        return {"all": True, "names": names, "missing": [],
+                "note": f"{profile.name}: sessions get Workgang's whole environment"}
+    keep = env_names(profile, extra)
+    present = {_key(k): k for k in base}
+    names = sorted({present[k] for k in keep if k in present} | set(added))
+    wanted = [*profile.env, *extra]
+    missing = sorted({n for n in wanted if _key(n) not in present and n not in added})
+    return {"all": False, "names": names, "missing": missing,
+            "note": "only the minimal set, the agent's own credentials and security.env reach the session"}
+
+
+def effective(engine: Any, task: Any, base_env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """What a task's sessions run under, as the engine resolves it when it starts one (``profiles.for_task``, the
+    kind's allowlist, the write scope and the live grants), for ``GET /api/tasks/<id>`` and the task page. Lists
+    environment variable names, never values. ``sandboxed`` is true only while a sandbox is enforcing."""
+    profile = for_task(engine.config, task)
+    backend = _backend_type(engine, task)
+    try:
+        caps = engine.capabilities_for(task)
+    except (ValueError, TypeError, KeyError):
+        caps = None
+    gating = str(getattr(caps, "tool_gating", "none") if caps is not None else "unknown")
+    per_call = gating not in ("none", "unknown")
+    supported = caps is not None and profile.name in caps.security_profiles
+    sandboxed = profile.name == "sandboxed" and sandbox_enforcing(profile)
+    restricted = profile.restricted
+
+    worktree = str(engine.git.worktree_path(task.id))
+    scope = list(engine.effective_scope(task))
+    if not per_call:
+        write_note = ("the agent's tool calls aren't checked one by one; only the merge gate's write-scope check "
+                      "on the diff applies" + (" and the agent's own restricted_command flags" if restricted else ""))
+    elif restricted:
+        write_note = ("file tools and what shell commands visibly write stay inside the worktree; programs those "
+                      "commands run can still write anywhere you can")
+    else:
+        write_note = "file tools stay inside the worktree; shell commands are not confined"
+    network_tools = not (restricted and not profile.network)
+    if network_tools:
+        net_note = "on: web tools, other MCP servers and network commands are allowed when the allowlist allows them"
+    else:
+        net_note = ("tools off (WebFetch, WebSearch, MCP servers other than Workgang's, curl/wget and friends, "
+                    "remote git); allowed commands can still reach the network")
+    unchecked = sorted(COORDINATION_TOOLS if restricted else permissions.NO_PROMPT_TOOLS) if per_call else []
+    off = (sorted(NETWORK_TOOLS) + ["mcp__* (except mcp__workgang__*)"]) if not network_tools else []
+    grants = []
+    if hasattr(engine, "list_grants"):
+        keys = ("id", "pattern", "tool", "once", "scope", "scope_ref", "kind", "expires_at", "granted_by", "uses")
+        grants = [{k: g.get(k) for k in keys} for g in engine.list_grants(task_id=task.id)]
+    if sandboxed:
+        sandbox_note = "an OS sandbox confines the session"
+    elif profile.name == "sandboxed":
+        sandbox_note = "not sandboxed: the sandboxed profile isn't enforcing in this version of Workgang (T36)"
+    else:
+        sandbox_note = "not sandboxed: sessions run as you, with Workgang's checks in front of their tool calls"
+    return {
+        "profile": profile.name,
+        "available": profile.name in AVAILABLE,
+        "supported_by_agent": supported,
+        "agent": str(getattr(task, "agent", "") or ""),
+        "backend": backend,
+        "tool_gating": gating,
+        "sandboxed": sandboxed,
+        "sandbox_note": sandbox_note,
+        "read": {"anywhere": True, "paths": [],
+                 "note": "sessions may read anything you can read"},
+        "write": {"paths": [worktree], "scope": scope, "always": list(engine.scope_always()),
+                  "shell_checked": per_call and restricted, "note": write_note},
+        "network": {"tools": network_tools, "setting": profile.network, "note": net_note},
+        "tools": {"allow": list(engine.allow_for(task)), "unchecked": unchecked, "off": off,
+                  "checked": per_call},
+        "env": _env_view(engine, task, profile, backend, base_env),
+        "grants": grants,
+        "always_refused": [f"Workgang's own API (port {profile.api_port})", "the workgang CLI"] if per_call else [],
+    }

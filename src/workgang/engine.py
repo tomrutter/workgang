@@ -21,7 +21,8 @@ from .github import GitHubCli, GitHubError
 from .models import EFFORTS, normalise_sizing
 from .notify import Notifier
 from .runner import (AgentBackend, Bridge, BridgeHost, Capabilities, Session, SessionEvent, SessionSpec, Timeouts,
-                     default_backend_name, drive, make_backend, profile_backend, record, to_result)
+                     default_backend_name, drive, fallback_model, make_backend, profile_backend, record,
+                     setup_problem, to_result)
 from .store import CANCEL_TAKEOVER, CANCEL_USER, Store
 
 log = logging.getLogger("workgang")
@@ -547,7 +548,8 @@ class Engine:
 
     def model_for(self, task: Task) -> tuple[str, str]:
         """(model, effort) for the task's next session: the task's own, else its agent profile's, else the
-        per-kind default, else claude.model; then any tier escalation."""
+        per-kind default, else the agent's fallback (``claude.model``, or nothing for a CLI agent, which runs its own
+        default); then any tier escalation."""
         try:
             prof = self.agent_profile(task)
         except ValueError:
@@ -555,7 +557,7 @@ class Engine:
         kind = str(task.kind)
         model = (task.model or str(prof.get("model") or "")
                  or str((self.config.get("models.kinds") or {}).get(kind) or "")
-                 or ("" if prof.get("type") == "cli" else str(self.config.get("claude.model") or "")))
+                 or fallback_model(task.agent or default_backend_name(self.config), self.config))
         effort = (task.effort or str(prof.get("effort") or "")
                   or str((self.config.get("models.efforts") or {}).get(kind) or ""))
         if task.tier:
@@ -873,9 +875,8 @@ class Engine:
         return max(0, min(n, self.max_parallel - 1))
 
     def auth_problem(self) -> str | None:
-        if default_backend_name(self.config) != "claude":
-            return None
-        return auth.problem(self.config)
+        """Why the default agent can't start any session (its sign-in isn't set up), or None."""
+        return setup_problem(default_backend_name(self.config), self.config)
 
     def _global_block(self) -> dict[str, Any] | None:
         """Why no task may start at all right now (ignoring free slots), as a scheduling reason."""
@@ -1612,6 +1613,22 @@ class Engine:
         return (f"Shared with {sent} running session(s). Later tasks in {where} get it in their briefing."
                 if deliver != "none" else "Recorded; later tasks in this plan get it in their briefing.")
 
+    def question_limits(self, task: Task) -> list[str]:
+        """What the task's agent can't do when it asks a question, for its inbox item (T41): the capabilities it
+        lacks, in words, so that the user knows why the question has no live window or no answer options."""
+        caps = self.capabilities_for(task)
+        if caps is None:
+            return []
+        agent = task.agent or default_backend_name(self.config)
+        out = []
+        if not caps.live_questions:
+            out.append(f"agent '{agent}' can't wait for an answer while it runs (capability `live_questions` is "
+                       "off): its run ended with this question, and your answer starts its next run")
+        if caps.workgang_tools == "markers":
+            out.append(f"agent '{agent}' asks in plain text through its output (capability `workgang_tools` is "
+                       "`markers`): there are no answer options, so answer in your own words")
+        return out
+
     # ==== live questions =======================================================================
     def live_wait_seconds(self) -> float:
         key = "questions.live_wait_min_unattended" if self.mode == Mode.UNATTENDED else "questions.live_wait_min_attended"
@@ -1781,8 +1798,10 @@ class Engine:
             if item and item.open:
                 self.store.update_inbox_payload(item.id, live=False)
             else:
-                self.store.add_inbox(task_id, InboxType.QUESTION,
-                                     {"questions": bridge.questions, "context": bridge.question_context})
+                payload = {"questions": bridge.questions, "context": bridge.question_context}
+                if limits := self.question_limits(t):
+                    payload["limitations"] = limits
+                self.store.add_inbox(task_id, InboxType.QUESTION, payload)
         elif bridge.review:
             payload = {**bridge.review, "drafts": self._drafts_of(task_id)}
             if payload["drafts"]:

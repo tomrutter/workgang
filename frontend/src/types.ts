@@ -217,6 +217,33 @@ export interface TaskDetail {
   acceptance?: AcceptanceReport | null;
   capabilities?: Capabilities | null;   // the task's agent backend (T42); null when the agent is unknown
   gates?: Gates;                        // full form (T20)
+  security?: SecurityView;              // the profile its sessions run under (T35)
+}
+
+/** A grant in force for a task, as the security view lists it (T31 grants, T35). */
+export interface SecurityGrant {
+  id: number; pattern: string; tool: string; once: boolean; scope: string; scope_ref: string; kind: string;
+  expires_at: number | null; granted_by: string; uses: number;
+}
+
+/** What a task's sessions run under (`profiles.effective`, T35). Environment variable names only, never values.
+ * `sandboxed` is true only while an OS sandbox is actually enforcing. */
+export interface SecurityView {
+  profile: string;
+  available: boolean;
+  supported_by_agent: boolean;
+  agent: string;
+  backend: string;
+  tool_gating: string;
+  sandboxed: boolean;
+  sandbox_note: string;
+  read: { anywhere: boolean; paths: string[]; note: string };
+  write: { paths: string[]; scope: string[]; always: string[]; shell_checked: boolean; note: string };
+  network: { tools: boolean; setting: boolean; note: string };
+  tools: { allow: string[]; unchecked: string[]; off: string[]; checked: boolean };
+  env: { all: boolean; names: string[]; missing: string[]; note: string };
+  grants: SecurityGrant[];
+  always_refused: string[];
 }
 
 /** A gate's verdict (T20). off: does not apply; none: not run yet; skipped: the stage was on but the task landed
