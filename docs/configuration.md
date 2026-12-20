@@ -17,6 +17,9 @@ stall_timeout_min = 15
 session_budget_usd = 0.0   # 0 = no cap
 task_budget_usd = 0.0
 daily_budget_usd = 0.0
+session_max_minutes = 0    # non-dollar budgets, 0 = no cap: wall-clock minutes,
+session_max_turns = 0      # model turns and tokens per session run (also task_max_*
+session_max_tokens = 0     # and daily_max_*), plus daily_max_tasks
 
 [claude]
 auth = "api_key"           # or "subscription", "endpoint", "local"
@@ -35,8 +38,8 @@ extra = ["Bash(cargo test*)", "Bash(dotnet test*)"]
 | `[gate]` | Merge-gate commands, timeouts, fix attempts, the optional `reviewer`, [`[[gate.scoped]]`](write-scopes.md#per-package-gate-checks) per-package checks, and the optional [integration checks](review-and-pull-requests.md#integration-checks-before-main-moves) (`integration_commands`, `integration_batch_max`, `integration_timeout_s`, `integration_on_batch_failure`, `integration_keep_days`, `integration_keep_failed`) |
 | `[plan]` | The optional [plan critique](concepts.md#plan-critique) (`critique`, `critique_agent`, `critique_model`) |
 | `[scope]` | Paths every task may write, and whether overlapping scopes may run together |
-| `[limits]` | Concurrency, watchdogs and USD caps; `reserve_for_unblockers` keeps a slot for short tasks that unblock others (see [Concepts](concepts.md#modes)) |
-| `[caps.attended]`, `[caps.unattended]` | Starting caps per mode; see [Ledger and caps](ledger-and-caps.md) |
+| `[limits]` | Concurrency, watchdogs, USD caps and the [non-dollar budgets](ledger-and-caps.md#non-dollar-budgets) (`session_max_*`, `task_max_*`, `daily_max_*` for `minutes`, `turns` and `tokens`, and `daily_max_tasks`); `reserve_for_unblockers` keeps a slot for short tasks that unblock others (see [Concepts](concepts.md#modes)) |
+| `[caps.attended]`, `[caps.unattended]` | Starting caps per mode: `max_tasks`, `max_usd`, `max_minutes`, `max_turns`, `max_tokens`; see [Ledger and caps](ledger-and-caps.md) |
 | `[claude]` | Authentication, model, path to the `claude` CLI |
 | `[permissions.<kind>]` | `extra` patterns appended to a task kind's allowlist |
 | `[context]` | Briefing budgets and when sessions hand off to fresh ones |

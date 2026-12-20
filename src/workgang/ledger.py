@@ -13,6 +13,10 @@ A file's area is the first match of
 2. ``<root>/<name>`` when the first path segment is one of ``ledger.area_roots``
    (default: packages, apps, libs, services, modules, projects), e.g. ``packages/api``,
 3. the top-level directory, e.g. ``src``, or ``(root)`` for files at the top of the repo.
+
+Budgets (T45): :func:`usage` totals a set of runs in every dimension a cap can limit (``BUDGET_DIMENSIONS``): distinct
+tasks, dollars, wall-clock minutes, model turns and tokens. For dollar caps a finished run whose cost is unknown is
+charged at the dollar allowance it was started with (:func:`charged_usd`), never at $0.
 """
 from __future__ import annotations
 
@@ -24,6 +28,8 @@ from typing import Any
 from . import pricing, scopes
 
 DEFAULT_AREA_ROOTS = ["packages", "apps", "libs", "services", "modules", "projects"]
+# what caps can limit (T45): each mode cap and daily limit has one key per dimension, ``tasks`` only for modes and days
+BUDGET_DIMENSIONS = ("tasks", "usd", "minutes", "turns", "tokens")
 
 
 class Areas:
@@ -191,6 +197,67 @@ def recalculate(store: Any, table: "pricing.PriceTable | None" = None) -> dict[s
             delta += store.reprice_run(r["id"], est, table.version if est is not None else "", now)
             repriced += 1
     return {"price_version": table.version, "runs": repriced, "delta_usd": round(delta, 6)}
+
+
+def run_tokens(r: dict[str, Any]) -> int:
+    """Every token a run's model processed, as recorded (cached reads and writes included); 0 when not reported."""
+    return sum(int(r.get(k) or 0) for k in pricing.TOKEN_FIELDS)
+
+
+def run_minutes(r: dict[str, Any], now: float | None = None) -> float:
+    """A run's wall-clock time in minutes; a run still going counts up to ``now``."""
+    end = r.get("ended_at")
+    end = float(end) if end is not None else (time.time() if now is None else now)
+    return max(0.0, end - float(r.get("started_at") or end)) / 60.0
+
+
+def charged_usd(r: dict[str, Any], fallback: float | None = None) -> float | None:
+    """What a run counts for against dollar caps (T45). A known cost (reported, estimated, local) counts as itself.
+    An unknown one counts as the dollar allowance the run was started with (``budget_usd``): the most it was allowed
+    to spend. A run started with no allowance (no dollar cap applied then) counts as ``fallback``; None means there
+    is nothing to charge it at, and callers treat the cap it falls under as reached."""
+    if r.get("cost_usd") is not None:
+        return float(r["cost_usd"])
+    if r.get("cost_source") == pricing.LOCAL:
+        return 0.0
+    if r.get("budget_usd") is not None:
+        return float(r["budget_usd"])
+    return fallback
+
+
+def usage(runs: list[dict[str, Any]], now: float | None = None, fallback_usd: float | None = None) -> dict[str, Any]:
+    """These runs' use of every budget dimension (T45).
+
+    ``usd`` is the figure dollar caps compare against: known costs plus the charge of each finished run whose cost is
+    unknown (:func:`charged_usd`); ``known_usd`` leaves those out. ``unknown_runs`` counts finished runs with an unknown
+    cost and ``uncharged_runs`` the ones among them with nothing to charge them at. A run still going has no cost yet:
+    its own allowance is enforced while it runs and its cost counts once it ends. ``minutes`` includes runs still
+    going, up to ``now``; ``turns`` and ``tokens`` are what the finished runs recorded."""
+    now = time.time() if now is None else now
+    tasks: set[str] = set()
+    out: dict[str, Any] = {"usd": 0.0, "known_usd": 0.0, "unknown_runs": 0, "unknown_usd": 0.0, "uncharged_runs": 0,
+                           "minutes": 0.0, "turns": 0, "tokens": 0}
+    for r in runs:
+        if r.get("task_id"):
+            tasks.add(r["task_id"])
+        out["minutes"] += run_minutes(r, now)
+        out["turns"] += int(r.get("turns") or 0)
+        out["tokens"] += run_tokens(r)
+        if r.get("cost_usd") is not None:
+            out["known_usd"] += float(r["cost_usd"])
+            continue
+        if r.get("ended_at") is None or r.get("cost_source") == pricing.LOCAL:
+            continue
+        out["unknown_runs"] += 1
+        c = charged_usd(r, fallback_usd)
+        if c is None:
+            out["uncharged_runs"] += 1
+        else:
+            out["unknown_usd"] += c
+    out["tasks"] = len(tasks)
+    out["usd"] = out["known_usd"] + out["unknown_usd"]
+    out["minutes"] = round(out["minutes"], 4)
+    return out
 
 
 def dumps(o: Any) -> str:
