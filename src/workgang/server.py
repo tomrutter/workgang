@@ -8,7 +8,7 @@ import json
 import logging
 import secrets
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from starlette.applications import Starlette
@@ -22,13 +22,14 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from . import auth, evidence, lan, metrics, timeline
-from .config import redact
+from . import auth, lan
 from .engine import Engine
-from .integration import INTEGRATION_ID, VERIFIED
-from .models import InboxType, Mode, Status, normalise_sizing
-from .profiles import effective as effective_security
+from .models import normalise_sizing
 from .pty_bridge import PtySession, takeover_command
+from .service import OPERATIONS, TASK_ACTIONS, Op, Service, ServiceError, op
+from .service import _translate as translate
+# the gate views moved to the service layer (T52); kept importable from here
+from .service import candidate_view, integration_overview, task_gates  # noqa: F401
 from .webauth import COOKIE, WebAuth, clear_cookie_header, cookie_header, is_loopback, qr_svg
 
 log = logging.getLogger("workgang.server")
@@ -149,7 +150,10 @@ class RequestGuard:
         if scope["type"] == "websocket":
             await WebSocket(scope, receive, send).close(code=4403, reason=problem[:120])
             return
-        await JSONResponse({"error": problem}, status_code=403)(scope, receive, send)
+        body: dict[str, Any] = {"error": problem}
+        if str(scope.get("path", "")).startswith("/api/v1/"):
+            body = ServiceError("forbidden_origin", problem).to_dict()
+        await JSONResponse(body, status_code=403)(scope, receive, send)
 
 
 def guard_settings(engine: Engine, host: str = "", port: int = 0) -> dict[str, Any]:
@@ -215,230 +219,6 @@ document.getElementById('f').onsubmit = async (e) => {
 </script></body></html>"""
 
 
-# ---- the four kinds of evidence (T20; design .workgang/reviews/T18.md section 4) ----------------------------------
-# A task is done only after several independent things said yes. The UI shows each one apart rather than one "done":
-#   task        the task gate (rebase, scope, gate.commands, acceptance command checks) on the task's own SHA
-#   integration the integration gate (gate.integration_commands) on a candidate: main + one or more tasks (T19)
-#   review      the independent reviewer agent (gate.reviewer) on the task's diff
-#   human       a person's verdict on the task's human acceptance checks (T13/T16)
-# Each gate's ``state``: off (does not apply), none (not run yet), queued/held/running, passed, failed, skipped
-# (the integration stage was on but the task landed without a candidate: a docs-only change, say).
-_OP_RUNNING = {"QUEUED", "PREPARING", "REBASING", "VALIDATING", "MAIN_MOVED"}
-_OP_PASSED = {"AWAITING_CHECKS", "AWAITING_INTEGRATION", "ROLLBACK_POINT_CREATED", "LANDING", "LANDED", "PUSHING",
-              "PR_OPENING", "AWAITING_PR", "SYNCING_MAIN", "COMPLETED"}
-_OP_OPEN_INTEGRATION = {"QUEUED", "BUILDING", "VALIDATING", "MAIN_MOVED", "ROLLBACK_POINT_CREATED", "LANDING",
-                        "LANDED"}
-_CANDIDATE_FILES_MAX = 50
-
-
-def _integration_log_dir(engine: Engine, op_id: str) -> Path:
-    """``.workgang/evidence/integration/M<n>/`` (without creating it, unlike ``Integrator.log_dir``)."""
-    return engine.fdir / evidence.EVIDENCE_DIR / "integration" / op_id
-
-
-def _gate_failed_stage(engine: Engine, op: dict[str, Any]) -> str:
-    for ev in reversed(engine.store.merge_op_events(op["id"])):
-        if ev["type"] == "gate_failed":
-            return str(ev["data"].get("stage") or "")
-    return ""
-
-
-def _latest_task_op(ops: list[dict[str, Any]]) -> dict[str, Any] | None:
-    mine = [o for o in ops if o["kind"] not in ("rollback", "integration")]
-    return mine[-1] if mine else None
-
-
-def candidate_view(engine: Engine, op: dict[str, Any], *, full: bool = True) -> dict[str, Any]:
-    """One integration candidate (an integration merge op): its tasks, SHAs, kept branch and logs, and the command
-    that opens it in a scratch worktree. ``full`` adds what needs git or the file system."""
-    rel = f".workgang/{evidence.EVIDENCE_DIR}/integration/{op['id']}"
-    branch = op["candidate_branch"] or engine.git.integration_branch(op["id"])
-    view: dict[str, Any] = {
-        "id": op["id"], "state": op["state"], "error_class": op["error_class"] or "",
-        "created_at": op["created_at"], "finished_at": op["finished_at"],
-        "main": op["expected_old"] or op["base_sha"] or "", "candidate_sha": op["candidate_sha"] or "",
-        "branch": branch, "log_dir": rel,
-        "tasks": [{"task_id": r["task_id"], "position": r["position"], "status": r["status"],
-                   "validated_sha": r["validated_sha"], "tip_sha": r["tip_sha"]}
-                  for r in engine.store.op_tasks(op["id"])],
-    }
-    if not full:
-        return view
-    folder = _integration_log_dir(engine, op["id"])
-    files = sorted(p.name for p in folder.iterdir() if p.is_file()) if folder.is_dir() else []
-    failing: list[dict[str, Any]] = []
-    if "candidate.json" in files:
-        try:
-            failing = json.loads((folder / "candidate.json").read_text(encoding="utf-8")).get("failing") or []
-        except (OSError, ValueError):
-            failing = []
-    exists = bool(op["candidate_branch"]) and engine.git.ref_exists(f"refs/heads/{branch}")
-    view.update({
-        "branch_exists": exists, "files": files[:_CANDIDATE_FILES_MAX], "candidate_json": "candidate.json" in files,
-        "failing": failing, "error": (op["error"] or "")[-4000:],
-        "inspect": f"git worktree add --detach ../{op['id'].lower()}-inspect {branch}" if exists else "",
-    })
-    return view
-
-
-def _task_gate(engine: Engine, op: dict[str, Any] | None, link: dict[str, Any] | None, full: bool) -> dict[str, Any]:
-    if op is None:
-        return {"state": "none"}
-    st = op["state"]
-    view: dict[str, Any] = {"state": "none", "op_id": op["id"], "sha": op["validated_sha"] or "", "stage": "",
-                            "landed_sha": "", "evidence_applies": None}
-    reached_queue = int(op.get("integration_seq") or 0) > 0
-    if st in _OP_RUNNING:
-        view["state"] = "running"
-    elif st in _OP_PASSED:
-        view["state"] = "passed" if op["validated_sha"] else "none"
-    elif st == "ABORTED":
-        view["state"] = "passed" if reached_queue else "none"
-    else:   # FAILED_*: the task gate failed, unless the failure came from the integration stage after it passed
-        stage = _gate_failed_stage(engine, op)
-        if reached_queue or stage == "integration":
-            view["state"] = "passed"
-        else:
-            view.update(state="failed", stage=stage or str(op["error_class"] or "").lower())
-            if full:
-                view["error"] = (op["error"] or "")[-4000:]
-    if link is not None and link["status"] == "landed":   # landed inside a candidate, maybe as a cherry-pick
-        view["landed_sha"] = link["tip_sha"]
-        view["evidence_applies"] = bool(link["patch_id"]) and link["patch_id"] == link["task_patch_id"]
-    elif op["landed_sha"] or op["pr_merge_sha"]:
-        view["landed_sha"] = op["landed_sha"] or op["pr_merge_sha"]
-        view["evidence_applies"] = True if op["landed_sha"] == op["validated_sha"] else None
-    return view
-
-
-def _integration_gate(engine: Engine, task_id: str, op: dict[str, Any] | None, links: list[dict[str, Any]],
-                      full: bool) -> dict[str, Any]:
-    store = engine.store
-    enabled = engine.integrator.enabled()
-    int_ops = {lk["op_id"]: store.merge_op(lk["op_id"]) for lk in links}
-    failed = [o for o in dict.fromkeys(lk["op_id"] for lk in links)
-              if (x := int_ops.get(o)) is not None and x["finished_at"] and x["state"] != "COMPLETED"
-              and x["kind"] == "integration"]
-    view: dict[str, Any] = {"state": "none" if enabled else "off", "enabled": enabled, "op_id": "",
-                            "candidate_sha": "", "position": 0, "failed_candidates": failed}
-    if op is None:
-        return view
-    link = next((lk for lk in reversed(links) if lk["task_op_id"] == op["id"]), None)
-    iop = int_ops.get(link["op_id"]) if link else None
-    inline = [r for r in store.evidence(task_id) if r.get("stage") == "integration" and r["op_id"] == op["id"]]
-    st = op["state"]
-    if st == "AWAITING_INTEGRATION":
-        if iop is not None and not iop["finished_at"] and link is not None and link["status"] in ("included", "landed"):
-            view.update(state="running", op_id=iop["id"], candidate_sha=iop["candidate_sha"] or "",
-                        step=iop["state"])
-        elif op["held"]:
-            view.update(state="held")
-        else:
-            view.update(state="queued", position=engine.integrator.position(task_id),
-                        paused=engine.integrator.paused())
-    elif link is not None and link["status"] == "landed" and iop is not None:
-        view.update(state="passed", op_id=iop["id"], candidate_sha=iop["candidate_sha"] or "",
-                    batch_size=len(store.op_tasks(iop["id"])))
-    elif inline:   # pull request mode: the checks ran on main + the task before the push (T18 decision 5)
-        bad = [r for r in inline if r["status"] != evidence.PASSED]
-        view.update(state="failed" if bad else "passed", op_id=op["id"], candidate_sha=inline[-1]["sha"])
-    elif st.startswith("FAILED") and (link is not None and link["status"] == "failed"
-                                      or _gate_failed_stage(engine, op) == "integration"):
-        view.update(state="failed", op_id=link["op_id"] if link else op["id"],
-                    candidate_sha=(iop or {}).get("candidate_sha") or "")
-    elif st in _OP_PASSED and st != "AWAITING_CHECKS" and int(op.get("integration_seq") or 0) == 0 and enabled:
-        view["state"] = "skipped"
-    if full:
-        chosen = view["op_id"]
-        view["checks"] = [{"evidence_id": r["id"], "check_id": r["check_id"], "command": r["command"],
-                           "status": r["status"], "sha": r["sha"], "exit_code": r["exit_code"],
-                           "log_path": r["log_path"], "finished_at": r["finished_at"]}
-                          for r in store.evidence(task_id) if r.get("stage") == "integration" and chosen
-                          and r["op_id"] == chosen]
-        view["failed_candidates"] = [candidate_view(engine, int_ops[o]) for o in failed if int_ops.get(o)]
-    return view
-
-
-def _review_gate(engine: Engine, t: Any, full: bool, events: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    if not engine.reviewer_applies(t):
-        return {"state": "off"}
-    view: dict[str, Any] = {"state": "none"}
-    runs = [r for r in engine.store.runs(limit=50, task_id=t.id) if r.get("kind") == "reviewer"]
-    if runs:   # newest first
-        res = str(runs[0].get("result") or "")
-        view["state"] = {"running": "running", "review_approve": "passed",
-                         "review_changes": "failed"}.get(res, "failed" if res else "none")
-        view["at"] = runs[0].get("ended_at") or runs[0].get("started_at")
-        if res not in ("running", "review_approve", "review_changes"):
-            view["note"] = f"the reviewer session ended without a verdict ({res})"
-    if full:
-        done = [e for e in (events if events is not None else engine.store.events(t.id))
-                if e["type"] == "reviewer" and e["data"].get("state") == "done"]
-        if done:
-            view["comments"] = str(done[-1]["data"].get("comments") or "")[-4000:]
-    return view
-
-
-def _human_gate(report: dict[str, Any] | None) -> dict[str, Any]:
-    human = [c for c in (report or {}).get("checks", []) if c["kind"] == "human"]
-    if not human:
-        return {"state": "off"}
-    req = [c for c in human if c["required"]] or human
-    if any(c["outcome"] == "failed" for c in req):
-        state = "failed"
-    elif all(c["outcome"] in (evidence.PASSED, evidence.WAIVED) for c in req):
-        state = "passed"
-    else:
-        state = "pending"
-    return {"state": state, "total": len(human), "ok": sum(c["outcome"] in (evidence.PASSED, evidence.WAIVED)
-                                                           for c in human),
-            "waived": sum(c["outcome"] == evidence.WAIVED for c in human),
-            "awaiting_human": sum(c["state"] == "awaiting_human" for c in human),
-            "checks": [{"id": c["id"], "state": c["state"], "required": c["required"]} for c in human]}
-
-
-def task_gates(engine: Engine, t: Any, *, full: bool = False, report: dict[str, Any] | None = None,
-               ops: list[dict[str, Any]] | None = None, events: list[dict[str, Any]] | None = None
-               ) -> dict[str, Any]:
-    """The four kinds of evidence for task ``t`` (see above). ``full`` (the task page) adds error text, the
-    integration checks behind the verdict and each failed candidate with its branch and logs."""
-    ops = engine.store.merge_ops(t.id) if ops is None else ops
-    op = _latest_task_op(ops)
-    links = engine.store.task_op_links(t.id)
-    link = next((lk for lk in reversed(links) if op is not None and lk["task_op_id"] == op["id"]), None)
-    if report is None and any(c.get("kind") == "human" for c in (t.acceptance or [])):
-        report = evidence.task_report(engine, t)
-    return {"task": _task_gate(engine, op, link, full),
-            "integration": _integration_gate(engine, t.id, op, links, full),
-            "review": _review_gate(engine, t, full, events),
-            "human": _human_gate(report)}
-
-
-def integration_overview(engine: Engine) -> dict[str, Any]:
-    """The integration stage at a glance: settings, the queue, the open candidate and the failed candidates kept
-    for inspection (newest first)."""
-    integ = engine.integrator
-    ops = [o for o in engine.store.merge_ops(INTEGRATION_ID) if o["kind"] == "integration"]
-    open_op = next((o for o in ops if not o["finished_at"]), None)
-    failed = sorted((o for o in ops if o["finished_at"] and o["state"] != "COMPLETED"),
-                    key=lambda o: o["created_at"] or 0, reverse=True)
-    cfg = engine.config
-    days, keep = cfg.get("gate.integration_keep_days"), cfg.get("gate.integration_keep_failed")
-    return {
-        "enabled": integ.enabled(), "commands": integ.commands(), "batch_max": integ.batch_max(),
-        "on_batch_failure": str(cfg.get("gate.integration_on_batch_failure") or "split"),
-        "keep_days": 14 if days is None else days, "keep_failed": 10 if keep is None else keep,
-        "paused": integ.paused(), "verified_sha": str(engine.store.get_setting(VERIFIED) or ""),
-        "queue": [{"task_id": q["task_id"], "position": i, "validated_sha": q["validated_sha"] or "",
-                   "single_only": bool(q["single_only"])} for i, q in enumerate(integ.queue(), 1)],
-        "held": [q["task_id"] for q in engine.store.merge_ops(open_only=True)
-                 if q["state"] == "AWAITING_INTEGRATION" and q["held"]],
-        "open": candidate_view(engine, open_op, full=False) if open_op else None,
-        "failed": [candidate_view(engine, o) for o in failed],
-        "landed": len([o for o in ops if o["state"] == "COMPLETED"]),
-    }
-
-
 def create_app(engine: Engine, token: str = "", start_engine: bool = True, host: str = "",
                port: int = 0, control_key: str = "", webauth: WebAuth | None = None) -> Starlette:
     """``token`` guards every API call. ``control_key`` (T34; ``workgang serve`` makes a fresh one each run and
@@ -480,6 +260,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
 
     wa.on_new_device = on_new_device
     OPEN_PATHS = {"/api/pair"}
+    UI_PATHS = ("/api/pair", "/api/session", "/api/devices", "/api/docs")    # not aliases of /api/v1
 
     def client_address(conn: Request | WebSocket) -> str:
         return conn.client.host if conn.client else ""
@@ -504,14 +285,22 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
                 supplied = request.headers.get("x-workgang-token") or request.query_params.get("token") \
                     or request.cookies.get("workgang_token")
                 if request.state.session is None and not token_ok(supplied or ""):
-                    return JSONResponse({"error": "unauthorised"}, status_code=401)
+                    return refuse(request, "unauthorised")
             elif control_key and request.url.path.startswith("/api") and request.method not in SAFE_METHODS \
                     and request.state.session is None and request.url.path not in OPEN_PATHS:
                 supplied = request.headers.get("x-workgang-token") or request.query_params.get("token") or ""
                 if not supplied or not secrets.compare_digest(supplied, control_key):
-                    return JSONResponse({"error": "this request needs the control key in the URL `workgang serve` "
-                                                  "printed: open that URL (the page then sends it)"}, status_code=401)
-            return await call_next(request)
+                    return refuse(request, "this request needs the control key in the URL `workgang serve` printed: "
+                                           "open that URL (the page then sends it)")
+            response = await call_next(request)
+            if request.url.path.startswith("/api/") and not request.url.path.startswith(("/api/v1/", *UI_PATHS)):
+                response.headers["deprecation"] = "true"     # a legacy alias of /api/v1 (T51 section 6)
+            return response
+
+    def refuse(request: Request, message: str) -> JSONResponse:
+        if request.url.path.startswith("/api/v1/"):
+            return JSONResponse(ServiceError("unauthorised", message).to_dict(), status_code=401)
+        return JSONResponse({"error": message}, status_code=401)
 
     def ws_session(ws: WebSocket, changes: bool = False) -> tuple[bool, Any]:
         sess = session_of(ws)
@@ -657,427 +446,226 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
                                             **({"item": item} if item is not None else {})},
                           task_id=task_id or None, actor="user")
 
-    def desktop_only(r: Request, what: str) -> Response | None:
+    # ---- the service layer (T52): every route below only gathers arguments and calls it ----------------------------
+    svc = Service(engine, token_set=bool(token))
+
+    def legacy_err(e: ServiceError) -> JSONResponse:
+        """The legacy ``/api/...`` error shape: ``{"error": "<message>"}`` (decision T51 3a)."""
+        return JSONResponse({"error": e.message}, status_code=e.status)
+
+    def v1_err(e: ServiceError) -> JSONResponse:
+        if e.code == "internal":
+            log.error("internal error: %s", e.message)
+        return JSONResponse(e.to_dict(), status_code=e.status)
+
+    def check_desktop(r: Request, what: str) -> None:
         """Refuse ``what`` for a paired device. The desktop, its browsers and scripts holding the token keep it."""
-        if device(r) is None:
-            return None
-        return _err(PermissionError(f"{what} is only available on the computer running Workgang."), 403)
+        if device(r) is not None:
+            raise ServiceError("desktop_only", f"{what} is only available on the computer running Workgang.")
 
-    # ---- state ------------------------------------------------------------------------------
-    # ---- agent capabilities (T42: the UI shows unavailable features rather than silently degrading) -----------
-    def caps_view(caps: Any) -> dict[str, Any] | None:
-        """A backend's capabilities for the UI: every field, plus the features it lacks and why that matters."""
-        from .doctor import capability_gaps
-        return None if caps is None else {**caps.as_dict(), "unavailable": capability_gaps(caps)}
-
-    def agent_caps(agent: Any) -> Any:
-        """``engine.capabilities_for`` that never breaks a page: a profile that can't be built counts as unknown."""
-        try:
-            return engine.capabilities_for(agent)
-        except (ValueError, TypeError, KeyError):
-            return None
-
-    def agents_payload() -> dict[str, Any]:
-        """Configured agents (the default backend, each ``[agents.<name>]`` profile, the reviewer) with their
-        capabilities, as the engine resolves them."""
-        from .runner import default_backend_name
-        from .runner.capabilities import FIELDS
-        default = default_backend_name(engine.config)
-        profiles = [n for n, p in (engine.config.get("agents") or {}).items() if isinstance(p, dict)]
-        rows: list[dict[str, Any]] = []
-        if default not in profiles:
-            rows.append({"name": default, "key": "", "profile": False, "default": True,
-                         "capabilities": caps_view(agent_caps(""))})
-        for n in profiles:
-            caps = agent_caps(n)
-            rows.append({"name": n, "key": n, "profile": True, "default": n == default,
-                         "capabilities": caps_view(caps), "error": "" if caps else f"agent '{n}' can't be built"})
-        reviewer: dict[str, Any] = {"name": str(engine.config.get("gate.reviewer_agent") or "").strip() or default,
-                                    "on": bool(engine.config.get("gate.reviewer")), "error": ""}
-        try:
-            engine.reviewer_backend()
-        except (ValueError, TypeError, KeyError) as e:
-            reviewer["error"] = str(e)
-        return {"default": default, "reviewer": reviewer, "agents": rows,
-                "fields": {k: {"meaning": m.replace("**", ""), "effect": e} for k, (m, e) in FIELDS.items()}}
-
-    def snapshot() -> dict[str, Any]:
-        snap = evidence.add_summaries(engine, engine.snapshot())
-        # capabilities of each agent a task names ("" = the default backend), for take-over links outside the task page
-        keys = {""} | {str(t.get("agent") or "") for t in snap.get("tasks", [])}
-        snap["agent_capabilities"] = {k: caps_view(agent_caps(k)) for k in sorted(keys)}
-        # the four kinds of evidence (T20), for tasks that reached a gate or have a reviewer or human checks
-        by_task: dict[str, list[dict[str, Any]]] = {}
-        for op in engine.store.merge_ops():
-            by_task.setdefault(op["task_id"], []).append(op)
-        for d in snap.get("tasks", []):
-            t = engine.store.task(d["id"])
-            if t is None:
-                continue
-            ops = by_task.get(t.id, [])
-            if not (ops or engine.reviewer_applies(t) or any(c.get("kind") == "human" for c in t.acceptance or [])):
-                continue
+    async def request_args(r: Request, o: Op, rename: dict[str, str] | None = None) -> dict[str, Any]:
+        """Path parameters, the query string (less ``token``) and a JSON body, as one argument dict."""
+        raw = {(rename or {}).get(k, k): v for k, v in {**r.query_params, **r.path_params}.items() if k != "token"}
+        args = o.coerce({k: str(v) for k, v in raw.items()})
+        if r.method not in SAFE_METHODS and await r.body():
             try:
-                d["gates"] = task_gates(engine, t, ops=ops)
-            except Exception:  # noqa: BLE001 - one odd task must not break the board
-                log.exception("gates for %s", t.id)
-        snap["integration"] = {"enabled": engine.integrator.enabled(),
-                               "failed": sum(1 for o in by_task.get(INTEGRATION_ID, [])
-                                             if o["kind"] == "integration" and o["finished_at"]
-                                             and o["state"] != "COMPLETED"),
-                               "queued": len(engine.integrator.queue()) if engine.integrator.enabled() else 0,
-                               "paused": engine.integrator.paused() if engine.integrator.enabled() else False}
-        return snap
+                body = await r.json()
+            except ValueError:
+                raise ServiceError("bad_request", "the request body is not valid JSON") from None
+            if not isinstance(body, dict):
+                raise ServiceError("bad_request", "the request body must be a JSON object")
+            args = {**body, **args}
+        return args
 
-    async def agents(_r: Request) -> Response:
-        return _json(agents_payload())
+    # what HTTP adds to some operations: the device that answered (T108) and what stays on the desktop
+    def hook_action(r: Request, args: dict[str, Any], action: str) -> None:
+        stamp(r, {}, f"task {action}", task_id=str(args.get("task_id") or ""))
+
+    def hook_respond(r: Request, args: dict[str, Any]) -> None:
+        iid = int(args.get("item_id") or 0)
+        b = args.get("response")
+        item = engine.store.inbox_item(iid)
+        if item is None or not isinstance(b, dict):
+            return
+        if str(item.type) == "permission" and b.get("decision") == "always" and b.get("scope") != "task":
+            check_desktop(r, "A grant beyond this task")
+        stamp(r, b, f"answered {item.type} #{iid}", task_id=item.task_id, item=iid)
+
+    def hook_by(r: Request, args: dict[str, Any], what: str) -> None:
+        b = {"by": args.get("by", "")}
+        stamp(r, b, what, task_id=str(args.get("task_id") or ""))
+        if device(r) is not None:
+            args["by"] = b["by"]
+
+    HOOKS: dict[str, Callable[[Request, dict[str, Any]], None]] = {
+        "tasks.action": lambda r, a: hook_action(r, a, str(a.get("action", ""))),
+        **{f"tasks.{x}": (lambda x: lambda r, a: hook_action(r, a, x))(x) for x in TASK_ACTIONS},
+        "inbox.respond": hook_respond,
+        "project.set_mode": lambda r, a: stamp(r, {}, f"mode {a.get('mode', '')}"),
+        "project.pause": lambda r, a: stamp(r, {}, "mode paused"),
+        "project.resume": lambda r, a: stamp(r, {}, f"mode {a.get('mode') or 'attended'}"),
+        "checks.waive": lambda r, a: hook_by(r, a, f"waived check {a.get('check_id', '')}"),
+        "grants.revoke": lambda r, a: hook_by(r, a, f"revoked grant {a.get('grant_id', '')}"),
+        "tasks.review": lambda r, a: stamp(r, {}, f"review {a.get('verdict', '')}", task_id=str(a.get("task_id"))),
+    }
+
+    def v1_route(o: Op) -> Route:
+        async def handler(r: Request) -> Response:
+            try:
+                args = await request_args(r, o)
+                if o.desktop:
+                    check_desktop(r, o.desktop)
+                if hook := HOOKS.get(o.name):
+                    hook(r, args)
+                res = await svc.call(o.name, args)
+            except ServiceError as e:
+                return v1_err(e)
+            return _json(res, o.status)
+        return Route(f"/api/v1{o.path}", handler, methods=[o.method], name=o.name)
+
+    def legacy(name: str, *, unwrap: str = "", rename: dict[str, str] | None = None,
+               prepare: Callable[[Request, dict[str, Any]], None] | None = None) -> Callable[[Request], Any]:
+        """A legacy ``/api/...`` route as an alias of operation ``name``: unknown fields are ignored, as they always
+        were, errors keep the string shape, and ``unwrap`` returns a list where v1 returns ``{"items": [...]}``."""
+        o = op(name)
+
+        async def handler(r: Request) -> Response:
+            try:
+                args = await request_args(r, o, rename)
+                if prepare:
+                    prepare(r, args)
+                if o.desktop:
+                    check_desktop(r, o.desktop)
+                if (hook := HOOKS.get(o.name)) and name != "inbox.respond":
+                    hook(r, args)
+                res = await svc.call(name, args, strict=False)
+            except ServiceError as e:
+                return legacy_err(e)
+            return _json(res[unwrap] if unwrap else res, o.status)
+        return handler
+
+    async def service_call(fn: Callable[[], Any]) -> Any:
+        with translate():
+            return await fn()
 
     async def state(_r: Request) -> Response:
-        return _json(snapshot())
-
-    async def activity(_r: Request) -> Response:
-        return _json(engine.store.recent_events(100))
+        return _json(svc.snapshot())
 
     async def task_detail(r: Request) -> Response:
         try:
-            d = engine.task_detail(r.path_params["id"])
-        except KeyError as e:
-            return _err(e, 404)
-        t = engine.store.task(r.path_params["id"])
-        d["acceptance"] = evidence.task_report(engine, t) if t is not None else None
-        d["capabilities"] = caps_view(agent_caps(t)) if t is not None else None
-        if t is not None:
-            d["gates"] = task_gates(engine, t, full=True, report=d["acceptance"], events=d["events"])
-            d["security"] = effective_security(engine, t)    # T35: env var names only, never values
-        return _json(d)
+            return _json(await service_call(lambda: svc.task_detail(r.path_params["id"])))
+        except ServiceError as e:
+            return legacy_err(e)
 
-    async def integration(_r: Request) -> Response:
-        return _json(integration_overview(engine))
+    async def text_of(fn: Callable[[], Any]) -> Response:
+        try:
+            return PlainTextResponse(await service_call(fn))
+        except ServiceError as e:
+            return legacy_err(e)
 
     async def integration_file(r: Request) -> Response:
-        """A file kept with an integration candidate: a check's log or ``candidate.json``."""
-        op_id, name = r.path_params["op"], r.path_params["name"]
-        op = engine.store.merge_op(op_id)
-        folder = _integration_log_dir(engine, op_id).resolve() if op and op["kind"] == "integration" else None
-        path = (folder / name).resolve() if folder else None
-        if path is None or path.parent != folder or not path.is_file():
-            return _err(KeyError(f"no file {name} for candidate {op_id}"), 404)
-        return PlainTextResponse(path.read_text(encoding="utf-8", errors="replace"))
+        return await text_of(lambda: svc.integration_file(r.path_params["op"], r.path_params["name"]))
 
     async def evidence_log(r: Request) -> Response:
-        """The full log of one evidence row (T15 keeps it in the gitignored ``.workgang/evidence/``)."""
-        tid = r.path_params["id"]
-        row = next((x for x in engine.store.evidence(tid) if x["id"] == r.path_params["eid"]), None)
-        if row is None:
-            return _err(KeyError(f"no evidence {r.path_params['eid']} for {tid}"), 404)
-        root = (engine.repo / ".workgang" / evidence.EVIDENCE_DIR).resolve()
-        path = (engine.repo / row["log_path"]).resolve() if row["log_path"] else None
-        if path is None or not path.is_relative_to(root) or not path.is_file():
-            # no log file (a person's verdict, or a log that could not be written): the inline tail is all there is
-            return PlainTextResponse(row["output"] or "")
-        return PlainTextResponse(path.read_text(encoding="utf-8", errors="replace"))
+        return await text_of(lambda: svc.evidence_log(r.path_params["id"], int(r.path_params["eid"])))
 
-    async def task_events(r: Request) -> Response:
-        after = int(r.query_params.get("after", 0))
-        return _json(engine.store.events(r.path_params["id"], after=after))
+    async def task_diff(r: Request) -> Response:
+        async def diff() -> str:
+            return (await svc.tasks_diff(r.path_params["id"]))["diff"]
+        return await text_of(diff)
+
+    async def review_doc(r: Request) -> Response:
+        async def doc() -> str:
+            return (await svc.tasks_review_doc(r.path_params["id"], r.query_params.get("path", "")))["text"]
+        return await text_of(doc)
 
     async def task_timeline(r: Request) -> Response:
         """The task's timeline from the event log; ``?export=1`` gives the redacted JSON export instead
         (``include_prompts=1`` keeps prompt bodies, secrets still redacted), ``?all=1`` adds the transcript."""
         tid = r.path_params["id"]
-        if engine.store.task(tid) is None:
-            return _err(KeyError(tid), 404)
         q = r.query_params
         flag = lambda name: q.get(name, "") in ("1", "true", "yes")   # noqa: E731
-        if flag("export"):
-            current = getattr(engine.store.redactor, "redactor", None)
-            doc = await asyncio.to_thread(timeline.export, engine.store, tid, prompts=flag("include_prompts"),
-                                          redactor=current() if current else None)
-            return JSONResponse(doc, headers={"content-disposition": f'attachment; filename="{tid}-events.json"'})
-        records = await asyncio.to_thread(timeline.timeline, engine.store, tid, transcript=flag("all"),
-                                          after=int(q.get("after", 0) or 0))
-        return _json({"task_id": tid, "events": records})
-
-    async def task_diff(r: Request) -> Response:
-        tid = r.path_params["id"]
-        text = await asyncio.to_thread(engine.git.diff, tid)
-        return PlainTextResponse(text)
-
-    async def review_doc(r: Request) -> Response:
         try:
-            return PlainTextResponse(engine.read_review(r.path_params["id"], r.query_params["path"]))
-        except (FileNotFoundError, KeyError) as e:
-            return _err(e, 404)
-
-    # ---- creation & edits -------------------------------------------------------------------
-    async def create_goal(r: Request) -> Response:
-        b = await r.json()
-        try:
-            g = engine.create_goal(b["title"], b.get("body", ""), auto_plan=b.get("auto_plan", True))
-        except (KeyError, ValueError) as e:
-            return _err(e)
-        return _json(g.to_dict(), 201)
-
-    async def create_plan(r: Request) -> Response:
-        b = await r.json()
-        try:
-            p = engine.create_plan(b["goal_id"], b["title"], b.get("body", ""), b.get("with_planner", True),
-                                   scope=b.get("scope"))
-        except (KeyError, ValueError) as e:
-            return _err(e)
-        return _json(p.to_dict(), 201)
-
-    async def create_task(r: Request) -> Response:
-        b = await r.json()
-        try:
-            t = engine.create_task(b["plan_id"], b["title"], b.get("kind", "build"), b.get("body", ""),
-                                   b.get("depends_on", []), float(b.get("estimate", 1.0)), int(b.get("priority", 0)),
-                                   scope=b.get("scope"), model=str(b.get("model") or ""),
-                                   effort=str(b.get("effort") or ""), agent=str(b.get("agent") or ""),
-                                   acceptance=b.get("acceptance"), sizing=normalise_sizing(b))
-        except (KeyError, ValueError) as e:
-            return _err(e)
-        return _json(t.to_dict(), 201)
-
-    async def edit_plan(r: Request) -> Response:
-        b = await r.json()
-        try:
-            p = engine.edit_plan(r.path_params["id"], **b)
-        except (KeyError, ValueError) as e:
-            return _err(e)
-        return _json(p.to_dict())
-
-    async def edit_task(r: Request) -> Response:
-        b = await r.json()
-        try:
-            t = engine.edit_task(r.path_params["id"], **b)
-        except (KeyError, ValueError) as e:
-            return _err(e)
-        return _json(t.to_dict())
-
-    async def task_action(r: Request) -> Response:
-        b = await r.json()
-        stamp(r, b, f"task {b.get('action', '')}", task_id=r.path_params["id"])
-        try:
-            t = await engine.task_action(r.path_params["id"], b["action"], b.get("text", ""))
-        except (KeyError, ValueError) as e:
-            return _err(e)
-        return _json(t.to_dict())
-
-    async def waive_check(r: Request) -> Response:
-        """A person waives one acceptance check (T16): ``{"reason": "...", "by": "..."}``; the reason is mandatory."""
-        b = await r.json()
-        stamp(r, b, f"waived check {r.path_params['check']}", task_id=r.path_params["id"])
-        try:
-            row = await engine.waive_check(r.path_params["id"], r.path_params["check"], str(b.get("reason", "")),
-                                           by=b.get("by", ""))
-        except KeyError as e:
-            return _err(e, 404)
-        except ValueError as e:
-            return _err(e)
-        t = engine.store.task(r.path_params["id"])
-        return _json({"ok": True, "waiver": row, "acceptance": engine.acceptance_status(r.path_params["id"]),
-                      "report": evidence.task_report(engine, t) if t is not None else None})
+            if flag("export"):
+                doc = await service_call(lambda: svc.tasks_timeline_export(tid, include_prompts=flag("include_prompts")))
+                return JSONResponse(doc, headers={"content-disposition": f'attachment; filename="{tid}-events.json"'})
+            return _json(await service_call(lambda: svc.tasks_timeline(tid, after=int(q.get("after", 0) or 0),
+                                                                       all=flag("all"))))
+        except ServiceError as e:
+            return legacy_err(e)
 
     async def send_message(r: Request) -> Response:
-        b = await r.json()
         try:
-            how = engine.send_message(r.path_params["id"], str(b.get("text", "")))
-        except (KeyError, ValueError) as e:
-            return _err(e)
-        return _json({"delivery": how})
-
-    async def broadcast(r: Request) -> Response:
-        b = await r.json()
-        try:
-            sent = engine.broadcast(str(b.get("text", "")), b.get("task_ids") or None)
-        except (KeyError, ValueError) as e:
-            return _err(e)
-        return _json({"sent": sent})
-
-    async def notes(r: Request) -> Response:
-        return _json(engine.store.notes(task_id=r.query_params.get("task"), plan_id=r.query_params.get("plan"),
-                                        limit=int(r.query_params.get("limit", 300))))
-
-    async def doctor(_r: Request) -> Response:
-        from .doctor import run_checks
-        checks = await asyncio.to_thread(run_checks, engine.repo, engine.config)
-        return _json([c.to_dict() for c in checks])
-
-    async def poll_prs(_r: Request) -> Response:
-        await engine.poll_prs(force=True)
-        return _json({"ok": True})
-
-    async def add_comment(r: Request) -> Response:
-        b = await r.json()
-        return _json(engine.store.add_comment(r.path_params["id"], b.get("body", ""), b.get("quote", "")), 201)
-
-    # ---- inbox ------------------------------------------------------------------------------
-    def inbox_rows(items: list[Any]) -> list[dict[str, Any]]:
-        tasks = {t.id: t for t in engine.store.tasks()}
-        triage = engine.inbox_triage()
-        groups = engine.store.inbox_link_groups()
-        out = []
-        for i in items:
-            d = i.to_dict()
-            t = tasks.get(i.task_id)
-            d["task"] = {"id": t.id, "title": t.title, "kind": str(t.kind), "status": str(t.status)} if t else None
-            d["triage"] = triage.get(i.id)
-            g = groups.get(i.id, 0)
-            d["link_group"] = g
-            d["links"] = sorted(x for x, xg in groups.items() if g and xg == g and x != i.id)
-            if i.open and i.type == InboxType.REVIEW and i.payload.get("drafts"):
-                # T23: the proposed tasks as they stand, so a person can accept, edit or reject each one
-                d["draft_tasks"] = [{k: getattr(dt, k) if k not in ("kind", "status") else str(getattr(dt, k))
-                                     for k in ("id", "title", "kind", "status", "body", "depends_on", "estimate",
-                                               "scope")}
-                                    for dt in (tasks.get(x) for x in i.payload["drafts"])
-                                    if dt is not None and dt.status == Status.DRAFT]
-            out.append(d)
-        return out
-
-    async def inbox(r: Request) -> Response:
-        open_only = r.query_params.get("all") is None
-        return _json(inbox_rows(engine.store.inbox(open_only=open_only)))
-
-    async def inbox_item(r: Request) -> Response:
-        """One item, open or answered: what a phone opens from a notification (`#/inbox/<id>`, T105)."""
-        iid = int(r.path_params["id"])
-        item = engine.store.inbox_item(iid)
-        if item is None:
-            return _err(KeyError(f"no inbox item {iid}"), 404)
-        return _json(inbox_rows([item])[0])
-
-    async def link_inbox(r: Request) -> Response:
-        b = await r.json()
-        try:
-            group = engine.link_inbox([int(x) for x in b.get("items") or []])
-        except (KeyError, ValueError, TypeError) as e:
-            return _err(e)
-        return _json({"ok": True, "items": group})
-
-    async def unlink_inbox(r: Request) -> Response:
-        try:
-            rest = engine.unlink_inbox(int(r.path_params["id"]))
-        except KeyError as e:
-            return _err(e, 404)
-        return _json({"ok": True, "items": rest})
+            b = await request_args(r, op("tasks.message"), {"id": "task_id"})
+            return _json(await service_call(lambda: svc.tasks_message(r.path_params["id"], str(b.get("text", "")))))
+        except ServiceError as e:
+            return legacy_err(e)
 
     async def respond(r: Request) -> Response:
-        b = await r.json()
-        # "apply_to" (linked items the user selected and confirmed) and "standing" (text for
-        # context/standing.md) ride along with the answer; the rest of the body is the response.
-        apply_to = b.pop("apply_to", None) or []
-        standing = str(b.pop("standing", "") or "")
-        iid = int(r.path_params["id"])
-        item = engine.store.inbox_item(iid)
-        if item is not None and str(item.type) == "permission" and b.get("decision") == "always" \
-                and b.get("scope") != "task" and (refused := desktop_only(r, "A grant beyond this task")):
-            return refused
-        if item is not None:
-            stamp(r, b, f"answered {item.type} #{iid}", task_id=item.task_id, item=iid)
+        """The legacy body is the response itself, with ``apply_to`` (linked items the user selected and confirmed)
+        and ``standing`` (text for context/standing.md) riding along."""
         try:
-            out = await engine.respond(iid, b, apply_to=[int(x) for x in apply_to],
-                                       standing=standing)
-        except (KeyError, ValueError, TypeError) as e:
-            return _err(e)
-        return _json(out)
+            b = await request_args(r, op("inbox.respond"), {"id": "item_id"})
+            iid = int(b.pop("item_id"))
+            apply_to = b.pop("apply_to", None) or []
+            standing = str(b.pop("standing", "") or "")
+            args = {"item_id": iid, "response": b, "standing": standing,
+                    "apply_to": [int(x) for x in apply_to] if isinstance(apply_to, list) else apply_to}
+            hook_respond(r, args)
+            return _json(await svc.call("inbox.respond", args))
+        except (ValueError, TypeError) as e:
+            return legacy_err(ServiceError("bad_request", str(e)))
+        except ServiceError as e:
+            return legacy_err(e)
 
-    # ---- settings ---------------------------------------------------------------------------
     async def settings(r: Request) -> Response:
-        if r.method == "PUT":
-            b = await r.json()
-            if "max_parallel" in b and (refused := desktop_only(r, "Changing parallel sessions")):
-                return refused
-            if "mode" in b:
-                stamp(r, {}, f"mode {b['mode']}")
-                engine.set_mode(Mode(b["mode"]))
-            if "max_parallel" in b:
-                engine.set_max_parallel(int(b["max_parallel"]))
-            if b.get("clear_pause"):
-                engine.store.set_setting("paused_until", 0.0)
-                engine.poke()
-        perms = engine.granted_patterns()
-        # Secrets (server.token, webhook URLs, keys) never leave the server: config is redacted, and
-        # PUT never writes config, so the redacted values can't come back and replace the real ones.
-        return _json({"mode": str(engine.mode), "max_parallel": engine.max_parallel,
-                      "paused_until": engine.paused_until, "config": redact(engine.config.data),
-                      "token_set": bool(token or engine.config.get("server.token")),
-                      "config_path": str(engine.config.path), "granted_permissions": perms})
-
-    # ---- permission grants (T31; the Permissions page is T32) ------------------------------------
-    async def grants(r: Request) -> Response:
-        """``?all=1`` includes used, expired and revoked grants; ``?task=T3`` only those that apply to T3."""
+        """GET: settings.get. PUT ``{mode, max_parallel, clear_pause}``: the matching operations, in that order."""
         try:
-            out = engine.list_grants(include_inactive=r.query_params.get("all") in ("1", "true"),
-                                     task_id=r.query_params.get("task") or None)
-        except KeyError as e:
-            return _err(e, 404)
-        return _json(out)
-
-    async def revoke_grant(r: Request) -> Response:
-        b = await r.json() if await r.body() else {}
-        stamp(r, b, f"revoked grant {r.path_params['id']}")
-        try:
-            g = engine.revoke_grant(int(r.path_params["id"]), by=str(b.get("by", "")), reason=str(b.get("reason", "")))
-        except KeyError as e:
-            return _err(e, 404)
-        return _json({"ok": True, "grant": g})
-
-    async def rollback_points(_r: Request) -> Response:
-        return _json(await asyncio.to_thread(engine.git.rollback_tags))
-
-    async def rollback(r: Request) -> Response:
-        if refused := desktop_only(r, "Rolling back main"):
-            return refused
-        b = await r.json()
-        try:
-            reopened = await engine.rollback(b["task_id"])
-        except (KeyError, ValueError) as e:
-            return _err(e)
-        return _json({"reopened": reopened})
-
-    # ---- ledger & caps ----------------------------------------------------------------------
-    async def ledger_costs(_r: Request) -> Response:
-        return _json(await asyncio.to_thread(engine.ledger_summary))
-
-    async def metrics_view(r: Request) -> Response:
-        """Operational metrics from the event log (T46); ``?goal=G1`` and ``?since=7d`` (or an ISO date) filter."""
-        q = r.query_params
-        try:
-            since = metrics.parse_since(q.get("since") or None)
-        except ValueError as e:
-            return _err(e)
-        goal = q.get("goal") or None
-        return _json(await asyncio.to_thread(metrics.metrics, engine.store, goal=goal, since=since))
-
-    async def ledger_commits(r: Request) -> Response:
-        return _json(engine.ledger_commits(int(r.query_params.get("limit", 300))))
+            if r.method == "PUT":
+                b = await request_args(r, op("settings.get"))
+                if "max_parallel" in b:
+                    check_desktop(r, "Changing parallel sessions")
+                if "mode" in b:
+                    stamp(r, {}, f"mode {b['mode']}")
+                    await svc.call("project.set_mode", {"mode": b["mode"]})
+                if "max_parallel" in b:
+                    await svc.call("project.set_parallel", {"max_parallel": b["max_parallel"]})
+                if b.get("clear_pause"):
+                    await svc.call("project.clear_pause")
+            return _json(await svc.call("settings.get"))
+        except ServiceError as e:
+            return legacy_err(e)
 
     async def caps(r: Request) -> Response:
-        if r.method == "PUT":
-            if refused := desktop_only(r, "Changing spending caps"):
-                return refused
-            b = await r.json()
-            try:
-                if "mode" in b:
-                    engine.set_caps(b["mode"], b.get("max_tasks"), b.get("max_usd"))
-                if "session_budget_usd" in b:
-                    engine.set_session_budget(float(b["session_budget_usd"]))
-            except (KeyError, ValueError) as e:
-                return _err(e)
-        return _json({"caps": {m: engine.caps_status(m) for m in ("attended", "unattended")},
-                      "session_budget_usd": engine.session_budget_usd})
-
-    async def caps_reset(r: Request) -> Response:
-        if refused := desktop_only(r, "Resetting spending caps"):
-            return refused
-        b = await r.json()
         try:
-            engine.reset_caps(b["mode"])
-        except (KeyError, ValueError) as e:
-            return _err(e)
-        return _json({"caps": engine.caps_status(b["mode"])})
+            if r.method == "PUT":
+                check_desktop(r, "Changing spending caps")
+                b = await request_args(r, op("caps.update"))
+                return _json(await svc.call("caps.update", b, strict=False))
+            return _json(await svc.call("caps.get"))
+        except ServiceError as e:
+            return legacy_err(e)
+
+    def legacy_task_fields(_r: Request, args: dict[str, Any]) -> None:
+        """Sizing keys may come flat in the legacy body (``size``, ``risk``...), as in a spec's front matter."""
+        try:
+            args["sizing"] = normalise_sizing(args) or None
+        except ValueError as e:
+            raise ServiceError("bad_request", str(e)) from None
+
+    def legacy_defaults(**defaults: Any) -> Callable[[Request, dict[str, Any]], None]:
+        def prepare(_r: Request, args: dict[str, Any]) -> None:
+            for k, v in defaults.items():
+                args.setdefault(k, v)
+        return prepare
+
+    def legacy_link(_r: Request, args: dict[str, Any]) -> None:
+        try:
+            args["items"] = [int(x) for x in args.get("items") or []]
+        except (TypeError, ValueError) as e:
+            raise ServiceError("bad_request", str(e)) from None
+
+    ID_TASK, ID_ITEM = {"id": "task_id"}, {"id": "item_id"}
 
     # ---- docs browser -----------------------------------------------------------------------
     async def docs_tree(_r: Request) -> Response:
@@ -1110,7 +698,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         subscribers.add(q)
         try:
-            await ws.send_text(json.dumps({"type": "hello", "data": snapshot()}, default=str))
+            await ws.send_text(json.dumps({"type": "hello", "data": svc.snapshot()}, default=str))
             while True:
                 msg = await q.get()
                 if msg.get("type") == "_revoked":
@@ -1142,7 +730,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         # `claude --resume` only for a backend with the takeover capability (T40/T42): any other agent's session id
         # means nothing to Claude Code, so the terminal is a plain shell in the worktree
         task = engine.store.task(tid)
-        caps = agent_caps(task) if task is not None else None
+        caps = svc.agent_caps(task) if task is not None else None
         resumable = bool(caps and caps.takeover) and engine.config.get("claude.runner") != "fake"
         argv = takeover_command(info["session_id"] if resumable else None, engine.config.get("claude.cli_path", ""),
                                 fake=not resumable)
@@ -1189,16 +777,6 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
                 await ws.close()
         # the task stays 'taken over' until the user picks an action (POST /api/tasks/{id}/takeover_end)
 
-    async def takeover_end(r: Request) -> Response:
-        if refused := desktop_only(r, "Terminal take-over"):
-            return refused
-        b = await r.json()
-        try:
-            t = await engine.takeover_end(r.path_params["id"], b.get("action", "resume"), b.get("text", ""))
-        except (KeyError, ValueError) as e:
-            return _err(e)
-        return _json(t.to_dict())
-
     # ---- frontend ---------------------------------------------------------------------------
     async def spa(_r: Request) -> Response:
         index = STATIC / "index.html"
@@ -1208,47 +786,54 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         return HTMLResponse(fallback.read_text(encoding="utf-8") if fallback.exists() else
                             "<h1>Workgang</h1><p>Frontend not built. Run <code>npm run build</code> in frontend/.</p>")
 
-    routes = [
+    # /api/v1 from the registry; the legacy /api/... paths stay as aliases for the rest of 0.x (decision T51 1a)
+    routes: list[Any] = [v1_route(o) for o in OPERATIONS]
+    routes += [
         Route("/api/state", state),
-        Route("/api/activity", activity),
-        Route("/api/goals", create_goal, methods=["POST"]),
-        Route("/api/plans", create_plan, methods=["POST"]),
-        Route("/api/plans/{id}", edit_plan, methods=["PATCH"]),
-        Route("/api/tasks", create_task, methods=["POST"]),
+        Route("/api/activity", legacy("events.recent", unwrap="items")),
+        Route("/api/goals", legacy("goals.create"), methods=["POST"]),
+        Route("/api/plans", legacy("plans.create"), methods=["POST"]),
+        Route("/api/plans/{id}", legacy("plans.edit", rename={"id": "plan_id"}), methods=["PATCH"]),
+        Route("/api/tasks", legacy("tasks.create", prepare=legacy_task_fields), methods=["POST"]),
         Route("/api/tasks/{id}", task_detail),
-        Route("/api/tasks/{id}", edit_task, methods=["PATCH"]),
-        Route("/api/tasks/{id}/events", task_events),
+        Route("/api/tasks/{id}", legacy("tasks.edit", rename=ID_TASK), methods=["PATCH"]),
+        Route("/api/tasks/{id}/events", legacy("tasks.events", unwrap="items", rename=ID_TASK,
+                                               prepare=legacy_defaults(limit=500))),
         Route("/api/tasks/{id}/timeline", task_timeline),
         Route("/api/tasks/{id}/diff", task_diff),
         Route("/api/tasks/{id}/review", review_doc),
-        Route("/api/tasks/{id}/action", task_action, methods=["POST"]),
-        Route("/api/tasks/{id}/comments", add_comment, methods=["POST"]),
-        Route("/api/tasks/{id}/checks/{check}/waive", waive_check, methods=["POST"]),
+        Route("/api/tasks/{id}/action", legacy("tasks.action", rename=ID_TASK), methods=["POST"]),
+        Route("/api/tasks/{id}/comments", legacy("tasks.comment", rename=ID_TASK, prepare=legacy_defaults(body="")),
+              methods=["POST"]),
+        Route("/api/tasks/{id}/checks/{check}/waive",
+              legacy("checks.waive", rename={"id": "task_id", "check": "check_id"},
+                     prepare=legacy_defaults(reason="")), methods=["POST"]),
         Route("/api/tasks/{id}/evidence/{eid:int}/log", evidence_log),
-        Route("/api/integration", integration),
+        Route("/api/integration", legacy("integration.get")),
         Route("/api/integration/{op}/files/{name}", integration_file),
         Route("/api/tasks/{id}/message", send_message, methods=["POST"]),
-        Route("/api/broadcast", broadcast, methods=["POST"]),
-        Route("/api/notes", notes),
-        Route("/api/doctor", doctor),
-        Route("/api/agents", agents),
-        Route("/api/prs/poll", poll_prs, methods=["POST"]),
-        Route("/api/tasks/{id}/takeover_end", takeover_end, methods=["POST"]),
-        Route("/api/inbox", inbox),
-        Route("/api/inbox/{id:int}", inbox_item),
+        Route("/api/broadcast", legacy("tasks.broadcast", prepare=legacy_defaults(text="")), methods=["POST"]),
+        Route("/api/notes", legacy("notes.list", unwrap="items")),
+        Route("/api/doctor", legacy("doctor.run", unwrap="items")),
+        Route("/api/agents", legacy("agents.list")),
+        Route("/api/prs/poll", legacy("prs.poll"), methods=["POST"]),
+        Route("/api/tasks/{id}/takeover_end", legacy("takeover.end", rename=ID_TASK), methods=["POST"]),
+        Route("/api/inbox", legacy("inbox.list", unwrap="items")),
+        Route("/api/inbox/{id:int}", legacy("inbox.get", rename=ID_ITEM)),
         Route("/api/inbox/{id:int}/respond", respond, methods=["POST"]),
-        Route("/api/inbox/link", link_inbox, methods=["POST"]),
-        Route("/api/inbox/{id:int}/unlink", unlink_inbox, methods=["POST"]),
+        Route("/api/inbox/link", legacy("inbox.link", prepare=legacy_link), methods=["POST"]),
+        Route("/api/inbox/{id:int}/unlink", legacy("inbox.unlink", rename=ID_ITEM), methods=["POST"]),
         Route("/api/settings", settings, methods=["GET", "PUT"]),
-        Route("/api/grants", grants),
-        Route("/api/grants/{id:int}/revoke", revoke_grant, methods=["POST"]),
-        Route("/api/rollback", rollback_points),
-        Route("/api/rollback", rollback, methods=["POST"]),
-        Route("/api/ledger/costs", ledger_costs),
-        Route("/api/ledger/commits", ledger_commits),
-        Route("/api/metrics", metrics_view),
+        Route("/api/grants", legacy("grants.list", unwrap="items")),
+        Route("/api/grants/{id:int}/revoke", legacy("grants.revoke", rename={"id": "grant_id"}), methods=["POST"]),
+        Route("/api/rollback", legacy("rollback.points", unwrap="items")),
+        Route("/api/rollback", legacy("rollback.run"), methods=["POST"]),
+        Route("/api/ledger/costs", legacy("ledger.costs")),
+        Route("/api/ledger/commits", legacy("ledger.commits", unwrap="items")),
+        Route("/api/metrics", legacy("metrics.get")),
         Route("/api/caps", caps, methods=["GET", "PUT"]),
-        Route("/api/caps/reset", caps_reset, methods=["POST"]),
+        Route("/api/caps/reset", legacy("caps.reset"), methods=["POST"]),
+        # UI only, not part of the versioned API
         Route("/api/docs", docs_tree),
         Route("/api/docs/file", docs_file),
         Route("/pair", pair, methods=["GET", "POST"]),
