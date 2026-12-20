@@ -1,4 +1,4 @@
-# Your data: inspect, export, purge and reset
+# Your data: back up, restore, inspect, export, purge and reset
 
 Workgang keeps two kinds of data. **Committed files** (`.workgang/config.toml`, goals, plans, tasks, reviews and context) live in your repository and its history; `workgang data` never touches them. **Runtime data** stays out of git:
 
@@ -8,7 +8,7 @@ Workgang keeps two kinds of data. **Committed files** (`.workgang/config.toml`, 
 | `.workgang/evidence/` | full logs of gate and acceptance checks |
 | `.workgang/uploads/` | files attached from the UI |
 | `.workgang/STATUS.md` | the generated status page |
-| `<git dir>/workgang-backups/` | backups: before a migration, a purge or a reset |
+| `<git dir>/workgang-backups/` | backups: yours, the daily automatic one, and those before a migration, a restore, a purge or a reset |
 
 Agent transcripts and prompts can contain anything a session read or printed, so treat `state.db`, its backups and exports as you would the code itself.
 
@@ -60,7 +60,20 @@ Reset removes all runtime state: `state.db` and its WAL, evidence, uploads, `STA
 
 ## Backups and retention
 
-Backups are folders in `<git dir>/workgang-backups/`, which `git clean` doesn't touch and which is never committed. Each one holds a consistent copy of `state.db` (made with SQLite's backup API, so it is safe while Workgang runs), `evidence/` and `uploads/`, plus a `manifest.json`. `workgang backup` and `restore` follow (see the [design](https://github.com/tomrutter/workgang/blob/main/.workgang/reviews/T98.md)).
+```bash
+workgang backup                    # into <git dir>/workgang-backups/<time>-manual/
+workgang backup --to ~/safe/wg     # somewhere else (a new or empty folder)
+workgang backup --list             # what there is, newest first
+workgang restore <folder>          # put one back
+```
+
+Backups are folders in `<git dir>/workgang-backups/` (or `backup.dir`, relative to the repository), which `git clean` doesn't touch and which is never committed. Each one holds a consistent copy of `state.db` (made with SQLite's backup API, so it is safe while `serve` or `run` is working), `evidence/` and `uploads/`, plus a `manifest.json` with the Workgang and database versions, the commit `main` was on, and a size and SHA-256 for every file. Committed files aren't in a backup: git has them.
+
+A backup holds the agent transcripts by default (`--no-transcripts` leaves them out), so it is as private as `state.db` itself. For a copy that leaves your machine, `--redacted` drops the transcripts, redacts secrets and prompt bodies, and leaves evidence and uploads out, as the GitHub Action's cached state does. There is no built-in encryption: use your disk's, or `age`/`openssl` for a copy you send elsewhere.
+
+`workgang restore` checks the manifest first: a backup from a newer Workgang, or one whose checksums don't match, is refused and nothing is changed. It refuses while `workgang serve` is running (stop it first), and backs up the current state as `pre-restore` before it replaces anything; if the current database is too damaged to read, that is a plain copy of its files. A backup from an older Workgang is migrated when it is opened, like any older database. Work that was in flight when the backup was taken (a merge, say) is reconciled with git when `serve` or `run` next starts, as after a crash.
+
+Losing `state.db` without a backup loses the inbox, the ledger and the event history, while plans and tasks survive in their committed files.
 
 Once a day, when `workgang run` or `workgang serve` starts (and every 24 hours while `serve` keeps running, at a moment when no session is working), Workgang:
 

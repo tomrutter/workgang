@@ -1,6 +1,10 @@
-"""State snapshots: a copy of ``state.db`` safe to keep between CI runs (G2, T67). G3's backup work (T99) builds on it.
+"""State snapshots: a copy of ``state.db`` safe to keep between CI runs (G2, T67), and full local backups (T99).
 
-A snapshot is a folder with ``state.db`` and ``manifest.json``. The copy is made with SQLite's backup API, so it is
+A snapshot is a folder with ``state.db`` and ``manifest.json``; a full one (``mode="full"``, ``workgang backup``) also
+holds ``evidence/`` and ``uploads/``, keeps the transcripts unless asked not to, and isn't redacted. The manifest has
+a size and SHA-256 for every file, and :func:`check` refuses a snapshot whose files don't match.
+
+The redacted mode (below) is what CI keeps between runs. The copy is made with SQLite's backup API, so it is
 consistent while another process is writing. Then the agent transcript events are deleted, secrets and prompt bodies
 in the remaining events are redacted, and the file is vacuumed so deleted text doesn't linger in free pages.
 Task state that a later run needs (status, pending answers, the inbox, merge operations, evidence, the ledger) is
@@ -37,8 +41,26 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def save(db_path: Path | str, out_dir: Path, redactor: Redactor | None = None) -> dict[str, Any]:
-    """Write a stripped, redacted snapshot of ``db_path`` into ``out_dir``. Returns the manifest."""
+def _copy_db(db_path: Path, tmp: Path) -> None:
+    src = sqlite3.connect(str(db_path))
+    dst = sqlite3.connect(str(tmp))
+    try:
+        src.backup(dst)
+    finally:
+        src.close()
+        dst.close()
+
+
+def save(db_path: Path | str, out_dir: Path, redactor: Redactor | None = None, *, mode: str = "redacted",
+         transcripts: bool = False, files: dict[str, Path] | None = None,
+         extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Write a snapshot of ``db_path`` into ``out_dir`` and return its manifest.
+
+    ``mode="redacted"`` (CI): transcripts dropped, secrets and prompt bodies redacted. ``mode="full"`` (backups):
+    nothing redacted, transcripts kept unless ``transcripts`` is False, and each folder in ``files`` (name -> path,
+    e.g. ``{"evidence": ...}``) copied beside the database. ``extra`` goes into the manifest as it is."""
+    if mode not in ("redacted", "full"):
+        raise SnapshotError(f"unknown snapshot mode {mode!r}")
     db_path = Path(db_path)
     if not db_path.exists():
         raise SnapshotError(f"no state database at {db_path}")
@@ -46,28 +68,38 @@ def save(db_path: Path | str, out_dir: Path, redactor: Redactor | None = None) -
     dest = out_dir / DB_NAME
     tmp = out_dir / (DB_NAME + ".tmp")
     tmp.unlink(missing_ok=True)
-    src = sqlite3.connect(str(db_path))
+    _copy_db(db_path, tmp)
     dst = sqlite3.connect(str(tmp))
     try:
-        src.backup(dst)
-    finally:
-        src.close()
-    try:
-        removed = _strip(dst, redactor or Redactor.from_env())
+        removed = 0
+        if mode == "redacted":
+            removed = _strip(dst, redactor or Redactor.from_env())
+        elif not transcripts:
+            removed = _strip(dst, None)
         version = int(dst.execute("PRAGMA user_version").fetchone()[0])
         dst.commit()
-        dst.execute("VACUUM")
+        if removed or mode == "redacted":
+            dst.execute("VACUUM")
     finally:
         dst.close()
     tmp.replace(dest)
-    manifest = {"format": FORMAT, "workgang": __version__, "db_version": version, "sha256": _sha256(dest),
-                "bytes": dest.stat().st_size, "created_at": time.time(), "transcript_events_removed": removed}
+    listed: dict[str, dict[str, Any]] = {}
+    for name, folder in (files or {}).items() if mode == "full" else ():
+        if folder.is_dir():
+            shutil.copytree(folder, out_dir / name, dirs_exist_ok=True)
+            for f in sorted((out_dir / name).rglob("*")):
+                if f.is_file():
+                    listed[f.relative_to(out_dir).as_posix()] = {"bytes": f.stat().st_size, "sha256": _sha256(f)}
+    manifest = {"format": FORMAT, "mode": mode, "workgang": __version__, "db_version": version,
+                "sha256": _sha256(dest), "bytes": dest.stat().st_size, "created_at": time.time(),
+                "transcripts": mode == "full" and transcripts, "transcript_events_removed": removed,
+                "files": listed, **(extra or {})}
     (out_dir / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
     return manifest
 
 
-def _strip(con: sqlite3.Connection, redactor: Redactor) -> int:
-    """Rebuild the copy's event log from the kept, redacted rows. Only the copy is touched: the live log stays
+def _strip(con: sqlite3.Connection, redactor: Redactor | None) -> int:
+    """Rebuild the copy's event log from the kept rows, redacted unless ``redactor`` is None. Only the copy is touched: the live log stays
     append-only, and no event row is ever updated or deleted in place. Returns how many transcript events were
     left out."""
     master = con.execute("SELECT type, name, sql FROM sqlite_master WHERE tbl_name='events' AND sql IS NOT NULL")
@@ -89,6 +121,9 @@ def _strip(con: sqlite3.Connection, redactor: Redactor) -> int:
         row = list(row)
         if row[type_at] in TRANSCRIPT_TYPES:
             removed += 1
+            continue
+        if redactor is None:
+            con.execute(insert, row)
             continue
         data = row[data_at]
         try:
@@ -121,20 +156,35 @@ def check(snap_dir: Path) -> dict[str, Any]:
                             f"this one knows {DB_VERSION}); upgrade Workgang")
     if _sha256(db) != manifest.get("sha256"):
         raise SnapshotError("snapshot checksum doesn't match its manifest")
+    for rel, meta in (manifest.get("files") or {}).items():
+        f = snap_dir / rel
+        if not f.is_file():
+            raise SnapshotError(f"snapshot file {rel} is missing")
+        if f.stat().st_size != meta.get("bytes") or _sha256(f) != meta.get("sha256"):
+            raise SnapshotError(f"snapshot file {rel} doesn't match its manifest")
     return manifest
 
 
-def restore(snap_dir: Path, db_path: Path | str) -> dict[str, Any]:
-    """Put a checked snapshot in place of ``db_path``, keeping the current database as ``state.db-bak``
-    (gitignored with the other ``state.db-*`` files)."""
+def restore(snap_dir: Path, db_path: Path | str, *, keep_bak: bool = True,
+            files_root: Path | None = None) -> dict[str, Any]:
+    """Put a checked snapshot in place of ``db_path``. ``keep_bak``: keep the current database as ``state.db-bak``
+    (gitignored with the other ``state.db-*`` files). ``files_root``: also replace the folders a full snapshot
+    holds (``evidence/``, ``uploads/``) under it."""
     manifest = check(snap_dir)
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    if db_path.exists():
+    if keep_bak and db_path.exists():
         shutil.copy2(db_path, db_path.with_name(db_path.name + "-bak"))
     for suffix in ("-wal", "-shm"):
         db_path.with_name(db_path.name + suffix).unlink(missing_ok=True)
     tmp = db_path.with_name(db_path.name + "-restore")
     shutil.copy2(snap_dir / DB_NAME, tmp)
     tmp.replace(db_path)
+    if files_root is not None and manifest.get("mode") == "full":
+        for name in sorted({rel.split("/", 1)[0] for rel in manifest.get("files") or {}} | {"evidence", "uploads"}):
+            target = files_root / name
+            if target.exists():
+                shutil.rmtree(target)
+            if (snap_dir / name).is_dir():
+                shutil.copytree(snap_dir / name, target)
     return manifest

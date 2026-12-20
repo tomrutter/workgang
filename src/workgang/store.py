@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import random
 import re
 import sqlite3
 import threading
@@ -372,7 +373,10 @@ def backup_db(con: sqlite3.Connection, db_path: Path, version: int) -> Path:
 # busy after that raises ``sqlite3.OperationalError``; the scheduler loop survives it and tries again on its next pass.
 # Tests shorten both.
 BUSY_TIMEOUT_S = 2.0
-BUSY_RETRY_DELAYS: tuple[float, ...] = (0.1, 0.5, 2.0)   # at most ~11 s in all before the error
+# Some busy errors come back at once, without SQLite's busy handler waiting (a WAL snapshot or recovery race, seen on
+# Windows with several writers), so the retries are more and shorter, and jittered: processes that collided and slept
+# for the same time would only collide again. At most ~25 s in all before the error.
+BUSY_RETRY_DELAYS: tuple[float, ...] = (0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 2.0)
 busy_retries = 0          # statements that needed a retry since start-up (diagnostics, tests)
 
 
@@ -392,7 +396,7 @@ def _retrying(fn: Callable[[], Any]) -> Any:
             if delay is None or not is_busy(e):
                 raise
             busy_retries += 1
-            time.sleep(delay)
+            time.sleep(delay * random.uniform(0.5, 1.5))
 
 
 class _Connection(sqlite3.Connection):

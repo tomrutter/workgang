@@ -10,7 +10,7 @@ The page is updated when a task on this list lands, and in full before each rele
 |---|---|---|
 | [Crash recovery](#crash-recovery) | Partial | T6, T7, T8, T9, T10, T88, T91 |
 | [Git idempotency](#git-idempotency) | Partial | T8, T58, T88, T91 |
-| [Database migration and backup](#database-migration-and-backup) | Partial | T10, T98, T99 |
+| [Database migration and backup](#database-migration-and-backup) | Done | T10, T98, T99, T101 |
 | [Worktree cleanup](#worktree-cleanup) | Partial | T9 |
 | [Secret handling](#secret-handling) | Partial | T12, T34, T59 |
 | [Sandbox support](#sandbox-support) | Not started | T33, T34, T36, T37, T79, T93, T96 |
@@ -19,7 +19,7 @@ The page is updated when a task on this list lands, and in full before each rele
 | [CI and pull-request recovery](#ci-and-pull-request-recovery) | Partial | T10, T58 |
 | [Windows, macOS and Linux](#windows-macos-and-linux) | Partial | T75–T81 |
 | [Upgrade compatibility](#upgrade-compatibility) | Done for `.workgang/` files | T51, T53 for the API |
-| [Data export and deletion](#data-export-and-deletion) | Partial | T12, T54, T98, T100, T101 |
+| [Data export and deletion](#data-export-and-deletion) | Done | T12, T54, T98, T99, T100, T101 |
 
 "Done" means the behaviour exists, is documented and has tests that exercise it. "Partial" means some of it exists, or it exists without tests for the parts that matter most. "Not started" means there is nothing yet beyond documentation of the gap.
 
@@ -51,13 +51,11 @@ What is missing: there are no release tests that exercise these guarantees end t
 
 ## Database migration and backup
 
-**Partial.** The runtime database, `.workgang/state.db`, is gitignored SQLite in WAL mode. Columns added since 0.1.0 are added to older databases on open, and the database records its level in `user_version`; a database from a newer Workgang is refused. `workgang upgrade` backs up the whole of `.workgang/`, `state.db` included, into `.git/workgang-backups/` before it changes anything, and restores it byte for byte if any step fails.
+**Done.** The runtime database, `.workgang/state.db`, is gitignored SQLite in WAL mode. Columns added since 0.1.0 are added to older databases on open, and the database records its level in `user_version`; a database from a newer Workgang is refused. `workgang upgrade` backs up the whole of `.workgang/`, `state.db` included, into `.git/workgang-backups/` before it changes anything, and restores it byte for byte if any step fails. `workgang backup` takes a consistent backup at any time (SQLite's backup API, with evidence, uploads and a checksummed manifest), a daily automatic one is taken and rotated at `run`/`serve` start, and `workgang restore` checks the manifest, checksums and schema level, refuses while `serve` runs and keeps the current state as a backup first. T10 covers a busy, locked, full, corrupt or missing database at runtime.
 
-What is missing: there is no routine backup or restore command outside `workgang upgrade`, and no tests for a corrupt, locked or missing database. Losing `state.db` loses the inbox, the ledger and the event history; plans and tasks survive in their committed files.
-
-- Tests: `test_store_migrates_old_schema` in `tests/test_context_questions.py`; `test_newer_database_is_refused` and `test_migration_that_raises_midway_restores_files_and_database` in `tests/test_upgrade.py`.
-- Docs: [Compatibility and upgrades](compatibility.md).
-- Changed by: T10 (recovery tests for SQLite failures), T98 (backup and retention design), T99 (`workgang backup` and `restore`).
+- Tests: `tests/test_backup.py` (restore after a corrupted database and after a write interrupted mid-transaction; a newer schema, a bad checksum or a missing file is refused with nothing changed; a backup taken during a merge restores to a state `recover` reconciles, landing once), `tests/test_recovery_runtime.py`, `test_store_migrates_old_schema` in `tests/test_context_questions.py`, `test_newer_database_is_refused` and `test_migration_that_raises_midway_restores_files_and_database` in `tests/test_upgrade.py`.
+- Docs: [Your data](backup-and-data.md#backups-and-retention), [Compatibility and upgrades](compatibility.md).
+- Changed by: T10 (recovery tests for SQLite failures), T98 (backup and retention design), T99 (`workgang backup` and `restore`), T101 (daily automatic backups).
 
 ## Worktree cleanup
 
@@ -137,7 +135,7 @@ What is not covered: fixtures exist only for files written by 0.1.0, and the HTT
 
 ## Data export and deletion
 
-**Partial.** `workgang data` inspects, exports, purges and resets runtime data ([Your data](backup-and-data.md)). Exports are redacted, and prompt bodies and transcripts are left out unless asked. Purge deletes by category and date for finished tasks, then checkpoints the WAL and vacuums, so deleted text doesn't stay in the database files. With `--backups` it also removes the backups that could still hold it. Reset removes all runtime state after confirmation, taking a backup first. `[retention]` settings prune finished tasks' data per category once a day at `run`/`serve` start, after a daily automatic backup with rotation. Still missing: `workgang backup`/`restore` (T99).
+**Done.** `workgang data` inspects, exports, purges and resets runtime data ([Your data](backup-and-data.md)). Exports are redacted, and prompt bodies and transcripts are left out unless asked. Purge deletes by category and date for finished tasks, then checkpoints the WAL and vacuums, so deleted text doesn't stay in the database files. With `--backups` it also removes the backups that could still hold it. Reset removes all runtime state after confirmation, taking a backup first. `[retention]` settings prune finished tasks' data per category once a day at `run`/`serve` start, after a daily automatic backup with rotation. `workgang backup` and `restore` (T99) take and put back a full or redacted backup.
 
 - Tests: `tests/test_data_commands.py`, including a canary string that, once purged, is found in no file under `.workgang/` or the backups folder (WAL included).
 - Docs: [Your data](backup-and-data.md), [Compatibility and upgrades](compatibility.md).

@@ -117,8 +117,13 @@ def cmd_serve(args: argparse.Namespace) -> None:
         webbrowser.open(url)
     if key:
         print("Open this URL: it carries this run's control key. A page opened without it can look but not act.")
-    uvicorn.run(create_app(e, token=token, host=host, port=port, control_key=key, webauth=webauth), host=host, port=port,
-                log_level="warning")
+    from . import backup
+    marker = backup.mark_serving(e.repo, host, port, os.getpid())   # `workgang restore` refuses while this runs
+    try:
+        uvicorn.run(create_app(e, token=token, host=host, port=port, control_key=key, webauth=webauth), host=host,
+                    port=port, log_level="warning")
+    finally:
+        marker.unlink(missing_ok=True)
 
 
 def _lan_host(requested: str) -> str:
@@ -595,6 +600,54 @@ def cmd_state(args: argparse.Namespace) -> None:
           f"{args.action}: ok (Workgang {m['workgang']}, database version {m['db_version']}, {m['bytes']:,} bytes)")
 
 
+def cmd_backup(args: argparse.Namespace) -> None:
+    """Back up Workgang's runtime state, or list the backups (T99)."""
+    from . import backup
+    repo = Path(args.repo).resolve()
+    if args.list:
+        rows = backup.list_backups(repo)
+        if args.json:
+            print(json.dumps(rows, indent=2))
+            return
+        if not rows:
+            print(f"no backups in {backup.backup_root(repo)}")
+        for r in rows:
+            print(f"{r['name']}\n    " + (backup.describe(r["manifest"]) if "manifest" in r else r["problem"]))
+        return
+    try:
+        path, m = backup.create(repo, to=Path(args.to) if args.to else None, transcripts=not args.no_transcripts,
+                                redacted=args.redacted)
+    except backup.BackupError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(2)
+    if args.json:
+        print(json.dumps({"path": str(path), "manifest": m}, indent=2))
+        return
+    print(f"backup written to {path}\n  {backup.describe(m)}")
+    if m.get("mode") == "full":
+        print("  It holds everything state.db does (prompts and answers too), so keep it as private as the "
+              "repository; use --redacted for a copy that leaves this machine.")
+
+
+def cmd_restore(args: argparse.Namespace) -> None:
+    """Replace the runtime state with a backup, after checking it (T99)."""
+    from . import backup
+    repo = Path(args.repo).resolve()
+    try:
+        out = backup.restore(repo, Path(args.path), no_backup=args.no_backup)
+    except backup.BackupError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(2)
+    if args.json:
+        print(json.dumps(out, indent=2))
+        return
+    print(f"restored {out['restored']}\n  {backup.describe(out['manifest'])}")
+    if out.get("backup"):
+        print(f"  the state it replaced is in {out['backup']}" + (" (a raw copy: it couldn't be read)"
+                                                                 if out.get("backup_raw") else ""))
+    print("Start `workgang serve` or `workgang run`: work that was in flight is reconciled with git first.")
+
+
 def cmd_data(args: argparse.Namespace) -> None:
     """Inspect, export, purge or reset Workgang's runtime data (T100)."""
     from . import datacmd
@@ -945,6 +998,17 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--backups", action="store_true", help="purge: also delete backups (they may hold the data)")
     p.add_argument("--no-backup", action="store_true", help="purge/reset: don't take a backup first")
     p.add_argument("--yes", action="store_true", help="reset: confirm")
+    p.add_argument("--json", action="store_true")
+    p = add("backup", cmd_backup, "back up Workgang's runtime state (state.db, evidence, uploads), or --list them")
+    p.add_argument("--to", default="", help="write the backup into this (new or empty) folder")
+    p.add_argument("--no-transcripts", action="store_true", help="leave the agent transcripts out")
+    p.add_argument("--redacted", action="store_true",
+                   help="no transcripts, secrets and prompt bodies redacted, no evidence or uploads (to share)")
+    p.add_argument("--list", action="store_true", help="list the backups instead")
+    p.add_argument("--json", action="store_true")
+    p = add("restore", cmd_restore, "replace the runtime state with a backup (checked first; current state kept)")
+    p.add_argument("path", help="a backup folder (see `workgang backup --list`)")
+    p.add_argument("--no-backup", action="store_true", help="don't back up the current state first")
     p.add_argument("--json", action="store_true")
     p = add("state", cmd_state, "save, restore or check a state snapshot (keeps state between CI runs)")
     p.add_argument("action", choices=["save", "restore", "check"])
