@@ -1,0 +1,1 @@
+The web UI works on a phone. Under 760 px wide a bottom bar (Board, Inbox, Ledger, More) replaces the side navigation, the header gets smaller, touch screens get 44 px targets and 16 px inputs (so iOS doesn't zoom), and terminal take-over is left off phones with a note to use the computer. See [Remote access](https://tomrutter.github.io/workgang/remote-access/).

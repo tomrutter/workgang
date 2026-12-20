@@ -1,0 +1,1 @@
+The docs browser (`GET /api/docs/file`) and review documents (`GET /api/tasks/<id>/review`) compared paths as strings, so a sibling directory whose name starts with the repository's (`/repo-other/...`) was readable. They now check that the resolved path is inside the repository or worktree.

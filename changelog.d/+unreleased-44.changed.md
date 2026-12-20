@@ -1,0 +1,1 @@
+Every task status change is recorded as a structured event in the same database transaction as the change: previous and new status, who caused it (`user`, `scheduler`, `agent`, `backend`, `git`, `ci` or `system`) and a one-line reason, plus the plan, goal and session. Events are append-only; the database refuses to change or delete them.

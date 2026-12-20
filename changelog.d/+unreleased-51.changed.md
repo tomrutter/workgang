@@ -1,0 +1,1 @@
+With `git.land = "pr"`, Workgang pushes the validated commit with an explicit lease (the SHA it last pushed, or what the remote had), so a push by someone else to the task's branch is no longer overwritten: the task goes to error and the inbox says so. Updating local main after a pull request merges is a compare-and-swap too, and keeps your uncommitted edits.

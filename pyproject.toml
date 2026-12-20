@@ -48,7 +48,7 @@ Issues = "https://github.com/tomrutter/workgang/issues"
 Changelog = "https://github.com/tomrutter/workgang/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pytest-xdist>=3.5", "httpx>=0.27"]
+dev = ["pytest>=8", "pytest-xdist>=3.5", "httpx>=0.27", "towncrier>=24.8"]
 
 [project.scripts]
 workgang = "workgang.cli:main"
@@ -60,3 +60,43 @@ artifacts = ["src/workgang/static/**"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["e2e: end-to-end demonstrations that start real workgang processes (select with -m e2e)"]
+
+# Changelog fragments (changelog.d/README.md): one file per change, collected into CHANGELOG.md at release time.
+[tool.towncrier]
+directory = "changelog.d"
+filename = "CHANGELOG.md"
+start_string = "<!-- towncrier release notes start -->\n"
+title_format = "## [{version}] - {project_date}"
+underlines = ["", "", ""]
+issue_format = "{issue}"
+wrap = false
+
+[[tool.towncrier.type]]
+directory = "added"
+name = "Added"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "changed"
+name = "Changed"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "deprecated"
+name = "Deprecated"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "removed"
+name = "Removed"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "fixed"
+name = "Fixed"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "security"
+name = "Security"
+showcontent = true

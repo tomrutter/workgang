@@ -1,0 +1,1 @@
+Contracts reach every consumer when they change (T95): a started consumer goes back once to re-check against the new version before it lands, a landed one raises an inbox item a person acknowledges, and the merge gate records which contract versions it validated.

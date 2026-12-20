@@ -6,6 +6,7 @@
 - Integrations sit beside the engine: `github.py` (pull-request landing through the `gh` CLI; tests inject a fake as `Engine.github`), `notify.py` (webhook and desktop notifications), `doctor.py` (`workgang doctor`), and `runner/cli.py` (other agent CLIs, reporting through `WORKGANG-RESULT:` lines).
 - All git access goes through `gitops.Git` (subprocess, Windows-safe). Merges and commits on main happen under `Engine.merge_lock`.
 - Keep it native-Windows friendly: no POSIX-only calls outside `pty_bridge.py`'s non-Windows branch, `newline="\n"` when writing repo files, retries around worktree removal.
+- Changelog entries go in `changelog.d/<task>.<type>.md` towncrier fragments (see its README), never straight into `CHANGELOG.md`.
 - Run `python -m pytest -q` before committing.
 
 Project context lives in `.workgang/context/` (global.md, standing.md, decisions.md). Sessions started by Workgang already have the relevant parts in their briefing and shouldn't re-read these files; in a session you started yourself, read them first.
