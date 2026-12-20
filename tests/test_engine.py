@@ -735,6 +735,10 @@ def test_cli_agent_runs_and_reports(engine, repo, tmp_path):
         await engine.wait_idle()
         assert engine.store.task(t.id).status == Status.NEEDS_INPUT
         (item,) = engine.store.inbox()
+        # T41: the item says why there was no live window and no answer options
+        limits = item.payload["limitations"]
+        assert len(limits) == 2 and "agent 'py'" in limits[0] and "`live_questions`" in limits[0]
+        assert "`markers`" in limits[1] and "own words" in limits[1]
         await engine.respond(item.id, {"answers": {"q1": "Use SQLite"}})
         await engine.wait_idle()
 
@@ -1842,6 +1846,8 @@ def test_backend_without_resume_live_questions_or_model_degrades(engine, monkeyp
         assert engine.store.task(t.id).status == Status.NEEDS_INPUT
         (item,) = engine.store.inbox()
         assert item.type == InboxType.QUESTION and not item.payload.get("live")
+        (limit,) = item.payload["limitations"]      # T41: only the capability it lacks is explained
+        assert "`live_questions` is off" in limit and "next run" in limit
         assert engine.send_message(t.id, "use the cheap one") is not None   # not running: kept for the next run
         await engine.respond(item.id, {"answers": {"q1": "SQLite"}})
         await engine.wait_idle()
@@ -2378,3 +2384,32 @@ def test_missing_worktree_is_recreated_with_a_note_for_the_session(engine, repo)
     run(go())
     assert engine.store.task(t.id).status == Status.DONE and (repo / "src" / "a.txt").exists()
     assert "worktree was missing" in engine.runner.calls[-1]["message"]
+
+
+# ---- no backend branching in the scheduler (T41) ----------------------------------------------------------
+def test_question_from_a_full_backend_has_no_limitations(engine):
+    t = engine.create_task(plan_of(engine).id, "Ask", "grill", "fake: ask Which database?")
+    run(engine.wait_idle())
+    (item,) = engine.store.inbox(task_id=t.id)
+    assert "limitations" not in item.payload and engine.question_limits(t) == []
+
+
+def test_default_cli_agent_gets_no_claude_model_and_no_claude_sign_in_check(repo, monkeypatch):
+    """What depends on the kind of backend comes from the registry, for the default agent as for a task's own."""
+    (repo / ".workgang").mkdir(exist_ok=True)
+    (repo / ".workgang" / "config.toml").write_text(
+        '[claude]\nmodel = "claude-sonnet"\nauth = "api_key"\n[agents]\ndefault = "py"\n'
+        '[agents.py]\ntype = "cli"\ncommand = ["python", "-c", "print(1)"]\n'
+        '[agents.opus]\nmodel = "claude-opus"\n', encoding="utf-8")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    e = Engine(repo)
+    p = plan_of(e)
+    t = e.create_task(p.id, "Via the default CLI agent", "build")
+    assert e.model_for(t) == ("", "")                            # the CLI's own default model, not claude.model
+    assert e.auth_problem() is None                              # a CLI agent signs in on its own
+    o = e.create_task(p.id, "Opus", "build", agent="opus")
+    assert e.model_for(o)[0] == "claude-opus"
+    e.config.data["agents"]["opus"].pop("model")
+    assert e.model_for(o)[0] == "claude-sonnet"                  # a claude profile falls back to claude.model
+    e.config.data["agents"]["default"] = "opus"                  # a claude-type default needs its sign-in
+    assert "ANTHROPIC_API_KEY" in e.auth_problem()
