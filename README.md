@@ -116,6 +116,7 @@ The same pages make up the [website](https://tomrutter.github.io/workgang/), wit
 | | |
 |---|---|
 | [Installation](https://github.com/tomrutter/workgang/blob/main/docs/installation.md) | Prerequisites, installing from PyPI or from source, upgrading |
+| [Platform support](https://github.com/tomrutter/workgang/blob/main/docs/platforms.md) | What CI tests on Windows, macOS and Linux, feature by feature, and what is untested |
 | [Getting started](https://github.com/tomrutter/workgang/blob/main/docs/getting-started.md) | The demo, your first goal, the headless CLI |
 | [Concepts](https://github.com/tomrutter/workgang/blob/main/docs/concepts.md) | Goals, plans, tasks, modes, the merge gate, lean sessions, live questions, permissions |
 | [Configuration](https://github.com/tomrutter/workgang/blob/main/docs/configuration.md) | `config.toml`, authentication modes, limits, the SDK pin |
