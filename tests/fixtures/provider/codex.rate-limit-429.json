@@ -1,0 +1,11 @@
+{
+  "backend": "cli",
+  "stream": "stderr",
+  "exit_code": 1,
+  "source": "Codex CLI's stream error after its own retries give up on HTTP 429",
+  "output": "[2026-12-20T10:00:00] ERROR: stream error: exceeded retry limit, last status: 429 Too Many Requests\n",
+  "expect": {
+    "code": "rate_limited",
+    "retry_after_s": null
+  }
+}

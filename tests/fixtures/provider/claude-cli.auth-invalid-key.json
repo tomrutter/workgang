@@ -1,0 +1,10 @@
+{
+  "backend": "cli",
+  "stream": "stdout",
+  "exit_code": 1,
+  "source": "Claude Code's message when its API key is refused",
+  "output": "Invalid API key · Please run /login\n",
+  "expect": {
+    "code": "auth"
+  }
+}

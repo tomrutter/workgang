@@ -1,0 +1,11 @@
+{
+  "backend": "cli",
+  "stream": "stderr",
+  "exit_code": 1,
+  "source": "https://apidog.com/blog/solutions-to-codex-usage-limits and https://inventivehq.com/blog/codex-cli-usage-rate-limits (the countdown form for individual plans)",
+  "output": "[2026-12-20T10:00:00] ERROR: You've hit your usage limit. Upgrade to Pro (https://openai.com/chatgpt/pricing) or try again in 4 days 2 hours 46 minutes.\n",
+  "expect": {
+    "code": "rate_limited",
+    "retry_after_s": 355560
+  }
+}

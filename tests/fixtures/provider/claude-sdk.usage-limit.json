@@ -1,0 +1,24 @@
+{
+  "backend": "claude-sdk",
+  "source": "SDK RateLimitEvent (status rejected, resets_at) followed by an error result, as claude-agent-sdk 0.2 emits for a subscription usage limit",
+  "sdk": [
+    {
+      "rate_limit_event": {
+        "status": "rejected",
+        "resets_in_s": 7200,
+        "rate_limit_type": "five_hour"
+      }
+    },
+    {
+      "result": {
+        "is_error": true,
+        "subtype": "success",
+        "result": "You've hit your limit · resets 3pm (Europe/London)"
+      }
+    }
+  ],
+  "expect": {
+    "code": "rate_limited",
+    "retry_after_s": 7200
+  }
+}

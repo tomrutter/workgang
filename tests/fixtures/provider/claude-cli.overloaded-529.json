@@ -1,0 +1,11 @@
+{
+  "backend": "cli",
+  "stream": "stdout",
+  "exit_code": 1,
+  "source": "https://docs.anthropic.com/en/api/errors (529), printed by claude -p",
+  "output": "API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n",
+  "expect": {
+    "code": "rate_limited",
+    "retry_after_s": null
+  }
+}

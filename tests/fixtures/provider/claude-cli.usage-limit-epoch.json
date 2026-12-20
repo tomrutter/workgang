@@ -1,0 +1,12 @@
+{
+  "backend": "cli",
+  "stream": "stdout",
+  "exit_code": 1,
+  "source": "Claude Code's older usage-limit line, '<message>|<reset epoch>', widely quoted in anthropics/claude-code issues (2025)",
+  "output": "Claude AI usage limit reached|{reset_epoch}",
+  "reset_in_s": 5400,
+  "expect": {
+    "code": "rate_limited",
+    "retry_after_s": 5400
+  }
+}
