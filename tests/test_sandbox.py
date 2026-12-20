@@ -1,0 +1,366 @@
+"""The sandboxed profile (T36): container command construction everywhere, a real container when one is available."""
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from conftest import git, run
+
+from workgang import doctor, profiles, sandbox
+from workgang.config import Config
+from workgang.models import Kind, Task
+from workgang.runner import Bridge, RunContext
+from workgang.runner.cli import CliRunner, cli_capabilities
+
+DOCKER = sandbox.Runtime("docker", "/usr/bin/docker", rootless=False, version="29")
+IMAGE = "example.org/agent:1"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_cache():
+    sandbox.clear_cache()
+    yield
+    sandbox.clear_cache()
+
+
+def settings(**kw):
+    return sandbox.Settings(**{"image": IMAGE, **kw})
+
+
+def flag_values(argv, flag):
+    return [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == flag]
+
+
+# ---- the run command ------------------------------------------------------------------------------------------
+def test_run_command_confines_the_session(tmp_path):
+    wt = tmp_path / "wt"
+    common = tmp_path / "repo" / ".git"
+    (common / "hooks").mkdir(parents=True)
+    (common / "config").write_text("[core]\n")
+    env = {"PATH": "/host/bin", "HOME": "/home/me", "LANG": "C.UTF-8", "AGENT_KEY": "sk-secret-value"}
+    host_env = {"PATH": "/usr/bin", "HOME": "/home/me", "DOCKER_HOST": "unix:///x.sock", "GITHUB_TOKEN": "ghp_x"}
+    launch = sandbox.build(DOCKER, settings(network=False, read_paths=("/opt/data",), write_paths=("/srv/cache",)),
+                           ["codex", "exec", "go"], worktree=wt, env=env, common_dir=common, task_id="T7",
+                           ids=(1000, 1001), host_env=host_env)
+    a = launch.argv
+    assert a[:3] == ["/usr/bin/docker", "run", "--rm"] and a[-4:] == [IMAGE, "codex", "exec", "go"]
+    assert flag_values(a, "--network") == ["none"]
+    assert flag_values(a, "--user") == ["1000:1001"]
+    assert flag_values(a, "--cap-drop") == ["ALL"] and "no-new-privileges" in flag_values(a, "--security-opt")
+    assert flag_values(a, "--workdir") == [str(wt)]
+    assert flag_values(a, "--label") == ["workgang.task=T7"] and launch.name.startswith("workgang-T7-")
+    mounts = flag_values(a, "--mount")
+    assert f"type=bind,source={wt},target={wt}" in mounts
+    assert f"type=bind,source={common},target={common}" in mounts
+    assert f"type=bind,source={common / 'config'},target={common / 'config'},readonly" in mounts
+    assert f"type=bind,source={common / 'hooks'},target={common / 'hooks'},readonly" in mounts
+    assert "type=bind,source=/opt/data,target=/opt/data,readonly" in mounts
+    assert "type=bind,source=/srv/cache,target=/srv/cache" in mounts
+    assert len(mounts) == 6       # nothing else from the host
+    # environment: names on the command line, values only in the client's process environment
+    assert sorted(flag_values(a, "--env")) == ["AGENT_KEY", "HOME=/tmp", "LANG"]
+    assert "sk-secret-value" not in " ".join(a)
+    assert launch.env["AGENT_KEY"] == "sk-secret-value" and launch.env["DOCKER_HOST"] == "unix:///x.sock"
+    assert launch.env["PATH"] == "/usr/bin" and "GITHUB_TOKEN" not in launch.env
+    assert "--interactive" not in a
+    assert launch.kill_argv() == ["/usr/bin/docker", "rm", "--force", launch.name]
+
+
+def test_network_is_left_to_the_runtime_only_when_allowed(tmp_path):
+    a = sandbox.build(DOCKER, settings(network=True), ["x"], worktree=tmp_path, ids=(1, 1), interactive=True).argv
+    assert "--network" not in a and "--interactive" in a and "host" not in a
+
+
+def test_user_mapping_per_runtime():
+    podman = sandbox.Runtime("podman", "/usr/bin/podman", rootless=True)
+    assert sandbox.user_args(podman, (1000, 1000)) == ["--userns", "keep-id"]
+    assert sandbox.user_args(sandbox.Runtime("docker", "d", rootless=True), (1000, 1000)) == []
+    assert sandbox.user_args(DOCKER, (501, 20)) == ["--user", "501:20"]
+    assert sandbox.user_args(sandbox.Runtime("podman", "p"), (0, 0)) == ["--user", "0:0"]
+
+
+def test_git_dir_inside_the_worktree_is_not_mounted_twice(tmp_path):
+    (tmp_path / ".git" / "hooks").mkdir(parents=True)
+    ms = sandbox.git_mounts(tmp_path, tmp_path / ".git")
+    assert [m.read_only for m in ms] == [True] and ms[0].target.endswith("hooks")
+    assert sandbox.git_mounts(tmp_path, None) == []
+
+
+@pytest.mark.parametrize("path, why", [("relative/dir", "absolute"), ("/", "whole filesystem"),
+                                       ("/var/run/docker.sock", "socket"), ("/a,b", "commas"),
+                                       ("/run/user/1000/podman/podman.sock", "socket")])
+def test_unsafe_mounts_are_refused(path, why):
+    with pytest.raises(ValueError, match=why):
+        sandbox.mount_problem(path)
+
+
+@pytest.mark.parametrize("table, why", [
+    ("x", "table"), ({"imgae": "x"}, "imgae"), ({"runtime": "lxc"}, "runtime"),
+    ({"read_paths": "/x"}, "read_paths"), ({"write_paths": ["rel"]}, "absolute"), ({"image": 3}, "image")])
+def test_bad_sandbox_settings(table, why):
+    with pytest.raises(ValueError, match=why):
+        sandbox.validate(table)
+
+
+def test_host_only_names_never_enter_the_container():
+    assert sandbox.container_env_names(["PATH", "Path", "HOME", "USERPROFILE", "SYSTEMROOT", "LANG", "DB_URL"]) == \
+        ["DB_URL", "LANG"]
+
+
+# ---- runtime detection ----------------------------------------------------------------------------------------
+class FakeRun:
+    def __init__(self, replies):
+        self.replies, self.calls = replies, []
+
+    def __call__(self, argv, **kw):
+        self.calls.append(argv)
+        rc, out, err = self.replies.get(Path(argv[0]).name + " " + argv[1], (1, "", "unknown"))
+        return SimpleNamespace(returncode=rc, stdout=out, stderr=err)
+
+
+def test_detect_prefers_docker_and_falls_back_to_podman():
+    which = {"docker": "/bin/docker", "podman": "/bin/podman"}.get
+    down = FakeRun({"docker info": (1, "", "Cannot connect to the Docker daemon"),
+                    "podman info": (0, json.dumps({"host": {"security": {"rootless": True}},
+                                                   "version": {"Version": "5.2"}}), "")})
+    rt, why = sandbox.detect(which=which, run=down, use_cache=False)
+    assert rt == sandbox.Runtime("podman", "/bin/podman", True, "5.2") and not why
+    up = FakeRun({"docker info": (0, json.dumps({"ServerVersion": "29", "SecurityOptions": ["name=seccomp"]}), "")})
+    rt, _ = sandbox.detect(which=which, run=up, use_cache=False)
+    assert rt.name == "docker" and not rt.rootless
+    rt, why = sandbox.detect("docker", which=which, run=down, use_cache=False)
+    assert rt is None and why.startswith(sandbox.UNAVAILABLE) and "Docker daemon" in why
+    rt, why = sandbox.detect(which=lambda _n: None, run=down, use_cache=False)
+    assert rt is None and "`docker` not found" in why and "`podman` not found" in why
+
+
+def test_detect_is_cached():
+    which = {"docker": "/bin/docker"}.get
+    r = FakeRun({"docker info": (0, "{}", "")})
+    sandbox.detect(which=which, run=r)
+    sandbox.detect(which=which, run=r)
+    assert len(r.calls) == 1
+
+
+def test_native_windows_reports_the_profile_unavailable(monkeypatch):
+    monkeypatch.setattr(sandbox, "_platform", lambda: "win32")
+    st = sandbox.status(settings())
+    assert not st.available and st.reason.startswith("sandboxed profile unavailable on native Windows")
+    assert sandbox.detect()[0] is None
+
+
+def test_status_needs_an_image():
+    st = sandbox.status(sandbox.Settings())
+    assert not st.available and "security.sandbox.image" in st.reason
+
+
+def fake_runtime(monkeypatch, rt=DOCKER):
+    monkeypatch.setattr(sandbox, "_platform", lambda: "linux")
+    monkeypatch.setattr(sandbox, "detect", lambda *a, **k: (rt, "") if rt else (None, "sandboxed profile "
+                                                                                     "unavailable: no runtime"))
+
+
+# ---- profiles -------------------------------------------------------------------------------------------------
+def cfg_at(tmp_path, text):
+    (tmp_path / ".workgang").mkdir(exist_ok=True)
+    (tmp_path / ".workgang" / "config.toml").write_text(text, encoding="utf-8")
+    return Config.load(tmp_path)
+
+
+SANDBOXED = (f'[security]\nprofile = "sandboxed"\nnetwork = false\nenv = ["DB_URL"]\n'
+             f'[security.sandbox]\nimage = "{IMAGE}"\nread_paths = ["/opt/data"]\n')
+
+
+def test_sandboxed_loads_when_a_runtime_is_available(tmp_path, monkeypatch):
+    fake_runtime(monkeypatch)
+    p = profiles.for_task(cfg_at(tmp_path, SANDBOXED))
+    assert p.name == "sandboxed" and p.restricted and not p.network
+    assert p.sandbox_image == IMAGE and p.sandbox_read == ("/opt/data",)
+    assert profiles.SecurityProfile.from_dict(p.as_dict()) == p
+    assert profiles.sandbox_enforcing(p)
+    assert profiles.sandbox_enforcing(p, cli_capabilities({"preset": "codex"}))
+    from workgang.runner.claude import claude_capabilities
+    assert not profiles.sandbox_enforcing(p, claude_capabilities())
+    assert not profiles.sandbox_enforcing(profiles.SecurityProfile("restricted"))
+
+
+@pytest.mark.parametrize("platform, rt, why", [("linux", None, "no runtime"), ("win32", DOCKER, "native Windows")])
+def test_sandboxed_is_refused_at_start_up_without_a_sandbox(tmp_path, monkeypatch, platform, rt, why):
+    fake_runtime(monkeypatch, rt)
+    monkeypatch.setattr(sandbox, "_platform", lambda: platform)
+    with pytest.raises(ValueError, match=why):
+        cfg_at(tmp_path, SANDBOXED)
+    with pytest.raises(ValueError, match="sandboxed profile unavailable"):    # per kind too
+        cfg_at(tmp_path, f'[security]\nprofile = "restricted"\nkinds = {{ build = "sandboxed" }}\n'
+                         f'[security.sandbox]\nimage = "{IMAGE}"\n')
+    assert profiles.for_task(cfg_at(tmp_path, '[security]\nprofile = "restricted"\n')).name == "restricted"
+
+
+def test_task_detail_says_sandboxed_only_while_enforcing(engine, monkeypatch):
+    fake_runtime(monkeypatch)
+    engine.config.data["security"] = {"profile": "sandboxed", "network": False,
+                                      "sandbox": {"image": IMAGE, "write_paths": ["/srv/cache"]}}
+    engine.config.data["agents"] = {"codex": {"type": "cli", "preset": "codex"}}
+    g = engine.create_goal("Box it", auto_plan=False)
+    p = engine.create_plan(g.id, "Plan", with_planner=False)
+    t = engine.store.update_task(engine.create_task(p.id, "Some work", "build", "").id, agent="codex")
+    sec = profiles.effective(engine, engine.store.task(t.id))
+    assert sec["sandboxed"] is True and sec["available"] and "docker container" in sec["sandbox_note"]
+    assert sec["read"]["anywhere"] is False and "/srv/cache" in sec["write"]["paths"]
+    assert "--network none" in sec["network"]["note"]
+    fake_runtime(monkeypatch, None)
+    sec = profiles.effective(engine, engine.store.task(t.id))
+    assert sec["sandboxed"] is False and "sandboxed profile unavailable" in sec["sandbox_note"]
+
+
+# ---- the CLI backend ------------------------------------------------------------------------------------------
+def test_cli_agents_declare_sandboxed_and_use_their_own_command():
+    assert "sandboxed" in cli_capabilities({"preset": "gemini"}).security_profiles
+    r = CliRunner({"command": ["agent", "--yolo", "{prompt}"], "sandboxed_command": ["agent", "-p", "{prompt}"]})
+    ctx = SimpleNamespace(session_id=None, model="", effort="", cwd=Path("."))
+    assert r._argv(ctx, "P", sandboxed=True) == ["agent", "-p", "P"]      # unresolved: found inside the image
+    assert CliRunner({"command": ["agent", "{prompt}"]})._argv(ctx, "P", sandboxed=True) == ["agent", "P"]
+
+
+def _ctx(tmp_path, security, task_id="T1"):
+    cfg = Config({"security": security})
+    task = Task(id=task_id, plan_id="P1", title="x", kind=Kind.BUILD)
+    events: list = []
+    c = RunContext(task=task, cwd=tmp_path, message="m", session_id=None, allow=[], bridge=Bridge(), config=cfg,
+                   emit=lambda typ, d: events.append((typ, d)), on_session=lambda s: None)
+    return c, events
+
+
+def test_cli_session_fails_clearly_when_the_sandbox_is_unavailable(tmp_path, monkeypatch):
+    fake_runtime(monkeypatch, None)
+    c, _ = _ctx(tmp_path, {"profile": "sandboxed", "sandbox": {"image": IMAGE}})
+    res = run(CliRunner({"command": [sys.executable, "-c", "print(1)"]}, "a").run(c))
+    assert res.is_error and "sandboxed profile unavailable" in res.error
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the sandboxed profile is unavailable on native Windows")
+def test_cli_session_runs_through_the_container_command(tmp_path, monkeypatch, repo):
+    """A stand-in runtime records what Workgang asks it to run, then plays the agent."""
+    fake = tmp_path / "fake-docker"
+    fake.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
+                    "print(json.dumps({'argv': sys.argv[1:], 'env': sorted(os.environ)}))\n"
+                    "print('WORKGANG-RESULT: done')\nprint('ok')\n", encoding="utf-8")
+    fake.chmod(0o755)
+    fake_runtime(monkeypatch, sandbox.Runtime("docker", str(fake)))
+    monkeypatch.setenv("DB_URL", "pg://secret")
+    monkeypatch.setenv("SOME_SECRET", "x")
+    c, events = _ctx(repo, {"profile": "sandboxed", "network": False, "env": ["DB_URL"],
+                            "sandbox": {"image": IMAGE}})
+    res = run(CliRunner({"command": ["agent", "{prompt}"]}, "a").run(c))
+    assert not res.is_error and c.bridge.completed
+    out = "\n".join(d.get("text", "") for typ, d in events if typ == "assistant")
+    seen = json.loads(next(ln for ln in out.splitlines() if ln.startswith("{")))
+    argv = seen["argv"]
+    assert argv[0] == "run" and IMAGE in argv and argv[argv.index(IMAGE) + 1] == "agent"
+    assert flag_values(argv, "--network") == ["none"]
+    assert f"type=bind,source={repo},target={repo}" in flag_values(argv, "--mount")
+    assert "DB_URL" in flag_values(argv, "--env") and "pg://secret" not in json.dumps(argv)
+    assert "DB_URL" in seen["env"] and "SOME_SECRET" not in seen["env"]
+
+
+# ---- doctor ---------------------------------------------------------------------------------------------------
+def test_doctor_checks_the_sandbox_prerequisites(tmp_path):
+    cfg = Config({"security": {"profile": "sandboxed", "sandbox": {"image": IMAGE, "read_paths": ["/no/such"]}},
+                  "agents": {"codex": {"type": "cli", "preset": "codex"}}, "claude": {"runner": "claude"}})
+    which = {"docker": "/bin/docker"}.get
+    ok = FakeRun({"docker info": (0, json.dumps({"ServerVersion": "29"}), ""), "docker image": (1, "", "")})
+    checks = {c.name: c for c in doctor.sandbox_checks(cfg, platform="linux", which=which, run=ok)}
+    assert checks["Sandbox runtime"].status == "ok" and "docker 29" in checks["Sandbox runtime"].detail
+    assert checks["Sandbox image"].status == "warn" and "pull" in checks["Sandbox image"].fix
+    assert checks["Sandbox mount"].status == "warn"
+    assert checks["Sandbox: agent 'claude'"].status == "warn"
+    assert "Sandbox: agent 'codex'" not in checks
+    down = FakeRun({"docker info": (1, "", "Cannot connect")})
+    checks = {c.name: c for c in doctor.sandbox_checks(cfg, platform="linux", which=which, run=down)}
+    assert checks["Sandbox runtime"].status == "fail"
+    win = doctor.sandbox_checks(cfg, platform="win32")
+    assert [c.status for c in win] == ["fail"] and "native Windows" in win[0].detail
+    assert doctor.sandbox_checks(Config({"security": {"profile": "restricted"}})) == []
+    no_image = Config({"security": {"profile": "sandboxed"}})
+    checks = {c.name: c for c in doctor.sandbox_checks(no_image, platform="linux", which=which, run=ok)}
+    assert checks["Sandbox image"].status == "fail"
+
+
+# ---- a real container (skipped when no runtime or no image is available) ---------------------------------------
+CANDIDATE_IMAGES = ("busybox:latest", "mirror.gcr.io/library/busybox:latest",
+                    "public.ecr.aws/docker/library/busybox:latest", "alpine:latest")
+
+
+@pytest.fixture
+def real_sandbox():
+    if sys.platform == "win32":
+        pytest.skip("the sandboxed profile is unavailable on native Windows")
+    rt, why = sandbox.detect(use_cache=False)
+    if rt is None:
+        pytest.skip(why)
+    wanted = os.environ.get("WORKGANG_SANDBOX_TEST_IMAGE")
+    for image in ([wanted] if wanted else CANDIDATE_IMAGES):
+        if sandbox.image_present(rt, image):
+            return rt, image
+    pytest.skip("no test image pulled (set WORKGANG_SANDBOX_TEST_IMAGE, or pull busybox)")
+
+
+SCRIPT = """\
+cat README.md >/dev/null && echo wt-read=ok || echo wt-read=no
+echo hi > from-sandbox.txt && echo wt-write=ok || echo wt-write=no
+cat SECRET >/dev/null 2>&1 && echo outside-read=ok || echo outside-read=no
+cat MAINFILE >/dev/null 2>&1 && echo main-read=ok || echo main-read=no
+echo x > HOOKS/pre-commit 2>/dev/null && echo hook-write=ok || echo hook-write=no
+wget -q -T 3 -O /dev/null http://1.1.1.1/ 2>/dev/null && echo net=ok || echo net=no
+nc -w 3 -z 8.8.8.8 53 2>/dev/null && echo dns=ok || echo dns=no
+env | grep -q HOST_SECRET && echo env-secret=ok || echo env-secret=no
+env | grep -q ALLOWED_VAR && echo env-allowed=ok || echo env-allowed=no
+echo WORKGANG-RESULT: done
+echo checked
+"""
+
+
+def test_real_container_cannot_read_outside_its_mounts_or_reach_the_network(real_sandbox, tmp_path, monkeypatch):
+    rt, image = real_sandbox
+    main = tmp_path / "main"
+    main.mkdir()
+    git(main, "init", "-b", "main")
+    git(main, "config", "user.email", "t@example.com")
+    git(main, "config", "user.name", "Test")
+    (main / "README.md").write_text("hello\n")
+    git(main, "add", "-A")
+    git(main, "commit", "-m", "init")
+    (main / "untracked-main-file.txt").write_text("main checkout, outside the worktree\n")
+    wt = tmp_path / "wt"
+    git(main, "worktree", "add", "-b", "workgang/T1", str(wt))
+    secret = tmp_path / "secret.txt"
+    secret.write_text("top secret\n")
+    hooks = main / ".git" / "hooks"
+    hooks.mkdir(exist_ok=True)
+    assert secret.read_text() and (wt / "README.md").exists()
+    script = (SCRIPT.replace("SECRET", str(secret)).replace("MAINFILE", str(main / "untracked-main-file.txt"))
+              .replace("HOOKS", str(hooks)))
+    monkeypatch.setenv("HOST_SECRET", "nope")
+    monkeypatch.setenv("ALLOWED_VAR", "yes")
+    sandbox.clear_cache()
+    c, events = _ctx(wt, {"profile": "sandboxed", "network": False, "env": ["ALLOWED_VAR"],
+                          "sandbox": {"image": image, "runtime": rt.name}})
+    res = run(CliRunner({"command": ["sh", "-c", script]}, "box").run(c))
+    out = "\n".join(d.get("text", "") for typ, d in events if typ == "assistant")
+    assert not res.is_error, out
+    seen = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln and " " not in ln)
+    assert seen["wt-read"] == "ok" and seen["wt-write"] == "ok", out
+    assert seen["outside-read"] == "no" and seen["main-read"] == "no", out
+    assert seen["hook-write"] == "no", out
+    assert seen["net"] == "no" and seen["dns"] == "no", out
+    assert seen["env-secret"] == "no" and seen["env-allowed"] == "ok", out
+    written = wt / "from-sandbox.txt"
+    assert written.read_text() == "hi\n"
+    if hasattr(os, "getuid") and not rt.rootless:
+        assert written.stat().st_uid == os.getuid()
+    left = subprocess.run([rt.path, "ps", "-aq", "--filter", "label=workgang.task=T1"], capture_output=True,
+                          text=True, check=False).stdout.strip()
+    assert not left        # --rm: no container left behind

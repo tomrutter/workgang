@@ -1,0 +1,154 @@
+# Security profiles
+
+A security profile decides what a session may do beyond Workgang's per-kind allowlists. There are three:
+`trusted-local`, `restricted` and `sandboxed`. Pick one with `security.profile` in `.workgang/config.toml`, and
+override it for a task kind (`[security.kinds]`) or a single task (`[security.tasks]`). The other settings are
+described in [Configuration](configuration.md).
+
+This page says exactly what each profile enforces and what it does not. Where it says "not enforced", a session
+can do that thing, even if Workgang would refuse a tool call that asks for it directly.
+
+!!! warning "Not yet reviewed"
+    The sandboxed profile has not had its independent security review yet (T37, then an outside human review).
+    Until then, treat it as defence in depth, not as a boundary you would trust with hostile code.
+
+## At a glance
+
+| | `trusted-local` | `restricted` | `sandboxed` |
+|---|---|---|---|
+| Who runs the agent | You, on your machine | You, on your machine | A container (Docker or rootless Podman) |
+| Platforms | All | All | Linux and macOS. On native Windows it is reported as "sandboxed profile unavailable" |
+| Agents | All | Claude; agent CLIs with a `restricted_command` | Agent CLIs (`type = "cli"`). Not the Claude backend yet |
+| Reading files | Anything you can read | Anything you can read | Only what is mounted, plus the image's own files |
+| Writing files | Anything you can write | File tools and visible shell writes stay in the worktree. Programs those commands start can write anywhere | Only the worktree, the shared git directory and `write_paths`. Anything else is written inside the container and discarded |
+| Environment variables | All of yours | A minimal set, plus the agent's credentials and `security.env` | The same set as restricted, without host-specific paths |
+| Network | On | On. With `security.network = false`, the network tools are off, but commands can still reach the network | With `security.network = false`, there is no network at all (`--network none`) |
+
+## Refused under every profile
+
+A session's shell commands and web fetches may not call Workgang's own API (the server's port) or run the
+`workgang` CLI. That way, a session can't approve its own permission requests. These checks read the command line
+and work for agents whose tool calls Workgang sees one by one (Claude). The merge gate's write-scope check on the
+real diff also applies under every profile.
+
+## trusted-local
+
+Sessions run as you, with your whole environment. Workgang checks the tools Claude Code would ask about against the
+allowlist. Claude Code's own read-only tools run without a check. A config without `security.profile` runs like
+this and prints a warning at start-up.
+
+## restricted
+
+`workgang init` writes this profile for new projects. What it enforces, for the Claude backend:
+
+- Every tool call is checked against the allowlist, including reads and Claude Code's coordination built-ins.
+  Allow rules in a repository's `.claude/settings` don't count.
+- File tools may write only inside the task worktree. Shell commands may not write to, move into or `cd` into
+  places outside it, as far as the command line shows.
+- Only the minimal environment reaches the session: `PATH`, `HOME`, `TEMP`/`TMP`/`TMPDIR`, `LANG` (and the
+  Windows system variables), Claude Code's credentials for `claude.auth`, and the names in `security.env`.
+- With `security.network = false`: `WebFetch`, `WebSearch`, MCP servers other than Workgang's, `curl`/`wget` and
+  friends, and remote git commands are refused.
+
+What restricted does **not** enforce: it checks what a tool call *says*, not what the program does. A test suite,
+a build script or `python -c` started by an allowed command can read your files, write anywhere you can and reach
+the network. Agent CLIs are confined only by their own `restricted_command` flags.
+
+## sandboxed
+
+The agent process runs in an OCI container (decided in T33). Everything that restricted does still applies to the
+tool calls Workgang can see. On top of that, the operating system enforces the following for the agent **and every
+program it starts**:
+
+### What is enforced
+
+- **Files it can see.** Only these host paths are mounted:
+    - the task worktree, read-write, at the same path as on the host;
+    - the repository's shared git directory (`git rev-parse --git-common-dir`), read-write so the agent can commit;
+      its `config` file and `hooks` folder are mounted **read-only** over it, because both name programs Workgang
+      runs on your machine;
+    - `security.sandbox.read_paths` (read-only) and `security.sandbox.write_paths` (read-write);
+    - a private `/tmp`, also used as `HOME`, which disappears when the container stops.
+
+    Nothing else from your machine is visible: not your home folder, not the main checkout's working files, not
+    other worktrees. Paths that are not absolute, `/` itself and container runtime sockets (`docker.sock`,
+    `podman.sock`) are refused as mounts.
+- **Network.** With `security.network = false` the container gets `--network none`: no route to the internet, your
+  LAN or Workgang's API.
+- **Environment.** Only the restricted profile's variables, the CLI profile's `pass_env` and `env`, and
+  `security.env` are passed in, by name (`--env NAME`), so their values never appear on a command line. `PATH`,
+  `HOME` and the Windows variables come from the image, not from your machine.
+- **User and privileges.** The container runs as your user id (Docker: `--user uid:gid`; rootless Podman:
+  `--userns keep-id`; rootless Docker: the container's root, which is mapped to you), with every Linux capability
+  dropped, `no-new-privileges`, and at most 4096 processes.
+- **Clean-up.** Containers run with `--rm` and a `workgang.task=<id>` label. When a run is cancelled (timeout,
+  take-over, cancel), Workgang removes the container as well as stopping the client.
+- **No silent fallback.** If the profile is asked for (as `security.profile`, or under `kinds` or `tasks`) and
+  the sandbox can't run, Workgang stops at start-up with "sandboxed profile unavailable" and the reason. The task
+  page and the API show a session as sandboxed only while a sandbox is actually confining it.
+
+### What is not enforced
+
+- **The network, by default.** `security.network` is on by default (T33). With it on, the container uses the
+  runtime's default bridge network and can reach the internet and anything your machine can route to. On Docker
+  Desktop (macOS) that includes services on your Mac through `host.docker.internal`, so Workgang's API may be
+  reachable. Set `security.network = false` to cut the container off.
+- **The shared git directory.** The agent can write objects and refs in it, so it can move other branches,
+  including `main`, in the repository's refs. The merge gate still decides what Workgang lands, but a broken ref
+  is possible. It cannot change the repository's `config` or `hooks`.
+- **What you mount.** Anything in `read_paths` or `write_paths` is fully visible to the agent. Never mount your
+  home folder, credentials or a runtime socket.
+- **The image.** Workgang runs the image you name and does not check it. Its own files, and anything it has
+  baked in, are visible to the agent.
+- **Resource use.** There are no CPU, memory or disk limits other than the process limit.
+- **The container runtime.** A container shares the host kernel (on Linux) or the Docker Desktop / Podman machine
+  VM (on macOS). Its isolation is as strong as your runtime's: a kernel or runtime flaw can break it. Rootless
+  Podman or rootless Docker limit the damage of such a flaw to your own user.
+- **Claude sessions.** The Claude backend can't run sandboxed yet, so a task it would run under `sandboxed` is
+  refused with an "unsupported" error (and `workgang doctor` warns). Use an agent CLI profile for sandboxed tasks,
+  or set those task kinds to `restricted`.
+- **Native Windows.** There is no sandbox on native Windows in this version. Use `restricted` there.
+
+### Setting it up
+
+1. Install Docker (Docker Desktop on macOS) or rootless Podman, and check that `docker info` (or `podman info`)
+   works without `sudo`. On macOS, the worktree folder (`git.worktree_root`) must be under a folder that Docker
+   Desktop shares (`/Users` by default).
+2. Build an image with your agent CLI and `git` installed, for example:
+
+    ```dockerfile
+    FROM node:22-slim
+    RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+        && rm -rf /var/lib/apt/lists/* && npm install -g @openai/codex
+    ```
+
+3. Configure it:
+
+    ```toml
+    [security]
+    profile = "sandboxed"
+    network = false              # no network in the container; leave it out to keep the network on
+    env = ["DATABASE_URL"]       # extra variables the agent gets
+
+    [security.sandbox]
+    image = "my-agent:1"         # required
+    runtime = "auto"             # auto (Docker, then Podman), docker or podman
+    read_paths = []              # extra host paths, mounted read-only
+    write_paths = []             # extra host paths, mounted read-write
+
+    [agents.codex]
+    type = "cli"
+    preset = "codex"
+    pass_env = ["OPENAI_API_KEY"]
+    # sandboxed_command = [...]  # optional: a different command inside the container (default: `command`)
+    ```
+
+    An agent that needs the network to reach its model provider needs `security.network = true`.
+
+4. Run `workgang doctor`. It checks the platform, that the runtime is reachable, that the image is set and pulled
+   (a container without a network can't pull it), that the mounts exist, and which configured agents can't run in
+   the sandbox.
+
+Inside the container, the CLI runs its profile's `sandboxed_command` (or `sandboxed_resume_command` to resume) if
+set, otherwise its normal `command`. The container, not the CLI's own flags, does the confining. The `restricted_command`
+is not used.
