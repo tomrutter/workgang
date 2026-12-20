@@ -353,3 +353,89 @@ def test_control_key_guards_changes_but_not_reads(engine):
     app = create_app(engine, start_engine=False, port=8765)
     with TestClient(app, base_url="http://127.0.0.1:8765") as c:
         assert c.put("/api/settings", json={"max_parallel": 2}).status_code == 200
+
+
+# ---- the effective profile, shown on the task page and in GET /api/tasks/<id> (T35) ----------------------------
+def _task(engine, kind="build", agent=""):
+    g = engine.create_goal("Show it", auto_plan=False)
+    p = engine.create_plan(g.id, "Plan", with_planner=False)
+    t = engine.create_task(p.id, "Some work", kind, "")
+    if agent:
+        t = engine.store.update_task(t.id, agent=agent)
+    return t
+
+
+def _detail(engine, task_id):
+    pytest.importorskip("httpx")
+    from starlette.testclient import TestClient
+
+    from workgang.server import create_app
+    app = create_app(engine, start_engine=False, port=8765, control_key="k-" + os.urandom(8).hex())
+    with TestClient(app, base_url="http://127.0.0.1:8765") as c:
+        r = c.get(f"/api/tasks/{task_id}")      # a read: no control key needed
+        assert r.status_code == 200
+        return r.json()
+
+
+def test_task_detail_shows_the_restricted_profile_with_env_names_but_never_values(engine, repo, monkeypatch):
+    cfg = repo / ".workgang" / "config.toml"
+    cfg.write_text(cfg.read_text() + RESTRICTED + 'network = false\nenv = ["DATABASE_URL", "NOT_SET_ANYWHERE"]\n')
+    engine.config = Config.load(repo)
+    monkeypatch.setenv("DATABASE_URL", "postgres://user:hunter2-db@db")
+    monkeypatch.setenv("SOME_OTHER_SECRET", "hunter2-other")
+    monkeypatch.delenv("NOT_SET_ANYWHERE", raising=False)
+    t = _task(engine)
+    engine.grant_permission(pattern="Bash(make test*)", scope="task", task_id=t.id, by="Tom")
+    d = _detail(engine, t.id)
+    sec = d["security"]
+    assert sec["profile"] == "restricted" and sec["available"] and sec["supported_by_agent"]
+    assert sec["sandboxed"] is False and sec["sandbox_note"].startswith("not sandboxed")
+    assert sec["read"]["anywhere"] is True
+    assert sec["write"]["paths"] == [str(engine.git.worktree_path(t.id))] and sec["write"]["shell_checked"]
+    assert sec["network"]["tools"] is False and "WebFetch" in sec["tools"]["off"]
+    assert sec["tools"]["allow"] == engine.allow_for(engine.store.task(t.id))
+    assert "TodoWrite" in sec["tools"]["unchecked"] and "Read" not in sec["tools"]["unchecked"]
+    env = sec["env"]
+    assert env["all"] is False and "DATABASE_URL" in env["names"] and "PATH" in env["names"]
+    assert "SOME_OTHER_SECRET" not in env["names"] and env["missing"] == ["NOT_SET_ANYWHERE"]
+    assert [g["pattern"] for g in sec["grants"]] == ["Bash(make test*)"]
+    assert "hunter2" not in json.dumps(d)
+
+
+def test_trusted_local_lists_every_name_and_no_value(engine, monkeypatch):
+    monkeypatch.setenv("SOME_OTHER_SECRET", "hunter2-other")
+    t = _task(engine)
+    d = _detail(engine, t.id)
+    sec = d["security"]
+    assert sec["profile"] == "trusted-local" and sec["sandboxed"] is False
+    assert sec["env"]["all"] is True and "SOME_OTHER_SECRET" in sec["env"]["names"]
+    assert sec["network"]["tools"] is True and not sec["tools"]["off"]
+    assert "Read" in sec["tools"]["unchecked"] and not sec["write"]["shell_checked"]
+    assert "hunter2" not in json.dumps(d)
+
+
+@pytest.mark.parametrize("name", ["trusted-local", "restricted", "sandboxed"])
+def test_never_shown_as_sandboxed_while_no_sandbox_enforces(engine, name):
+    """No sandbox exists before T36: whatever the profile is called, even "sandboxed" (which the config loader
+    refuses, so set it behind its back here), the session is reported as not sandboxed."""
+    engine.config.data["security"] = {"profile": name}
+    t = _task(engine)
+    sec = _detail(engine, t.id)["security"]
+    assert sec["profile"] == name and sec["sandboxed"] is False
+    assert "not sandboxed" in sec["sandbox_note"]
+    if name == "sandboxed":
+        assert sec["available"] is False and sec["supported_by_agent"] is False
+        assert "T36" in sec["sandbox_note"]
+
+
+def test_cli_agent_profile_says_its_tool_calls_are_not_checked(engine, monkeypatch):
+    engine.config.data["agents"] = {"codex": {"type": "cli", "preset": "codex", "pass_env": ["OPENAI_API_KEY"],
+                                              "restricted_command": ["codex", "--sandbox"]}}
+    engine.config.data["security"] = {"profile": "restricted"}
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-hunter2")
+    t = _task(engine, agent="codex")
+    sec = profiles.effective(engine, engine.store.task(t.id))
+    assert sec["backend"] == "cli" and sec["tool_gating"] == "none"
+    assert sec["tools"]["checked"] is False and not sec["tools"]["unchecked"]
+    assert not sec["write"]["shell_checked"] and "merge gate" in sec["write"]["note"]
+    assert "OPENAI_API_KEY" in sec["env"]["names"] and "sk-hunter2" not in json.dumps(sec)
