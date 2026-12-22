@@ -30,7 +30,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from .. import procs, profiles, sandbox
-from ..gitops import Git
+from ..gitops import check_linked_worktree
 from ..models import EFFORTS
 from .host import LegacyRunner
 from .protocol import (USER_QUESTION, Capabilities, Host, SessionRef, SessionSpec, StreamSession, Summary,
@@ -227,15 +227,14 @@ class CliBackend(LegacyRunner):
                 argv[0] = exe
         return argv
 
-    def _write_briefing(self, cwd: Path, message: str, role: str) -> Path:
+    def _write_briefing(self, cwd: Path, message: str, role: str, git: dict[str, Any] | None = None) -> Path:
         path = cwd / BRIEFING
         text = message + "\n" + (REVIEW_CONTRACT if role == "reviewer" else CONTRACT)
         path.write_text(text, encoding="utf-8", newline="\n")
         try:
-            g = Git(cwd)
-            common = Path(g.out("rev-parse", "--git-common-dir", cwd=cwd))
-            if not common.is_absolute():
-                common = (cwd / common).resolve()
+            _wt, common = git_dirs(git, Path(cwd))   # Workgang's record, never git discovery in the worktree (C1)
+            if common is None:
+                return path
             excl = common / "info" / "exclude"
             excl.parent.mkdir(parents=True, exist_ok=True)
             have = excl.read_text(encoding="utf-8") if excl.exists() else ""
@@ -248,7 +247,8 @@ class CliBackend(LegacyRunner):
 
     async def _produce(self, s: StreamSession, spec: SessionSpec, host: Host, ref: str | None, message: str) -> None:
         cwd = spec.cwd
-        self._write_briefing(cwd, message, spec.role)
+        git = (spec.security or {}).get("git")
+        self._write_briefing(cwd, message, spec.role, git)
         mode = str(self.profile.get("prompt_mode") or "file")
         instruction = (f"Read {BRIEFING} in the current directory and do what it says. "
                        "End with the report it asks for.")
@@ -268,7 +268,7 @@ class CliBackend(LegacyRunner):
         if boxed:
             try:
                 launch = await asyncio.to_thread(_sandbox_launch, security, argv, Path(cwd), env, spec.task_id,
-                                                 mode == "stdin")
+                                                 mode == "stdin", git)
             except ValueError as e:
                 s.fail("backend_error", str(e))
                 return
@@ -343,22 +343,42 @@ class CliBackend(LegacyRunner):
             s.fail("no_signal", f"the agent ended without a `{MARK}` line. Its last output:\n{text[-1500:]}")
 
 
+def git_dirs(git: dict[str, Any] | None, cwd: Path) -> tuple[Path, Path | None]:
+    """The worktree and the git common dir of a run, for the sandbox's mounts and the briefing's exclude entry
+    (security finding C1). ``git`` is the engine's record (``SessionSpec.security["git"]``: ``worktree``, ``gitdir``,
+    ``common_dir``, or ``refused``); it is checked again against the worktree's ``.git`` file, and ValueError says
+    why when that file was changed. Never asks git inside the worktree, whose ``.git`` file and the git directory it
+    names are the session's to write. Without a record (a run outside the engine): ``cwd``'s own ``.git`` directory,
+    or the common dir of a linked worktree whose git directories pass ``check_linked_worktree``'s structural check;
+    anything else gets no git directory at all."""
+    if git:
+        if git.get("refused"):
+            raise ValueError(f"refused to start: {git['refused']}")
+        worktree, common, gitdir = Path(git["worktree"]), Path(git["common_dir"]), Path(git["gitdir"])
+        try:
+            check_linked_worktree(worktree, common, gitdir)
+        except (ValueError, OSError) as e:
+            raise ValueError(f"refused to start: the worktree's .git file was changed ({e})") from None
+        return worktree, common
+    dotgit = Path(cwd) / ".git"
+    if dotgit.is_dir() and not dotgit.is_symlink():
+        return Path(cwd), dotgit.resolve()
+    try:
+        return Path(cwd), check_linked_worktree(Path(cwd))[1]
+    except (ValueError, OSError):
+        return Path(cwd), None
+
+
 def _sandbox_launch(security: Any, argv: list[str], cwd: Path, env: dict[str, str], task_id: str,
-                    interactive: bool) -> sandbox.Launch:
+                    interactive: bool, git: dict[str, Any] | None = None) -> sandbox.Launch:
     """The container command for a sandboxed run; ValueError (with "sandboxed profile unavailable") when the
-    sandbox can't run here."""
+    sandbox can't run here, or when the worktree's .git file no longer names the git directory Workgang created.
+    The mounts come from Workgang's record (``git_dirs``), never from git discovery in the worktree (C1)."""
     settings = sandbox.settings_of(security)
     st = sandbox.status(settings)
     if not st.available or st.runtime is None:
         raise ValueError(st.reason)
-    git_dir = sandbox.common_dir_of(cwd)
-    worktree = cwd
-    if git_dir is not None:
-        try:
-            top = Git(cwd).out("rev-parse", "--show-toplevel", cwd=cwd).strip()
-            worktree = Path(top) if top else cwd
-        except Exception:
-            worktree = cwd
+    worktree, git_dir = git_dirs(git, cwd)
     return sandbox.build(st.runtime, settings, argv, worktree=worktree, cwd=cwd, env=env, common_dir=git_dir,
                          task_id=task_id, interactive=interactive)
 

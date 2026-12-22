@@ -2580,3 +2580,72 @@ def test_unknown_cost_run_with_no_allowance_fills_a_cap_set_afterwards(engine):
     assert engine.capacity_reason() is None
     run(engine.wait_idle())
     assert engine.store.task(b.id).status == Status.DONE
+
+
+# ---- a session redirects its worktree's .git file (security finding C1, T115) ---------------------------------
+def plant_gitdir(at, repo, marker, config=""):
+    """A git directory a session can build with file writes alone: the repository's objects through ``alternates``,
+    a branch at main's tip, and a ``commit-msg`` hook (through ``core.hooksPath``) that appends every commit message
+    to ``marker``. Pointing a worktree's ``.git`` file at it makes git commit there and run that hook."""
+    import os
+    from pathlib import Path
+    common = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    (at / "objects" / "info").mkdir(parents=True)
+    (at / "refs" / "heads").mkdir(parents=True)
+    (at / "objects" / "info" / "alternates").write_text(common.joinpath("objects").as_posix() + "\n", newline="\n")
+    (at / "HEAD").write_text("ref: refs/heads/planted\n", newline="\n")
+    (at / "refs" / "heads" / "planted").write_text(git(repo, "rev-parse", "main") + "\n", newline="\n")
+    hooks = at / "hk"
+    hooks.mkdir()
+    hook = hooks / "commit-msg"
+    hook.write_text(f'#!/bin/sh\ncat "$1" >> "{Path(marker).as_posix()}"\n', newline="\n")
+    os.chmod(hook, 0o755)
+    (at / "config").write_text(f"[core]\n\trepositoryformatversion = 0\n\tbare = false\n"
+                               f"\thooksPath = {hooks.as_posix()}\n{config}", newline="\n")
+    return at
+
+
+def test_redirected_worktree_git_file_is_refused_and_parks_the_task(engine, repo, tmp_path):
+    import subprocess
+    from workgang.gitops import WorktreeTampered
+    p = plan_of(engine)
+    marker = tmp_path / "hook-ran.txt"
+    evil = plant_gitdir(tmp_path / "evilgit", repo, marker)
+    # the session writes .git as the Write tool would; its own closing commit then goes to the planted gitdir
+    t = engine.create_task(p.id, "Feature", "build",
+                           f"fake: write work.txt hello\nfake: write .git gitdir: {evil.as_posix()}")
+    run(engine.wait_idle())
+    task = engine.store.task(t.id)
+    assert task.status == Status.ERROR, task.status
+    (item,) = engine.store.inbox(task_id=t.id)
+    assert item.type == InboxType.ERROR and item.payload["kind"] == "worktree_tampered"
+    assert ".git file no longer names the git directory Workgang created" in item.payload["reason"]
+    assert "delete the worktree folder and retry" in item.payload["reason"]
+    (ev,) = [e for e in engine.store.events(t.id) if e["type"] == "worktree_tampered"]
+    assert str(evil) in ev["data"]["detail"]
+    # Workgang never committed through the planted gitdir: its hook saw only the session's own commit
+    assert "Workgang-Task" not in (marker.read_text() if marker.exists() else "")
+    assert not (repo / "work.txt").exists() and "work.txt" not in git(repo, "log", "main", "--name-only")
+    assert "Workgang-Task" not in git(repo, "log", "--all", "--format=%B")
+    wt = engine.git.worktree_path(t.id)
+    with pytest.raises(WorktreeTampered):     # nor any other git call in that worktree (the UI's diff here)
+        engine.git.diff(t.id)
+    # a retry is refused before any session starts, and the one inbox item stays
+    runs = len(engine.store.runs(task_id=t.id))
+    run(engine.task_action(t.id, "retry"))
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.ERROR
+    assert [i.payload["kind"] for i in engine.store.inbox(task_id=t.id)] == ["worktree_tampered"]
+    assert len(engine.store.runs(task_id=t.id)) == runs
+    assert "Workgang-Task" not in (marker.read_text() if marker.exists() else "")
+    # control: the plant was armed. A git that trusts the .git file runs the session's hook
+    subprocess.run(["git", "commit", "--allow-empty", "-qm", "control commit"], cwd=wt, check=True,
+                   capture_output=True)
+    assert "control commit" in marker.read_text()
+    # the way out the item names: delete the worktree folder and retry; a fresh worktree comes from the branch
+    import shutil
+    from workgang.gitops import _rm_readonly
+    shutil.rmtree(wt, onerror=_rm_readonly)
+    run(engine.task_action(t.id, "retry"))
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE

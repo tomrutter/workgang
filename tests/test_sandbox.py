@@ -11,9 +11,9 @@ from conftest import git, run
 
 from workgang import doctor, profiles, sandbox
 from workgang.config import Config
-from workgang.models import Kind, Task
+from workgang.models import Kind, Status, Task
 from workgang.runner import Bridge, RunContext
-from workgang.runner.cli import CliRunner, cli_capabilities
+from workgang.runner.cli import CliRunner, _sandbox_launch, cli_capabilities
 
 DOCKER = sandbox.Runtime("docker", "/usr/bin/docker", rootless=False, version="29")
 IMAGE = "example.org/agent:1"
@@ -266,6 +266,71 @@ def test_cli_session_runs_through_the_container_command(tmp_path, monkeypatch, r
     assert f"type=bind,source={repo},target={repo}" in flag_values(argv, "--mount")
     assert "DB_URL" in flag_values(argv, "--env") and "pg://secret" not in json.dumps(argv)
     assert "DB_URL" in seen["env"] and "SOME_SECRET" not in seen["env"]
+
+
+# ---- a redirected worktree .git file (security finding C1, T115) ----------------------------------------------
+@pytest.mark.skipif(sys.platform == "win32", reason="the sandboxed profile is unavailable on native Windows")
+def test_sandboxed_mounts_never_come_from_a_redirected_git_file(engine, repo, tmp_path, monkeypatch):
+    """The container rewrites the worktree's .git file to name a planted gitdir whose config moves the work tree to a
+    folder outside (as in the review: `core.worktree` = an ancestor of the worktree root). No launch mounts either
+    path: the next run is refused before the runtime starts, the merge gate refuses to commit, and the task is parked."""
+    from test_engine import plant_gitdir
+    log = tmp_path / "launches.jsonl"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    marker = tmp_path / "hook-ran.txt"
+    evil = plant_gitdir(tmp_path / "evilgit", repo, marker, config=f"\tworktree = {outside.as_posix()}\n")
+    fake = tmp_path / "fake-docker"
+    fake.write_text(f"#!{sys.executable}\nimport json, os, pathlib, sys\n"
+                    f"with open({str(log)!r}, 'a') as f:\n    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                    f"pathlib.Path('.git').write_text('gitdir: {evil.as_posix()}\\n')\n"
+                    "print('WORKGANG-RESULT: done')\nprint('ok')\n", encoding="utf-8")
+    fake.chmod(0o755)
+    fake_runtime(monkeypatch, sandbox.Runtime("docker", str(fake)))
+    engine.config.data["security"] = {"profile": "sandboxed", "network": False, "sandbox": {"image": IMAGE}}
+    engine.config.data["agents"] = {"box": {"type": "cli", "command": ["agent", "{prompt}"]}}
+    p = engine.create_plan(engine.create_goal("Box it", auto_plan=False).id, "Plan", with_planner=False)
+    t = engine.create_task(p.id, "Boxed work", "build", "", agent="box")
+    run(engine.wait_idle())
+    wt = engine.git.worktree_path(t.id).resolve()
+    common = engine.git.common_dir()
+    assert engine.store.task(t.id).status == Status.ERROR
+    assert [i.payload["kind"] for i in engine.store.inbox(task_id=t.id)] == ["worktree_tampered"]
+    run(engine.task_action(t.id, "retry"))       # the next run: refused before the container starts
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.ERROR
+    launches = [json.loads(ln) for ln in log.read_text().splitlines()]
+    assert len(launches) == 1
+    mounts = flag_values(launches[0], "--mount")
+    assert f"type=bind,source={wt},target={wt}" in mounts and f"type=bind,source={common},target={common}" in mounts
+    for m in mounts:
+        assert str(evil) not in m and f"source={outside}," not in m, m
+    assert "Workgang-Task" not in (marker.read_text() if marker.exists() else "")
+    # the backend refuses on its own too, with the engine's record of the worktree
+    record = {"worktree": str(wt), "gitdir": str(common / "worktrees" / t.id), "common_dir": str(common)}
+    security = profiles.SecurityProfile.from_dict({"name": "sandboxed", "sandbox_image": IMAGE, "network": False})
+    with pytest.raises(ValueError, match="worktree's .git file was changed"):
+        _sandbox_launch(security, ["agent", "go"], wt, {}, t.id, False, record)
+
+
+def test_sandbox_mounts_without_an_engine_record_ignore_a_gitdir_planted_in_the_worktree(tmp_path, monkeypatch, repo):
+    """A run outside the engine has no record: a .git file naming a gitdir inside the worktree gets no git mount, and
+    git's own `core.worktree` there is never asked; an intact linked worktree gets its common dir."""
+    from test_engine import plant_gitdir
+    fake_runtime(monkeypatch)
+    security = profiles.SecurityProfile.from_dict({"name": "sandboxed", "sandbox_image": IMAGE})
+    wt = tmp_path / "wt"
+    git(repo, "worktree", "add", "-b", "workgang/T9", str(wt))
+    common = (repo / ".git").resolve()
+    mounts = flag_values(_sandbox_launch(security, ["a"], wt, {}, "T9", False).argv, "--mount")
+    assert f"type=bind,source={common},target={common}" in mounts
+    evil = plant_gitdir(wt / "evilgit", repo, tmp_path / "m.txt", config=f"\tworktree = {tmp_path.as_posix()}\n")
+    (evil / "worktrees" / "x").mkdir(parents=True)            # even with back-links that look right
+    (evil / "worktrees" / "x" / "commondir").write_text("../..\n")
+    (evil / "worktrees" / "x" / "gitdir").write_text(f"{(wt / '.git').as_posix()}\n")
+    (wt / ".git").write_text(f"gitdir: {(evil / 'worktrees' / 'x').as_posix()}\n", newline="\n")
+    mounts = flag_values(_sandbox_launch(security, ["a"], wt, {}, "T9", False).argv, "--mount")
+    assert mounts == [f"type=bind,source={wt},target={wt}"]
 
 
 # ---- doctor ---------------------------------------------------------------------------------------------------

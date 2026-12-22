@@ -14,7 +14,7 @@ from typing import Any
 from . import context as ctxmod
 from . import auth, contracts, dag, evidence, faults, integration, ledger, merge, permissions, planlint, procs, profiles, redact, scopes, specs
 from .config import DEFAULT_TOML, Config
-from .gitops import Git, GitError
+from .gitops import Git, GitError, WorktreeTampered
 from .models import (ACTIVE, HUMAN_KINDS, TERMINAL, Goal, InboxType, Kind, Mode, Plan, Status, Task)
 from .questions import answer_of, format_answers
 from .github import GitHubCli, GitHubError
@@ -201,6 +201,7 @@ class Schedule:
 # git could not read a file another process still holds open (Windows), or was refused it for a moment
 _FILE_BUSY = re.compile(r"unable to access '|being used by another process|Permission denied", re.IGNORECASE)
 GIT_BUSY_RETRIES = 3
+TAMPERED = "worktree_tampered"   # the inbox item kind for a refused, redirected worktree .git file (C1)
 
 
 class Engine:
@@ -212,6 +213,7 @@ class Engine:
         self.config = config or Config.load(self.repo)
         wt_root = self.config.get("git.worktree_root") or None
         self.git = Git(self.repo, self.config.get("git.main_branch", "main"), Path(wt_root) if wt_root else None)
+        self.git.on_tampered = self._worktree_tampered   # C1: a redirected worktree .git file parks its task
         self.store = Store(self.fdir / "state.db")
         self.store.redactor = redact.for_config(lambda: self.config)   # secrets redacted on event write (T12)
         # the default agent backend (T38 decision 5: agents.default, or the claude.runner alias)
@@ -239,6 +241,8 @@ class Engine:
         self._backends: dict[str, AgentBackend] = {}  # per [agents.<name>] profile
         self._stop_by: dict[str, str] = {}            # why a run is being stopped: user | takeover
         self._cap_hits: dict[str, dict[str, Any]] = {}  # task id -> allowance its last run used up (T45)
+        self._tampered: dict[str, tuple[str, str]] = {}  # task id -> (worktree, detail): a refused .git file (C1)
+        self._aloop: asyncio.AbstractEventLoop | None = None   # the scheduler's loop, for calls from git's threads
         if self.config.get("gate.reviewer") or self.config.get("gate.reviewer_agent"):
             self.reviewer_backend()                   # T38 decision 4: refuse a reviewer that can't review
         if self.config.get("plan.critique"):
@@ -1407,6 +1411,7 @@ class Engine:
         return out
 
     async def tick(self) -> list[str]:
+        self._aloop = asyncio.get_running_loop()
         self.refresh()
         if self._reclaim:
             self._reclaim_runs()
@@ -1550,6 +1555,7 @@ class Engine:
         try:
             backend = self.backend_for(t)
             cwd, lost = await asyncio.to_thread(self._worktree_for, t)
+            await asyncio.to_thread(self.git.worktree_git, cwd)   # C1: never start on a redirected .git file
             if lost:
                 pending = "\n\n".join([lost, *([pending] if pending else [])])
             if t.consumes:   # T26: record which version of each consumed contract this run builds on
@@ -1711,11 +1717,19 @@ class Engine:
         if caps is not None:      # T40: never pass a backend a value it can't use
             model = model if caps.model_selection else ""
             effort = effort if effort in caps.efforts else ""
+        security = profiles.for_task(self.config, task).as_dict()
+        # C1: the worktree and git directories as Workgang created them, for backends that need them (the sandbox's
+        # mounts, the briefing's exclude entry), so none of them asks git inside the session-writable worktree
+        try:
+            record = self.git.worktree_record(cwd)
+        except GitError as e:
+            record = {"refused": str(e)}
+        if record is not None:
+            security["git"] = record
         return SessionSpec(task_id=task.id, cwd=cwd, message=message, role=role, model=model, effort=effort,
                            budget_usd=self.budget_for(task), write_scope=self.effective_scope(task),
                            scope_always=self.scope_always(), allow=self.allow_for(task),
-                           timeouts=Timeouts.from_config(self.config), task=task,
-                           security=profiles.for_task(self.config, task).as_dict())
+                           timeouts=Timeouts.from_config(self.config), task=task, security=security)
 
     def _host(self, task: Task, spec: SessionSpec) -> BridgeHost:
         """The engine side of a run (``Host``): Workgang's permission decision with the user's grants (T31), the
@@ -2024,7 +2038,8 @@ class Engine:
         running, it goes back to ready like a lost run end (``_reclaim_runs``), at most ``GIT_BUSY_RETRIES`` times in
         a row, instead of into error (T91)."""
         t = self.store.task(task_id)
-        if not (isinstance(error, GitError) and t is not None and t.status == Status.RUNNING
+        if not (isinstance(error, GitError) and not isinstance(error, WorktreeTampered) and t is not None
+                and t.status == Status.RUNNING
                 and (merge.is_transient(error) or _FILE_BUSY.search(str(error)))):
             return False
         n = self._git_busy_count.get(task_id, 0) + 1
@@ -2200,6 +2215,14 @@ class Engine:
         t = self.store.task(task_id)
         if t is None:
             return
+        if (extra or {}).get("kind") != TAMPERED:
+            # C1: the failure that follows a refused .git file (a failed merge, a crashed run) never replaces the
+            # inbox item that says what happened
+            if task_id in self._tampered and self._tampered_item(task_id) is None:
+                self._park_tampered(task_id)
+            if self._tampered_item(task_id) is not None:
+                self.store.emit("error", {"error": error[:2000]}, task_id=task_id)
+                return
         with self.store.transaction():   # all or nothing: never an error status without its inbox item (T91)
             if t.status != Status.ERROR:
                 first = next((line for line in error.splitlines() if line.strip()), "failed")
@@ -2208,6 +2231,69 @@ class Engine:
             self.store.close_inbox_for(task_id)
             self.store.add_inbox(task_id, InboxType.ERROR, {"kind": "error", "reason": error[:20_000], **(extra or {})})
             self.store.emit("error", {"error": error[:2000]}, task_id=task_id)
+
+    def _tampered_item(self, task_id: str) -> Any:
+        return next((it for it in self.store.inbox(task_id=task_id)
+                     if it.type == InboxType.ERROR and it.payload.get("kind") == TAMPERED), None)
+
+    def _worktree_tampered(self, task_id: str, worktree: Path, detail: str) -> None:
+        """``Git.on_tampered`` (security finding C1): a worktree's ``.git`` file no longer names the git directory
+        Workgang created, so every git call there and every sandboxed launch is refused. Called by git, often in a
+        worker thread and inside a store transaction the refusal then rolls back, so the task is parked from the
+        scheduler's loop (``_park_tampered``); a ``_fail`` that comes first parks it with this item instead."""
+        self._tampered[task_id] = (str(worktree), detail)
+        try:
+            loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = self._aloop
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(self._park_tampered_soon, task_id)
+                return
+            except RuntimeError:    # closed meanwhile
+                pass
+        self._park_tampered_soon(task_id)
+
+    def _park_tampered_soon(self, task_id: str) -> None:
+        try:
+            self._park_tampered(task_id)
+        finally:
+            self._tampered.pop(task_id, None)
+
+    def _park_tampered(self, task_id: str) -> None:
+        """Record a refused worktree (``_worktree_tampered``), stop the task's live session and park the task in error
+        with an inbox item that says what to check. Once per refusal: nothing happens while that item is open."""
+        if task_id not in self._tampered:
+            return
+        worktree, detail = self._tampered[task_id]
+        text = (f"Workgang refused to run git in {worktree}: its .git file no longer names the git directory "
+                f"Workgang created ({detail}). A session can write that file, and a redirected one would make "
+                "Workgang's own git calls run the session's hooks and config on this computer, or change what the "
+                "sandbox mounts. Nothing was committed, rebased or merged from this worktree since the change.\n\n"
+                "Look at the worktree's .git file and any folder it names before you do anything else. Then cancel "
+                "or reject the task, or delete the worktree folder and retry: Workgang creates a fresh worktree "
+                "from the task's branch.")
+        data = {"worktree": worktree, "detail": detail[:2000]}
+        t = self.store.task(task_id)
+        if t is None:   # the integration worktree, or a folder no task owns
+            self.store.emit("worktree_tampered", data, actor="system",
+                            reason=f"refused git in {Path(worktree).name}: its .git file was changed")
+            self.warnings.append(text)
+            return
+        if self._tampered_item(task_id) is not None:
+            return
+        with self.store.transaction():
+            self.store.emit("worktree_tampered", data, task_id=task_id, actor="system",
+                            reason="refused git in the task's worktree: its .git file was changed")
+            self._fail(task_id, text, extra={"kind": TAMPERED, **data}, actor="system")
+        run = self.running.get(task_id)
+        if run is not None and not run.done():   # its session may still be writing into the worktree
+            def stop() -> None:
+                self._track(asyncio.ensure_future(self._stop_run(task_id, by="system")))
+            try:
+                run.get_loop().call_soon_threadsafe(stop)
+            except RuntimeError:     # the loop is closed: nothing left to stop
+                pass
 
     # ==== proposals (planner output) ===========================================================
     def _drafts_of(self, task_id: str) -> list[str]:

@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import evidence, faults, scopes
 from .github import GitHubError
-from .gitops import TAG_PREFIX, GateResult, LandResult
+from .gitops import TAG_PREFIX, GateResult, LandResult, WorktreeTampered
 from .models import InboxType, Status
 from .store import CANCEL_NONE, CANCEL_TAKEOVER, CANCEL_USER
 
@@ -120,6 +120,8 @@ TRANSIENT = re.compile(
 
 
 def is_transient(error: BaseException | str) -> bool:
+    if isinstance(error, WorktreeTampered):   # C1: a refusal, never retried
+        return False
     if isinstance(error, (subprocess.TimeoutExpired, TimeoutError)):
         return True
     if isinstance(error, sqlite3.OperationalError) and "locked" in str(error):

@@ -266,20 +266,6 @@ def git_mounts(worktree: Path, common_dir: Path | None) -> list[Mount]:
     return mounts
 
 
-def common_dir_of(worktree: Path, run: Callable[..., Any] = subprocess.run) -> Path | None:
-    """``git rev-parse --git-common-dir`` for the worktree, absolute; None outside a git checkout."""
-    try:
-        p = run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=str(worktree),
-                capture_output=True, text=True, timeout=30, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    out = (p.stdout or "").strip()
-    if p.returncode != 0 or not out:
-        return None
-    path = Path(out)
-    return path if path.is_absolute() else (worktree / path).resolve()
-
-
 def mounts_for(settings: Settings, worktree: Path, common_dir: Path | None) -> list[Mount]:
     worktree = Path(worktree)
     out = [Mount(str(worktree), str(worktree))]
