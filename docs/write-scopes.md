@@ -20,7 +20,7 @@ The merge gate looks at the branch's diff, after the session has run. It decides
 
 - **Stop reads.** With the default allowlists, sessions can read any file your user account can, inside or outside the repository: `Read`, `Glob`, `Grep` and `Bash(cat *)` are allowed with no path restriction.
 - **Stop network calls.** A session can reach the network through any tool or command it is allowed to run, such as a test suite or `npm run`.
-- **Stop writes outside the worktree through shell commands.** Edit-family tools are confined to the worktree, but an allowed command such as `Bash(uv run*)` runs a program with your user's rights, and that program can write anywhere. Those writes never show up in the branch's diff, so the gate can't see them.
+- **Stop writes outside the worktree through shell commands.** Edit-family tools are confined to the worktree, but an allowed command such as `Bash(uv run pytest*)` runs a program with your user's rights, and that program can write anywhere. Those writes never show up in the branch's diff, so the gate can't see them.
 - **Undo external side effects.** Anything a session did beyond its branch (deleted files elsewhere, pushed to a remote, called an API, spent money on a service) has already happened by the time the gate runs.
 - **See ignored files.** The gate checks what git commits. Files matched by `.gitignore` inside the worktree are not part of the diff.
 

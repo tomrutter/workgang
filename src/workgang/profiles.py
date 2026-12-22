@@ -11,7 +11,11 @@
   and what a shell command visibly writes or ``cd``s to); only a minimal set of environment variables reaches the
   session, plus the agent's auth variable and the names in ``security.env``; and with ``security.network = false``
   the network tools are off (``WebFetch``, ``WebSearch``, MCP servers other than Workgang's, ``curl``/``wget`` and
-  friends, remote git commands). The network is on by default (Tom, T33 Q4). Allowed commands can still reach
+  friends, remote git commands); and forms of allowed tools that run any program or write any file are refused
+  (``git rebase --exec``, ``git -c core.pager=...``, ``git log --output=...``, ``GIT_PAGER=...``: see
+  ``permissions.exec_risk``), as is a command line it can't see through. Launchers (``uv run``, ``npx``, ``env``,
+  ``xargs``, ``sh -c``...) are looked through, so what they run gets the same checks. The network is on by
+  default (Tom, T33 Q4). Allowed commands can still reach
   the network, and programs they run can still write anywhere you can: only an OS sandbox enforces that.
 * ``sandboxed`` (T36) is a known name but not available yet: a config that asks for it fails at start-up.
 
@@ -204,6 +208,9 @@ def refusal(profile: SecurityProfile, tool: str, args: Mapping[str, Any], cwd: A
         return f"sessions can't run the workgang CLI ({part}); use the Workgang tools"
     if not profile.restricted:
         return ""
+    if cmd and (why := permissions.risky_command(cmd)):
+        return (f"the {profile.name} profile refuses forms of commands that can run any program or write any file: "
+                f"{why}")
     if not profile.network:
         if tool in NETWORK_TOOLS:
             return f"{tool} is off: the {profile.name} profile has the network tools off (security.network)"

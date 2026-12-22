@@ -94,8 +94,10 @@ DEFAULTS: dict[str, Any] = {
     },
     "permissions": {
         "build": {"allow": [*_READ_ONLY, *_GIT_READ, *_GIT_WRITE, "Edit", "Write", "MultiEdit",
-                            "NotebookEdit", "Bash(pytest*)", "Bash(python -m pytest*)", "Bash(uv run*)",
-                            "Bash(ruff*)", "Bash(mypy*)", "Bash(npm test*)", "Bash(npm run*)",
+                            "NotebookEdit", "Bash(pytest*)", "Bash(python -m pytest*)",
+                            # not "uv run*": that would allow `uv run sh -c ...` (T116)
+                            "Bash(uv run pytest*)", "Bash(uv run python -m pytest*)", "Bash(uv run ruff*)",
+                            "Bash(uv run mypy*)", "Bash(ruff*)", "Bash(mypy*)", "Bash(npm test*)", "Bash(npm run*)",
                             "Bash(mkdir*)"]},
         "plan": {"allow": [*_READ_ONLY, *_GIT_READ, *_DOC_WRITE, "Bash(git add*)", "Bash(git commit*)"]},
         "review": {"allow": [*_READ_ONLY, *_GIT_READ, *_DOC_WRITE, "Bash(git add*)", "Bash(git commit*)"]},

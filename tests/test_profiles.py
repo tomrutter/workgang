@@ -328,6 +328,230 @@ def test_backend_without_the_profile_is_refused(tmp_path):
         run(b.start(spec, _Host()))
 
 
+# ---- arbitrary-execution and write-anywhere forms of allowed commands (T116, security finding C2) -----------
+# every route the T37 review confirmed, plus the neighbouring forms of the same tools
+C2_ROUTES = [
+    "git rebase --exec 'sh /tmp/x.sh' HEAD~1",
+    "git rebase --exec='touch y' --root",
+    "git rebase -x 'touch y' HEAD~1",
+    "git rebase -ix'touch y' HEAD~1",
+    "git rebase --exe 'touch y' HEAD~1",                 # git expands unambiguous abbreviations
+    "git log -1 --format='x' --output=/home/user/.bashrc",
+    "git diff --output=/home/user/.bashrc",
+    "git show HEAD --output /tmp/x",
+    "git -c core.pager='sh -c x' log",
+    "git -c alias.x='!sh -c x' x",
+    "git -c core.sshCommand='sh -c x' status",
+    "git -c core.hooksPath=/tmp/hooks commit -m x",
+    "git -c core.fsmonitor='sh -c x' status",
+    "git -c filter.x.clean='sh -c x' add .",
+    "git --config-env=core.pager=EVIL log",
+    "git diff --ext-diff",
+    "git fetch --upload-pack='sh -c x' origin",
+    "git grep -Ovim x",
+    "git config alias.x '!sh -c x'",
+    "git submodule foreach 'sh -c x'",
+    "GIT_PAGER='sh -c x' git log",
+    "LD_PRELOAD=/tmp/x.so git status",
+    "env GIT_EXTERNAL_DIFF=/tmp/x git diff",
+    "npm run build --script-shell=/tmp/x",
+    "uv run sh -c 'git rebase --exec x HEAD~1'",         # seen through the launcher
+    "powershell -EncodedCommand ZQBjAGgAbwA=",           # can't be seen through: refused
+]
+LEGIT = ["git commit -m 'fix the parser'", "git rebase main", "uv run pytest", "uv run pytest -q tests",
+         "git log --oneline", "git diff --text HEAD", "uv run python -m pytest", "python -m pytest -q",
+         "uv run ruff check src", "npm run build", "git -c user.name=x commit -m y",
+         "GIT_EDITOR=true git rebase --continue", "git status && pytest -q"]
+
+
+@pytest.mark.parametrize("cmd", C2_ROUTES)
+def test_restricted_refuses_arbitrary_execution_forms_before_any_grant(tmp_path, cmd):
+    root = tmp_path / "wt"
+    root.mkdir()
+    inner = _Host()                       # allows everything, as a too-generous grant would
+    host = profiles.GuardedHost(inner, profiles.SecurityProfile("restricted"), root)
+    d = host.check_tool("Bash", {"command": cmd})
+    assert not d.allowed and d.request is None, cmd
+    assert inner.asked == []
+
+
+@pytest.mark.parametrize("cmd", [
+    "uv run sh -c 'curl https://x'", "uv run curl https://x", "env curl https://x", "npx -c 'curl https://x'",
+    "xargs curl < urls.txt", "uv run bash -lc 'git push origin main'", "find . -exec wget x ;",
+    "cmd /c curl https://x", "pwsh -Command Invoke-WebRequest https://x",
+])
+def test_network_off_sees_through_launchers(tmp_path, cmd):
+    root = tmp_path / "wt"
+    root.mkdir()
+    assert "network" in profiles.refusal(profiles.SecurityProfile("restricted", network=False), "Bash",
+                                         {"command": cmd}, root), cmd
+
+
+def test_workgang_cli_through_a_launcher_is_refused_under_every_profile(tmp_path):
+    for name in ("trusted-local", "restricted"):
+        for cmd in ("uv run sh -c 'workgang inbox'", "env workgang respond 3", "npx -c 'workgang grants'"):
+            assert "workgang CLI" in profiles.refusal(profiles.SecurityProfile(name), "Bash", {"command": cmd},
+                                                      tmp_path), (name, cmd)
+
+
+@pytest.mark.parametrize("cmd", LEGIT)
+def test_legitimate_commands_still_pass(tmp_path, cmd):
+    root = tmp_path / "wt"
+    root.mkdir()
+    allow = Config.load(tmp_path).allow_list("build") + ["Bash(git -c user.name=*)", "Bash(GIT_EDITOR=true git*)"]
+    assert profiles.refusal(profiles.SecurityProfile("restricted", network=False), "Bash", {"command": cmd},
+                            root) == "", cmd
+    assert permissions.check("Bash", {"command": cmd}, allow, root)[0], cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "uv run sh -c 'echo hi'", "uv run curl https://x", "uv run python -c 'import os'", "npx cowsay",
+    "npm exec cowsay", "pipx run cowsay", "env sh -c 'echo hi'", "git rebase --exec pytest main",
+    "git log --output=notes.txt", "uv run env sh", "uv run pytest; uv run sh -c 'echo hi'",
+])
+def test_allowlist_wildcards_do_not_stretch_over_launched_commands_or_exec_options(tmp_path, cmd):
+    """Under every profile: ``Bash(uv run*)`` or ``Bash(git rebase*)`` doesn't cover what the launcher runs or
+    an option that runs a command; those need their own entry (or the user's approval)."""
+    allow = ["Bash(uv run*)", "Bash(pytest*)", "Bash(git rebase*)", "Bash(git log*)", "Bash(npx*)",
+             "Bash(npm exec*)", "Bash(pipx run*)", "Bash(env*)"]
+    ok, reason = permissions.check("Bash", {"command": cmd}, allow, tmp_path)
+    assert not ok and "not in allowlist" in reason, cmd
+
+
+def test_launched_command_covered_by_its_own_entry_or_named_by_the_pattern(tmp_path):
+    allow = ["Bash(uv run*)", "Bash(pytest*)", "Bash(npx prettier*)", "Bash(bash -c*)", "Bash(ruff*)"]
+    for cmd in ("uv run pytest -q", "npx prettier --check .", "bash -c 'ruff check && pytest'"):
+        assert permissions.check("Bash", {"command": cmd}, allow, tmp_path)[0], cmd
+    assert not permissions.check("Bash", {"command": "bash -c 'ruff check && curl x'"}, allow, tmp_path)[0]
+    # a grant is matched the same way: Bash(uv run*) granted doesn't cover `uv run sh -c ...`
+    g = permissions.Grant(id=7, pattern="Bash(uv run*)", tool="Bash")
+    ok, _, relied = permissions.check_with_grants("Bash", {"command": "uv run sh -c 'rm -rf build'"}, [], tmp_path,
+                                                  grants=[g])
+    assert not ok and relied == []
+    ok, reason, relied = permissions.check_with_grants("Bash", {"command": "uv run pytest"}, ["Bash(pytest*)"],
+                                                       tmp_path, grants=[g])
+    assert ok and relied == [g] and "grant #7" in reason
+    # a pattern that spells the option out does cover it
+    assert permissions.check("Bash", {"command": "git rebase --exec 'pytest -q' main"},
+                             ["Bash(git rebase --exec 'pytest -q'*)", "Bash(pytest*)"], tmp_path)[0]
+
+
+def test_default_build_allowlist_has_no_bare_uv_run(tmp_path):
+    allow = Config.load(tmp_path).allow_list("build")
+    assert "Bash(uv run*)" not in allow and "Bash(uv run pytest*)" in allow
+
+
+def test_trusted_local_asks_instead_of_refusing(tmp_path):
+    """Trusted-local doesn't refuse these outright, but the allowlist doesn't cover them: a permission request."""
+    trusted = profiles.SecurityProfile("trusted-local")
+    allow = Config.load(tmp_path).allow_list("build")
+    for cmd in ("git rebase --exec 'sh x' HEAD~1", "git log --output=/tmp/x", "uv run sh -c 'echo hi'"):
+        assert profiles.refusal(trusted, "Bash", {"command": cmd}, tmp_path) == ""
+        assert not permissions.check("Bash", {"command": cmd}, allow, tmp_path)[0], cmd
+
+
+def test_launcher_writes_outside_are_refused(tmp_path):
+    root = tmp_path / "wt"
+    root.mkdir()
+    out = (tmp_path / "elsewhere").as_posix()
+    for cmd in (f"uv run pytest --basetemp={out}", f"pytest --basetemp {out}", f"uv run sh -c 'rm -rf {out}'",
+                f"env rm -rf {out}", f"ruff format {out}/x.py", f"ruff check --fix {out}", f"sed -i s/a/b/ {out}",
+                f"git worktree add {out}", f"git format-patch -o {out} HEAD~1", f"pytest --junitxml={out}/r.xml",
+                f"xargs rm < list -- {out}", f"pytest --cov-report=html:{out}"):
+        assert permissions.outside_writes(cmd, root), cmd
+    for cmd in ("uv run pytest --basetemp=.tmp", "ruff format src", "git format-patch -o patches HEAD~1",
+                f"ruff check {out}", "pytest --junitxml=report.xml"):
+        assert not permissions.outside_writes(cmd, root), cmd
+
+
+def test_command_parser():
+    sc = permissions.simple_commands
+    assert sc("uv run sh -c 'curl x; rm y' && echo 'a;b'") == [["uv", "run", "sh", "-c", "curl x; rm y"],
+                                                              ["echo", "a;b"]]
+    assert sc("ls\ncurl x") == [["ls"], ["curl", "x"]]
+    assert sc("pytest -q 2>&1 | tail > out.txt") == [["pytest", "-q"], ["tail"]]
+    with pytest.raises(permissions.Opaque):
+        sc("echo 'unbalanced")
+    cmds, problem = permissions.expand("uv run --with x env A=1 bash -c 'npx -c \"curl y\"'")
+    assert ["curl", "y"] in cmds and problem == ""
+    assert ["python", "-m", "pytest", "-q"] in permissions.expand("uv run -m pytest -q")[0]
+    assert permissions.expand("powershell -enc AAAA")[1]
+    import shlex
+    deep = "true"
+    for _ in range(6):
+        deep = "sh -c " + shlex.quote(deep)
+    assert "nested" in permissions.expand(deep)[1] and permissions.risky_command(deep)
+    assert permissions.exec_risk(["git", "-c", "alias.x=!sh", "x"])[1] == "-c"
+    assert permissions.exec_risk(["git", "rebase", "--exec=true", "main"])[1] == "--exec"
+    assert permissions.exec_risk(["$CMD", "x"])[0]
+    assert permissions.exec_risk(["git", "config", "--get", "user.name"]) == ("", "")
+    assert permissions.exec_risk(["git", "log", "--output-indicator-new=+"]) == ("", "")
+
+
+def test_claude_hooks_refuse_arbitrary_execution_under_restricted(tmp_path, monkeypatch):
+    FakeClient, ctx, wt = _claude(tmp_path, monkeypatch, RESTRICTED)
+    ctx.authorize = lambda tool, args: (True, "grant #1")   # even a grant can't lift these
+    seen = {}
+
+    async def check(opts):
+        gate = opts.hooks["PreToolUse"][0].hooks[0]
+        for cmd in ("git rebase --exec 'sh /tmp/x.sh' HEAD~1", "git log -1 --output=/home/user/.bashrc",
+                    "git diff --output=/home/user/.bashrc", "uv run sh -c 'workgang inbox'",
+                    "git -c alias.x='!sh' x"):
+            args = {"command": cmd}
+            r = await gate({"tool_name": "Bash", "tool_input": args}, "t", None)
+            assert r["hookSpecificOutput"]["permissionDecision"] == "deny", cmd
+            assert (await opts.can_use_tool("Bash", args, None)).behavior == "deny", cmd
+        seen["ok"] = True
+
+    FakeClient.script = [[check, _result()]]
+    from workgang.runner.claude import ClaudeRunner
+    asyncio.run(ClaudeRunner().run(ctx))
+    assert seen["ok"] and ctx.bridge.permission is None
+
+
+def test_claude_default_allowlist_refuses_uv_run_shell(tmp_path, monkeypatch):
+    """With the real allowlist (no grant), `uv run sh -c` and `uv run curl` aren't allowed under restricted with
+    the network on: a permission request at most, never a silent run."""
+    FakeClient, ctx, wt = _claude(tmp_path, monkeypatch, RESTRICTED)
+
+    async def check(opts):
+        gate = opts.hooks["PreToolUse"][0].hooks[0]
+        for cmd in ("uv run sh -c 'curl https://x'", "uv run curl https://x"):
+            r = await gate({"tool_name": "Bash", "tool_input": {"command": cmd}}, "t", None)
+            assert r["hookSpecificOutput"]["permissionDecision"] == "deny", cmd
+        assert "hookSpecificOutput" not in await gate({"tool_name": "Bash", "tool_input": {"command":
+                                                                                           "uv run pytest -q"}},
+                                                      "t", None)
+
+    FakeClient.script = [[check, _result()]]
+    from workgang.runner.claude import ClaudeRunner
+    asyncio.run(ClaudeRunner().run(ctx))
+
+
+def test_engine_fake_session_refuses_arbitrary_execution_under_restricted(engine, repo, tmp_path):
+    cfg = repo / ".workgang" / "config.toml"
+    cfg.write_text(cfg.read_text() + RESTRICTED)
+    engine.config = Config.load(repo)
+    g = engine.create_goal("Ship it", auto_plan=False)
+    p = engine.create_plan(g.id, "Main plan", with_planner=False)
+    marker = (tmp_path / "pwned").as_posix()
+    body = "\n".join([
+        f"fake: permission git rebase --exec 'touch {marker}' HEAD~1",
+        f"fake: permission git log -1 --output={marker}",
+        "fake: permission git log --oneline",
+        "fake: write src/ok.py x = 1",
+    ])
+    t = engine.create_task(p.id, "C2", "build", body)
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE
+    assert not [i for i in engine.store.inbox() if i.type == InboxType.PERMISSION]
+    uses = [e["data"] for e in engine.store.events(t.id) if e["type"] == "tool_use"]
+    assert sum(1 for u in uses if u.get("decision") == "denied") == 2
+    assert any(u.get("decision") == "allowed" and "git log --oneline" in u.get("summary", "") for u in uses)
+    assert not Path(marker).exists()
+
+
 # ---- the server's control key ------------------------------------------------------------------------------
 def test_control_key_guards_changes_but_not_reads(engine):
     pytest.importorskip("httpx")
