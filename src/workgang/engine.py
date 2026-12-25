@@ -775,13 +775,15 @@ class Engine:
     # ==== acceptance evidence (T15) ============================================================
     def evidence_head(self, task_id: str) -> str:
         """The commit a task's evidence must match: its branch tip while the worktree exists, else the candidate
-        the candidate its last landed merge operation validated."""
-        if self.git.worktree_exists(task_id):
+        the candidate its last landed merge operation validated. A done task always uses the landed candidate:
+        ``_finish`` marks it done before it removes the worktree, and the branch tip need not be the candidate."""
+        t = self.store.task(task_id)
+        if self.git.worktree_exists(task_id) and (t is None or t.status != Status.DONE):
             return self.git.worktree_head(task_id)
         for op in reversed(self.store.merge_ops(task_id)):
             if op["kind"] != "rollback" and (op["landed_sha"] or op["pr_merge_sha"]):
                 return op["validated_sha"] or op["landed_sha"]
-        return ""
+        return self.git.worktree_head(task_id) if self.git.worktree_exists(task_id) else ""
 
     def acceptance_status(self, task_id: str) -> list[dict[str, Any]]:
         """Each acceptance check with its current or stale evidence (``evidence.status``)."""
