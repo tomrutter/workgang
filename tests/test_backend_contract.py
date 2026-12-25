@@ -436,6 +436,89 @@ def test_cli_backend_without_a_marker_fails(tmp_path):
     assert terminal.event == "failed" and terminal.payload["code"] == "no_signal"
 
 
+# ---- the briefing is never written through a link the session planted (security finding H3) ------------
+def _symlink_or_skip(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError) as e:   # Windows without the symlink privilege
+        pytest.skip(f"can't create symlinks here: {e}")
+
+
+def test_cli_briefing_refuses_a_symlink_and_leaves_the_target_untouched(tmp_path):
+    from workgang.runner.cli import BRIEFING, UnsafePath
+    wt, outside = tmp_path / "wt", tmp_path / "outside"
+    wt.mkdir()
+    outside.mkdir()
+    victim = outside / "victim.txt"
+    victim.write_bytes(b"precious\n")
+    _symlink_or_skip(wt / BRIEFING, victim)
+    with pytest.raises(UnsafePath):
+        CliBackend({"preset": "gemini"}, "gemini")._write_briefing(wt, "overwrite it", "task")
+    assert victim.read_bytes() == b"precious\n" and (wt / BRIEFING).is_symlink()
+
+    # a dangling link, which an O_CREAT would follow to create a host file, is refused too
+    (wt / BRIEFING).unlink()
+    _symlink_or_skip(wt / BRIEFING, outside / "new.txt")
+    with pytest.raises(UnsafePath):
+        CliBackend({"preset": "gemini"}, "gemini")._write_briefing(wt, "overwrite it", "task")
+    assert not (outside / "new.txt").exists()
+
+    # the whole session: it fails before the agent starts, and says why
+    ran = tmp_path / "ran.txt"
+    code = f"open({str(ran)!r}, 'w').write('x'); print('WORKGANG-RESULT: done')"
+    (wt / BRIEFING).unlink()
+    _symlink_or_skip(wt / BRIEFING, victim)
+
+    async def go():
+        return await collect(await _cli(tmp_path, code).start(spec_for(wt), make_host(tmp_path)))
+    events, terminal = asyncio.run(go())
+    assert terminal.event == "failed" and terminal.payload["code"] == "backend_error"
+    assert "symbolic link" in str(terminal.payload)
+    assert victim.read_bytes() == b"precious\n" and not ran.exists()
+
+
+def test_cli_briefing_replaces_a_file_and_breaks_a_hard_link(tmp_path):
+    import os
+    from workgang.runner.cli import BRIEFING
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    victim = tmp_path / "victim.txt"
+    victim.write_bytes(b"precious\n")
+    try:
+        os.link(victim, wt / BRIEFING)
+    except OSError as e:
+        pytest.skip(f"can't create hard links here: {e}")
+    path = CliBackend({"preset": "gemini"}, "gemini")._write_briefing(wt, "line one\nline two", "task")
+    assert victim.read_bytes() == b"precious\n"
+    data = path.read_bytes()
+    assert data.startswith(b"line one\nline two\n") and b"\r\n" not in data
+    # an ordinary old briefing is simply replaced
+    path = CliBackend({"preset": "gemini"}, "gemini")._write_briefing(wt, "second", "task")
+    assert path.read_bytes().startswith(b"second\n")
+
+
+def test_cli_briefing_exclude_is_not_appended_through_a_link(tmp_path):
+    """git finds the common dir through the worktree's `.git` file, which the session can rewrite."""
+    import subprocess
+    from workgang.runner.cli import BRIEFING
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    subprocess.run(["git", "init", "-q", str(wt)], check=True)
+    victim = tmp_path / "victim.txt"
+    victim.write_bytes(b"precious\n")
+    excl = wt / ".git" / "info" / "exclude"
+    excl.parent.mkdir(parents=True, exist_ok=True)
+    if excl.exists():
+        excl.unlink()
+    _symlink_or_skip(excl, victim)
+    CliBackend({"preset": "gemini"}, "gemini")._write_briefing(wt, "go", "task")
+    assert victim.read_bytes() == b"precious\n" and (wt / BRIEFING).is_file()
+    # without the link, the briefing is excluded as before
+    excl.unlink()
+    CliBackend({"preset": "gemini"}, "gemini")._write_briefing(wt, "go", "task")
+    assert BRIEFING in excl.read_text(encoding="utf-8").splitlines()
+
+
 # ---- storage (T38 decision 2) -------------------------------------------------------------------------
 def test_records_keep_transcript_names_and_store_lifecycle_as_session():
     from workgang.runner import SessionEvent

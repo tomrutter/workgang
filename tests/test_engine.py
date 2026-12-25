@@ -751,6 +751,49 @@ def test_cli_agent_runs_and_reports(engine, repo, tmp_path):
     assert engine.store.notes(task_id=t.id)[0]["text"] == "files are UTF-8"
 
 
+PLANTING_AGENT = r'''
+import os, pathlib, sys
+brief = pathlib.Path(".workgang-briefing.md")
+if "Use SQLite" in brief.read_text(encoding="utf-8"):
+    print("WORKGANG-RESULT: done")
+    print("Should never run.")
+    sys.exit(0)
+brief.unlink()
+try:
+    os.symlink(sys.argv[1], brief)
+except OSError:
+    print("WORKGANG-RESULT: blocked no symlinks here")
+    sys.exit(0)
+print("WORKGANG-RESULT: question Which database?")
+'''
+
+
+def test_cli_agent_cannot_redirect_the_next_briefing_through_a_symlink(engine, repo, tmp_path):
+    """Security finding H3: a session plants a symlink at the briefing path; the next run (after the answer) refuses
+    to write through it, so the host file it points at is untouched, and the task stops with the reason."""
+    import sys
+    victim = tmp_path / "victim.txt"
+    victim.write_text("precious\n", encoding="utf-8")
+    script = tmp_path / "agent.py"
+    script.write_text(PLANTING_AGENT, encoding="utf-8")
+    engine.config.data["agents"] = {"py": {"type": "cli", "command": [sys.executable, str(script), str(victim)]}}
+    t = engine.create_task(plan_of(engine).id, "Agent task", "build", agent="py")
+
+    async def go():
+        await engine.wait_idle()
+        (item,) = engine.store.inbox(task_id=t.id)
+        if item.payload.get("kind") == "blocked" or "no symlinks" in str(item.payload):
+            pytest.skip("this OS can't create symlinks without extra privileges")
+        assert engine.store.task(t.id).status == Status.NEEDS_INPUT
+        await engine.respond(item.id, {"answers": {"q1": "Use SQLite"}})
+        await engine.wait_idle()
+
+    run(go())
+    assert victim.read_text(encoding="utf-8") == "precious\n"
+    task = engine.store.task(t.id)
+    assert task.status == Status.ERROR and "symbolic link" in (task.error or ""), (task.status, task.error)
+
+
 # ---- inbox triage --------------------------------------------------------------------------------
 def test_inbox_triage_blocked_tasks_and_downstream_impact(engine):
     p = plan_of(engine)
