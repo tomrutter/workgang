@@ -13,7 +13,11 @@
   the network tools are off (``WebFetch``, ``WebSearch``, MCP servers other than Workgang's, ``curl``/``wget`` and
   friends, remote git commands). The network is on by default (Tom, T33 Q4). Allowed commands can still reach
   the network, and programs they run can still write anywhere you can: only an OS sandbox enforces that.
-* ``sandboxed`` (T36) is a known name but not available yet: a config that asks for it fails at start-up.
+* ``sandboxed`` (T36): everything ``restricted`` does, and the agent process runs in an OCI container (Docker or
+  rootless Podman, see ``workgang.sandbox``) with only the worktree, the shared git directory and the paths in
+  ``[security.sandbox]`` mounted, and ``--network none`` when ``security.network = false``. It needs
+  ``security.sandbox.image``, a reachable runtime and Linux or macOS: without them a config that asks for it fails
+  at start-up ("sandboxed profile unavailable"). Agent CLIs support it; the Claude backend doesn't yet.
 
 Under every profile, a session's shell commands and web fetches may not reach Workgang's own API (the server's
 port) or run the ``workgang`` CLI, so a session can't approve its own permission requests or waive its checks.
@@ -60,6 +64,10 @@ class SecurityProfile:
     env: tuple[str, ...] = ()                    # restricted: extra variable names passed to sessions
     api_host: str = "127.0.0.1"                  # where Workgang's API listens (refused under every profile)
     api_port: int = 8765
+    sandbox_image: str = ""                      # sandboxed: [security.sandbox] image, runtime, read/write paths
+    sandbox_runtime: str = "auto"
+    sandbox_read: tuple[str, ...] = ()
+    sandbox_write: tuple[str, ...] = ()
 
     @property
     def restricted(self) -> bool:
@@ -68,6 +76,8 @@ class SecurityProfile:
     def as_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["env"] = list(self.env)
+        d["sandbox_read"] = list(self.sandbox_read)
+        d["sandbox_write"] = list(self.sandbox_write)
         return d
 
     @classmethod
@@ -75,15 +85,16 @@ class SecurityProfile:
         raw = dict(raw or {})
         return cls(name=str(raw.get("name") or DEFAULT), network=bool(raw.get("network", True)),
                    env=tuple(str(x) for x in raw.get("env") or ()),
-                   api_host=str(raw.get("api_host") or "127.0.0.1"), api_port=int(raw.get("api_port") or 8765))
+                   api_host=str(raw.get("api_host") or "127.0.0.1"), api_port=int(raw.get("api_port") or 8765),
+                   sandbox_image=str(raw.get("sandbox_image") or ""),
+                   sandbox_runtime=str(raw.get("sandbox_runtime") or "auto"),
+                   sandbox_read=tuple(str(x) for x in raw.get("sandbox_read") or ()),
+                   sandbox_write=tuple(str(x) for x in raw.get("sandbox_write") or ()))
 
 
 def _check_name(where: str, name: Any) -> str:
     if not isinstance(name, str) or name not in PROFILES:
         raise ValueError(f"{where} = {name!r} is not a security profile; use one of {', '.join(AVAILABLE)}")
-    if name not in AVAILABLE:
-        raise ValueError(f"{where} = {name!r}: the sandboxed profile is not available in this version of Workgang "
-                         "(it arrives with T36); use restricted or trusted-local")
     return name
 
 
@@ -107,6 +118,12 @@ def validate(data: Mapping[str, Any], user: Mapping[str, Any]) -> list[str]:
         raise ValueError(f"security.env lists names, not values: {bad[0].split('=', 1)[0]!r}")
     if not isinstance(sec.get("network", True), bool):
         raise ValueError("security.network must be true or false")
+    from . import sandbox
+    sandbox.validate(sec.get("sandbox"))
+    if sandbox.wanted(sec):
+        st = sandbox.status(sandbox.Settings.from_mapping(sec.get("sandbox"), bool(sec.get("network", True))))
+        if not st.available:
+            raise ValueError(f"security.profile asks for sandboxed: {st.reason}")
     warnings: list[str] = []
     if "profile" not in (user.get("security") or {}):
         warnings.append("security.profile isn't set, so sessions run as trusted-local: with your whole environment "
@@ -125,9 +142,15 @@ def for_task(config: Any, task: Any = None) -> SecurityProfile:
         tasks = get("security.tasks") or {}
         name = str(tasks.get(getattr(task, "id", "")) or kinds.get(str(getattr(task, "kind", ""))) or name)
     host = str(get("server.host") or "127.0.0.1")
+    box = get("security.sandbox") or {}
+    box = box if isinstance(box, Mapping) else {}
     return SecurityProfile(name=name, network=bool(get("security.network", True)),
                            env=tuple(str(x) for x in (get("security.env") or [])),
-                           api_host=host, api_port=int(get("server.port") or 8765))
+                           api_host=host, api_port=int(get("server.port") or 8765),
+                           sandbox_image=str(box.get("image") or ""),
+                           sandbox_runtime=str(box.get("runtime") or "auto"),
+                           sandbox_read=tuple(str(x) for x in box.get("read_paths") or ()),
+                           sandbox_write=tuple(str(x) for x in box.get("write_paths") or ()))
 
 
 def of(spec: Any) -> SecurityProfile:
@@ -275,10 +298,24 @@ def guard(host: Any, spec: Any, capabilities: Any = None, backend: str = "") -> 
 
 
 # ---- what a task's sessions run under, for people (T35) ------------------------------------------------------
-def sandbox_enforcing(profile: SecurityProfile) -> bool:
-    """Is an OS sandbox actually confining this profile's sessions? Nothing does yet: the container sandbox
-    arrives with T36. The UI and API say "sandboxed" only when this is true, never because of the profile's name."""
-    return False
+def sandbox_status(profile: SecurityProfile) -> Any:
+    """``sandbox.Status`` for this profile's settings (cached runtime detection); unavailable unless it is
+    ``sandboxed``."""
+    from . import sandbox
+    if profile.name != "sandboxed":
+        return sandbox.Status(False, f"the {profile.name} profile doesn't use the sandbox")
+    return sandbox.status(sandbox.settings_of(profile))
+
+
+def sandbox_enforcing(profile: SecurityProfile, capabilities: Any = None) -> bool:
+    """Is an OS sandbox actually confining this profile's sessions? True only for ``sandboxed`` with an image, a
+    reachable runtime and a supported OS, and (given ``capabilities``) a backend that runs its sessions in it. The UI
+    and API say "sandboxed" only when this is true, never because of the profile's name."""
+    if profile.name != "sandboxed":
+        return False
+    if capabilities is not None and "sandboxed" not in capabilities.security_profiles:
+        return False
+    return bool(sandbox_status(profile).available)
 
 
 def _backend_type(engine: Any, task: Any) -> str:
@@ -338,7 +375,8 @@ def effective(engine: Any, task: Any, base_env: Mapping[str, str] | None = None)
     gating = str(getattr(caps, "tool_gating", "none") if caps is not None else "unknown")
     per_call = gating not in ("none", "unknown")
     supported = caps is not None and profile.name in caps.security_profiles
-    sandboxed = profile.name == "sandboxed" and sandbox_enforcing(profile)
+    box = sandbox_status(profile) if profile.name == "sandboxed" else None
+    sandboxed = bool(box is not None and box.available and supported)
     restricted = profile.restricted
 
     worktree = str(engine.git.worktree_path(task.id))
@@ -364,23 +402,39 @@ def effective(engine: Any, task: Any, base_env: Mapping[str, str] | None = None)
         keys = ("id", "pattern", "tool", "once", "scope", "scope_ref", "kind", "expires_at", "granted_by", "uses")
         grants = [{k: g.get(k) for k in keys} for g in engine.list_grants(task_id=task.id)]
     if sandboxed:
-        sandbox_note = "an OS sandbox confines the session"
+        rt = box.runtime
+        sandbox_note = (f"a {rt.name} container confines the session: only the worktree, the shared git directory "
+                        "and security.sandbox paths are mounted"
+                        + ("" if profile.network else ", with no network"))
+    elif profile.name == "sandboxed" and box is not None and not box.available:
+        sandbox_note = f"not sandboxed: {box.reason}"
     elif profile.name == "sandboxed":
-        sandbox_note = "not sandboxed: the sandboxed profile isn't enforcing in this version of Workgang (T36)"
+        sandbox_note = (f"not sandboxed: the {backend} backend can't run sessions in the sandbox "
+                        "(agent CLIs can; the Claude backend can't yet)")
     else:
         sandbox_note = "not sandboxed: sessions run as you, with Workgang's checks in front of their tool calls"
+    read_view: dict[str, Any] = {"anywhere": True, "paths": [], "note": "sessions may read anything you can read"}
+    write_paths = [worktree]
+    if sandboxed:
+        read_view = {"anywhere": False, "paths": [worktree, *profile.sandbox_read, *profile.sandbox_write],
+                     "note": "the container sees the worktree, the shared git directory, the image's own files and "
+                             "the security.sandbox paths"}
+        write_paths = [worktree, *profile.sandbox_write]
+        write_note = ("the container can write only the worktree, the shared git directory (its config and hooks are "
+                      "read-only), security.sandbox.write_paths and its own discarded filesystem")
+        net_note = ("off: the container has no network (--network none)" if not profile.network else
+                    "on: the container uses the runtime's default network (set security.network = false to cut it off)")
     return {
         "profile": profile.name,
-        "available": profile.name in AVAILABLE,
+        "available": profile.name in AVAILABLE or bool(box is not None and box.available),
         "supported_by_agent": supported,
         "agent": str(getattr(task, "agent", "") or ""),
         "backend": backend,
         "tool_gating": gating,
         "sandboxed": sandboxed,
         "sandbox_note": sandbox_note,
-        "read": {"anywhere": True, "paths": [],
-                 "note": "sessions may read anything you can read"},
-        "write": {"paths": [worktree], "scope": scope, "always": list(engine.scope_always()),
+        "read": read_view,
+        "write": {"paths": write_paths, "scope": scope, "always": list(engine.scope_always()),
                   "shell_checked": per_call and restricted, "note": write_note},
         "network": {"tools": network_tools, "setting": profile.network, "note": net_note},
         "tools": {"allow": list(engine.allow_for(task)), "unchecked": unchecked, "off": off,

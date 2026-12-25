@@ -2413,3 +2413,289 @@ def test_default_cli_agent_gets_no_claude_model_and_no_claude_sign_in_check(repo
     assert e.model_for(o)[0] == "claude-sonnet"                  # a claude profile falls back to claude.model
     e.config.data["agents"]["default"] = "opus"                  # a claude-type default needs its sign-in
     assert "ANTHROPIC_API_KEY" in e.auth_problem()
+
+
+# ---- non-dollar budgets and enforcement when usage is missing (T45) -----------------------------------------
+def _costless(engine):
+    """A backend that reports no cost and no tokens, and counts no turns itself: only Workgang's own counting works."""
+    from workgang.runner.fake import FakeBackend
+    engine.runner = FakeBackend(_caps(usage=["context"], budget_enforcement="none"))
+    return engine.runner
+
+
+def test_session_turn_cap_stops_the_run_mid_way_and_parks_it_for_a_resume(engine):
+    """Three tool calls against a two-turn session cap: the run is stopped while it waits (the long sleep never
+    finishes), lands in the inbox like a spending cap, and resumes with a fresh session allowance."""
+    _costless(engine)
+    engine.config.data["limits"]["session_max_turns"] = 2
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Busy", "build", "fake: write a.txt 1\nfake: write b.txt 2\nfake: write c.txt 3\n"
+                                                  "fake: sleep 600\nfake: write d.txt 4")
+    started = time.monotonic()
+    run(engine.wait_idle())
+    assert time.monotonic() - started < 300                        # stopped, not waited out
+    task = engine.store.task(t.id)
+    assert task.status == Status.ERROR
+    (item,) = engine.store.inbox(task_id=t.id)
+    assert item.payload["kind"] == "budget" and item.payload["cap"] == "session_turns"
+    assert item.payload["dimension"] == "turns" and "model turns" in item.payload["reason"]
+    (r,) = engine.store.runs(task_id=t.id)
+    assert r["result"] == "cap" and r["turns"] >= 3                # tool calls count as turns when none are reported
+    assert any(e["type"] == "cap_reached" for e in engine.store.events(t.id))
+
+    engine.runner._cursor[t.id] = 4                                # the resumed session goes on after the sleep
+
+    async def resume():
+        await engine.task_action(t.id, "retry")
+        await engine.wait_idle()
+
+    run(resume())
+    assert engine.store.task(t.id).status == Status.DONE
+
+
+def test_task_and_mode_turn_caps_hold_the_next_session_until_reset(engine):
+    _costless(engine)
+    engine.set_caps("attended", max_turns=2)
+    p = plan_of(engine)
+    a = engine.create_task(p.id, "A", "build", "fake: write a.txt 1\nfake: write b.txt 2\nfake: write c.txt 3\n"
+                                               "fake: sleep 600")
+    b = engine.create_task(p.id, "B", "build")
+    engine.set_max_parallel(1)
+    run(engine.wait_idle())
+    (item,) = engine.store.inbox(task_id=a.id)
+    assert item.payload["cap"] == "attended_turns"
+    assert engine.store.task(b.id).status == Status.READY
+    st = engine.caps_status("attended")
+    assert st["used_turns"] >= 3 and "turn cap" in st["reached"]
+    assert "attended turn cap reached" in engine.capacity_reason()
+    assert engine.schedule().reasons[b.id]["detail"]["cap"] == "mode_turns"
+
+    time.sleep(0.01)
+    engine.reset_caps("attended")
+    engine.set_caps("attended", max_turns=0)
+    engine.config.data["limits"]["task_max_turns"] = 2             # A has used 3 of its 2: no allowance left
+    engine.store.close_inbox_for(a.id)
+    engine.store.set_status(a.id, Status.READY, actor="user", reason="test")
+    reasons = engine.schedule().reasons
+    assert reasons[a.id]["rule"] == "budget_reached" and reasons[a.id]["detail"]["cap"] == "task_turns"
+    assert "model turns" in reasons[a.id]["text"]
+    run(engine.wait_idle())
+    assert engine.store.task(b.id).status == Status.DONE           # B has a task allowance of its own
+    assert engine.store.task(a.id).status == Status.READY
+
+
+def test_session_wall_clock_cap_stops_a_run_whose_cost_is_unknown(engine):
+    """Wall-clock caps don't depend on usage at all: a backend reporting nothing is stopped on time."""
+    _costless(engine)
+    engine.config.data["limits"]["session_max_minutes"] = 0.02     # 1.2 s
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Slow", "build", "fake: sleep 600")
+    started = time.monotonic()
+    run(engine.wait_idle())
+    assert time.monotonic() - started < 300
+    (item,) = engine.store.inbox(task_id=t.id)
+    assert item.payload["kind"] == "budget" and item.payload["cap"] == "session_minutes"
+    (r,) = engine.store.runs(task_id=t.id)
+    assert r["result"] == "cap" and r["cost_usd"] is None and r["cost_source"] == "unavailable"
+
+
+def test_daily_task_cap_stops_new_tasks_starting(engine):
+    engine.config.data["limits"]["daily_max_tasks"] = 1
+    p = plan_of(engine)
+    a = engine.create_task(p.id, "A", "build")
+    b = engine.create_task(p.id, "B", "build")
+    engine.set_max_parallel(1)
+    run(engine.wait_idle())
+    done = [x for x in (a, b) if engine.store.task(x.id).status == Status.DONE]
+    held = [x for x in (a, b) if engine.store.task(x.id).status == Status.READY]
+    assert len(done) == 1 and len(held) == 1
+    r = engine.schedule().reasons[held[0].id]
+    assert r["rule"] == "cap_reached" and r["detail"]["cap"] == "daily_tasks" and "daily task cap" in r["text"]
+    assert engine.daily_status()["used"]["tasks"] == 1
+
+
+def test_token_caps_count_usage_that_arrives_only_when_the_run_ends(engine):
+    """The fake reports tokens only with its final usage. A run that finished its work keeps it; one that didn't is
+    parked rather than nudged on; and the daily token cap then stops every new start."""
+    engine.config.data["limits"]["session_max_tokens"] = 1000
+    p = plan_of(engine)
+    idle = engine.create_task(p.id, "Idle", "build", "fake: tokens 5000 1000 claude-sonnet-4-5\nfake: noop")
+    run(engine.wait_idle())
+    (item,) = engine.store.inbox(task_id=idle.id)
+    assert item.payload["cap"] == "session_tokens" and item.payload["used"] == 6000
+    assert len(engine.store.runs(task_id=idle.id)) == 1           # not nudged into a second run
+
+    engine.config.data["limits"]["session_max_tokens"] = 0
+    engine.config.data["limits"]["daily_max_tokens"] = 7000
+    done = engine.create_task(p.id, "Done", "build", "fake: tokens 3000 0\nfake: write a.txt 1\nfake: commit a")
+    later = engine.create_task(p.id, "Later", "build", depends_on=[done.id])
+    run(engine.wait_idle())
+    assert engine.store.task(done.id).status == Status.DONE      # completed work is kept, over the cap or not
+    assert engine.store.task(later.id).status == Status.READY
+    assert engine.daily_status()["used"]["tokens"] == 9000
+    assert "daily token cap reached" in engine.capacity_reason()
+    assert engine.schedule().reasons[later.id]["detail"]["cap"] == "daily_tokens"
+
+
+def test_unknown_cost_counts_against_dollar_caps_at_its_allowance_not_as_zero(engine):
+    """T45 policy: a finished run whose cost is unknown is charged at the dollar allowance it started with. Two
+    runs with a $0.50 session cap use up a $1 daily cap; the ledger still keeps the cost as unknown (T43)."""
+    _costless(engine)
+    engine.set_session_budget(0.5)
+    engine.config.data["limits"]["daily_budget_usd"] = 1.0
+    p = plan_of(engine)
+    tasks = [engine.create_task(p.id, n, "build") for n in ("A", "B", "C")]
+    engine.set_max_parallel(1)
+    run(engine.wait_idle())
+    statuses = [engine.store.task(t.id).status for t in tasks]
+    assert statuses.count(Status.DONE) == 2 and statuses.count(Status.READY) == 1
+    day = engine.daily_status()
+    assert day["used"]["unknown_runs"] == 2 and abs(day["used"]["usd"] - 1.0) < 1e-9 and day["reached"]
+    assert "daily budget" in engine.capacity_reason()
+    summary = engine.ledger_summary()
+    assert summary["total_usd"] == 0 and summary["unavailable_runs"] == 2    # unknown, not $0, in the ledger
+    held = tasks[statuses.index(Status.READY)]
+    assert engine.budget_for(engine.store.task(held.id)) == 0.0
+
+
+def test_unknown_cost_run_with_no_allowance_fills_a_cap_set_afterwards(engine):
+    """A run started while no dollar cap applied has nothing to be charged at: a dollar cap set later counts as
+    reached until it is reset, rather than assuming the run was free."""
+    _costless(engine)
+    p = plan_of(engine)
+    a = engine.create_task(p.id, "A", "build")
+    b = engine.create_task(p.id, "B", "build", depends_on=[a.id])
+    engine.set_max_parallel(1)
+    engine.set_caps("attended", max_tasks=1)
+    run(engine.wait_idle())
+    assert engine.store.task(a.id).status == Status.DONE
+    (r,) = engine.store.runs(task_id=a.id)
+    assert r["budget_usd"] is None and r["cost_usd"] is None
+    engine.set_caps("attended", max_tasks=0, max_usd=5.0)
+    st = engine.caps_status("attended")
+    assert st["uncharged_runs"] == 1 and "unknown cost" in st["reached"]
+    assert "unknown cost" in engine.capacity_reason()
+    time.sleep(0.01)
+    engine.reset_caps("attended")
+    assert engine.capacity_reason() is None
+    run(engine.wait_idle())
+    assert engine.store.task(b.id).status == Status.DONE
+
+
+# ---- a session redirects its worktree's .git file (security finding C1, T115) ---------------------------------
+def plant_gitdir(at, repo, marker, config=""):
+    """A git directory a session can build with file writes alone: the repository's objects through ``alternates``,
+    a branch at main's tip, and a ``commit-msg`` hook (through ``core.hooksPath``) that appends every commit message
+    to ``marker``. Pointing a worktree's ``.git`` file at it makes git commit there and run that hook."""
+    import os
+    from pathlib import Path
+    common = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    (at / "objects" / "info").mkdir(parents=True)
+    (at / "refs" / "heads").mkdir(parents=True)
+    (at / "objects" / "info" / "alternates").write_text(common.joinpath("objects").as_posix() + "\n", newline="\n")
+    (at / "HEAD").write_text("ref: refs/heads/planted\n", newline="\n")
+    (at / "refs" / "heads" / "planted").write_text(git(repo, "rev-parse", "main") + "\n", newline="\n")
+    hooks = at / "hk"
+    hooks.mkdir()
+    hook = hooks / "commit-msg"
+    hook.write_text(f'#!/bin/sh\ncat "$1" >> "{Path(marker).as_posix()}"\n', newline="\n")
+    os.chmod(hook, 0o755)
+    (at / "config").write_text(f"[core]\n\trepositoryformatversion = 0\n\tbare = false\n"
+                               f"\thooksPath = {hooks.as_posix()}\n{config}", newline="\n")
+    return at
+
+
+def test_redirected_worktree_git_file_is_refused_and_parks_the_task(engine, repo, tmp_path):
+    import subprocess
+    from workgang.gitops import WorktreeTampered
+    p = plan_of(engine)
+    marker = tmp_path / "hook-ran.txt"
+    evil = plant_gitdir(tmp_path / "evilgit", repo, marker)
+    # the session writes .git as the Write tool would; its own closing commit then goes to the planted gitdir
+    t = engine.create_task(p.id, "Feature", "build",
+                           f"fake: write work.txt hello\nfake: write .git gitdir: {evil.as_posix()}")
+    run(engine.wait_idle())
+    task = engine.store.task(t.id)
+    assert task.status == Status.ERROR, task.status
+    (item,) = engine.store.inbox(task_id=t.id)
+    assert item.type == InboxType.ERROR and item.payload["kind"] == "worktree_tampered"
+    assert ".git file no longer names the git directory Workgang created" in item.payload["reason"]
+    assert "delete the worktree folder and retry" in item.payload["reason"]
+    (ev,) = [e for e in engine.store.events(t.id) if e["type"] == "worktree_tampered"]
+    assert str(evil) in ev["data"]["detail"]
+    # Workgang never committed through the planted gitdir: its hook saw only the session's own commit
+    assert "Workgang-Task" not in (marker.read_text() if marker.exists() else "")
+    assert not (repo / "work.txt").exists() and "work.txt" not in git(repo, "log", "main", "--name-only")
+    assert "Workgang-Task" not in git(repo, "log", "--all", "--format=%B")
+    wt = engine.git.worktree_path(t.id)
+    with pytest.raises(WorktreeTampered):     # nor any other git call in that worktree (the UI's diff here)
+        engine.git.diff(t.id)
+    # a retry is refused before any session starts, and the one inbox item stays
+    runs = len(engine.store.runs(task_id=t.id))
+    run(engine.task_action(t.id, "retry"))
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.ERROR
+    assert [i.payload["kind"] for i in engine.store.inbox(task_id=t.id)] == ["worktree_tampered"]
+    assert len(engine.store.runs(task_id=t.id)) == runs
+    assert "Workgang-Task" not in (marker.read_text() if marker.exists() else "")
+    # control: the plant was armed. A git that trusts the .git file runs the session's hook
+    subprocess.run(["git", "commit", "--allow-empty", "-qm", "control commit"], cwd=wt, check=True,
+                   capture_output=True)
+    assert "control commit" in marker.read_text()
+    # the way out the item names: delete the worktree folder and retry; a fresh worktree comes from the branch
+    import shutil
+    from workgang.gitops import _rm_readonly
+    shutil.rmtree(wt, onerror=_rm_readonly)
+    run(engine.task_action(t.id, "retry"))
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE
+
+
+# ---- gate commands and acceptance checks run under the task's profile (security finding H1, T117) -------------
+def _env_dump(tmp_path, name):
+    """A gate command that records the names of the environment variables it sees."""
+    script = tmp_path / f"{name}.py"
+    out = tmp_path / f"{name}.json"
+    script.write_text(f"import json, os\nopen({str(out)!r}, 'w').write(json.dumps(sorted(os.environ)))\n",
+                      newline="\n")
+    return f'"{sys.executable}" "{script}"', out
+
+
+@pytest.mark.parametrize("profile", ["restricted", "trusted-local"])
+def test_gate_and_acceptance_commands_get_the_tasks_environment(engine, repo, tmp_path, monkeypatch, profile):
+    """Under restricted, the gate's commands and the task's command checks run the session's code with the
+    restricted environment only: a secret in Workgang's environment never reaches them, a name in security.env
+    does. Trusted-local keeps Workgang's whole environment."""
+    monkeypatch.setenv("WORKGANG_HOST_SECRET", "s3cret")
+    monkeypatch.setenv("ALLOWED_VAR", "yes")
+    engine.config.data["security"] = {"profile": profile, "env": ["ALLOWED_VAR"]}
+    gate_cmd, gate_out = _env_dump(tmp_path, "gate")
+    check_cmd, check_out = _env_dump(tmp_path, "check")
+    engine.config.data["gate"]["commands"] = [gate_cmd]
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f",
+                           acceptance=[{"id": "env", "command": check_cmd}])
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE
+    for out in (gate_out, check_out):
+        names = set(json.loads(out.read_text()))
+        assert "ALLOWED_VAR" in names
+        assert ("WORKGANG_HOST_SECRET" in names) is (profile == "trusted-local")
+    (op,) = engine.store.merge_ops(t.id)
+    gate = next(e for e in engine.store.merge_op_events(op["id"]) if e["type"] == "merge_step"
+                and e["data"]["step"] == "VALIDATING" and e["data"]["phase"] == "observed")
+    assert ("[restricted: commands run with the restricted environment]" in gate["data"]["tail"]) is (
+        profile == "restricted")
+
+
+def test_integration_commands_follow_the_strictest_profile_in_the_candidate(engine, repo, tmp_path, monkeypatch):
+    """Integration commands follow the project profile, unless a task in the candidate runs under a stricter one."""
+    monkeypatch.setenv("WORKGANG_HOST_SECRET", "s3cret")
+    engine.config.data["security"] = {"profile": "trusted-local", "kinds": {"build": "restricted"}}
+    cmd, out = _env_dump(tmp_path, "integration")
+    engine.config.data["gate"]["integration_commands"] = [cmd]
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "X", "build", "fake: write x.txt x\nfake: commit add x")
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE
+    assert "WORKGANG_HOST_SECRET" not in json.loads(out.read_text())

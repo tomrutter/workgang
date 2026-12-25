@@ -258,6 +258,38 @@ def test_half_deleted_worktree_folder_is_replaced(engine, repo):
     assert_landed(engine, repo, t.id, "src/a.txt", "src/b.txt")
 
 
+def test_redirected_git_file_found_after_a_restart_parks_the_task(engine, repo, tmp_path):
+    """Security finding C1 (T115): while the task waits for an answer, its worktree's .git file is rewritten (as the
+    Write tool would) to name a git directory planted inside the worktree. A new process, which knows the worktree
+    only from the repository's own records, refuses it when the answer resumes the session: no session starts, no git
+    runs on the planted directory, and the task is parked with one inbox item."""
+    from test_engine import plant_gitdir
+    t = _to_question(engine)
+    wt = engine.git.worktree_path(t.id)
+    marker = tmp_path / "hook-ran.txt"
+    evil = plant_gitdir(wt / "evilgit", repo, marker, config=f"\tworktree = {tmp_path.as_posix()}\n")
+    (wt / ".git").unlink()                    # git for Windows hides .git files; mode "w" can't open a hidden file
+    (wt / ".git").write_text(f"gitdir: {evil.as_posix()}\n", encoding="utf-8", newline="\n")
+    calls, planted = len(engine.runner.calls), git(evil, "rev-parse", "planted")
+
+    e2 = restart(engine)
+    assert e2.store.task(t.id).status == Status.NEEDS_INPUT
+    _answer(e2, t.id)
+    task = e2.store.task(t.id)
+    assert task.status == Status.ERROR
+    (item,) = e2.store.inbox(task_id=t.id)
+    assert item.payload["kind"] == "worktree_tampered" and str(wt) in item.payload["worktree"]
+    assert events(e2, t.id, "worktree_tampered")
+    assert len(e2.runner.calls) == calls                 # the session never started
+    assert not marker.exists() and git(evil, "rev-parse", "planted") == planted
+    assert "src/b.txt" not in git(repo, "log", "main", "--name-only")
+    assert_history_legal(e2)
+    # cancelling still cleans up: the worktree is removed from the repository's side, without git in it
+    run(e2.task_action(t.id, "cancel"))
+    run(e2.wait_idle())
+    assert not wt.exists() and not marker.exists()
+
+
 # ==== a stale or unknown agent session id on resume =============================================================
 def test_unknown_session_on_resume_starts_a_fresh_session(engine, repo):
     fake = FakeRunner(strict_sessions=True)

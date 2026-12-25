@@ -62,14 +62,20 @@ class CheckRun:
     total_bytes: int       # how much the command printed
 
 
-def run_command(command: str, cwd: Path, timeout_s: int) -> CheckRun:
+def run_command(command: str, cwd: Path, timeout_s: int, confine: Any = None) -> CheckRun:
     """Run one check command in ``cwd`` through the platform shell (``cmd`` on Windows, ``sh`` elsewhere), with
-    stdout and stderr interleaved into a temporary file so a chatty command cannot fill memory."""
+    stdout and stderr interleaved into a temporary file so a chatty command cannot fill memory. ``confine``
+    (``sandbox.commands.Confinement``) runs it under the task's security profile (H1); a sandboxed command that
+    can't start is an ``error``, never a pass."""
     started = time.time()
     with tempfile.TemporaryFile() as out:
         try:
-            p = procs.run(command, cwd=str(cwd), shell=True, stdin=subprocess.DEVNULL, stdout=out,
-                          stderr=subprocess.STDOUT, timeout=timeout_s)   # a timeout stops the whole group (T77)
+            kw: dict[str, Any] = dict(stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                      timeout=timeout_s)   # a timeout stops the whole group (T77)
+            if confine is not None:
+                p = confine.run(command, cwd=cwd, **kw)
+            else:
+                p = procs.run(command, cwd=str(cwd), shell=True, **kw)
             status, code = (PASSED if p.returncode == 0 else FAILED), p.returncode
             note = b""
         except subprocess.TimeoutExpired:
@@ -103,9 +109,10 @@ def reusable(store: Any, task_id: str, check_id: str, version: str, sha: str, op
 
 
 def run_checks(store: Any, workgang_dir: Path, task: Any, cwd: Path, sha: str, *, op_id: str,
-               timeout_s: int) -> list[dict[str, Any]]:
+               timeout_s: int, confine: Any = None) -> list[dict[str, Any]]:
     """Run the task's ``command`` checks on candidate ``sha`` (checked out in ``cwd``) and store the evidence.
-    Returns one row per command check, in the order of ``task.acceptance``: new rows, or reused ones."""
+    Returns one row per command check, in the order of ``task.acceptance``: new rows, or reused ones. ``confine``:
+    see :func:`run_command`."""
     rows: list[dict[str, Any]] = []
     for check in task.acceptance or []:
         if check.get("kind") != "command":
@@ -115,7 +122,7 @@ def run_checks(store: Any, workgang_dir: Path, task: Any, cwd: Path, sha: str, *
         if prior is not None:
             rows.append(prior)
             continue
-        r = run_command(check["command"], cwd, timeout_s)
+        r = run_command(check["command"], cwd, timeout_s, confine)
         rel = ""
         try:
             folder = evidence_root(workgang_dir) / task.id
