@@ -958,8 +958,11 @@ class Engine:
         if t.status == Status.MERGING:
             checks = [i for i in items if i.type == InboxType.CHECK]
             if checks:   # T16: the gate passed; required human checks wait on a person
-                names = ", ".join(str(i.payload.get("check_id", "")) for i in checks)
-                return sched_reason("needs_human", f"waiting for you to confirm human check(s): {names}",
+                ctl = [i for i in checks if i.payload.get("kind") == merge.CONTROL_KIND]
+                names = ", ".join(str(i.payload.get("check_id", "")) for i in checks if i not in ctl)
+                parts = ([f"confirm human check(s): {names}"] if names else []) + \
+                    [f"approve changes to control files ({', '.join(i.payload.get('files') or [])})" for i in ctl]
+                return sched_reason("needs_human", "waiting for you to " + " and ".join(parts),
                                     inbox=[i.id for i in checks], types=["check"])
             op = self.store.open_merge_op(t.id)
             if op is not None and op["state"] == str(merge.OpState.AWAITING_INTEGRATION):   # T19
@@ -2513,12 +2516,14 @@ class Engine:
             "integration": ("Workgang's integration checks (project-level checks on main plus your change, run after "
                             "your own gate passed) failed; the details are below. Rebase onto the current main, fix "
                             "the failures"),
+            "control_files": ("A person refused the changes your branch makes to control files (files that change what "
+                              "later sessions, the merge gate or git may do)"),
             "acceptance": ("The task's required acceptance checks did not pass on the rebased candidate (a person's "
                            "verdict on a human check, or a command check's run by the gate). Fix what they report; "
                            "only the user can waive a check, so don't try to work around it"),
         }.get(stage, "The project checks failed after rebasing onto main. Fix the failures")
         label = {"review": "Reviewer's comments", "ci": "Failing checks",
-                 "pr_review": "Feedback", "acceptance": "Acceptance checks",
+                 "pr_review": "Feedback", "acceptance": "Acceptance checks", "control_files": "Their answer",
                  "contract": "Contract checks", "integration": "Integration checks"}.get(stage, "Output (tail)")
         msg = (f"Workgang's merge gate failed at stage '{stage}'. {how}, commit, then call complete_task again.\n\n"
                f"{label}:\n```\n{output[-6000:]}\n```")
@@ -2794,6 +2799,9 @@ class Engine:
             raise ValueError("answer a human check with verdict 'pass', 'fail' or 'waive'")
         self._require_person(actor, "confirm, fail or waive an acceptance check")
         payload = item.payload
+        if payload.get("kind") == merge.CONTROL_KIND:
+            await self._control_verdict(t, item, verdict, note, response)
+            return
         check = next((c for c in t.acceptance if c["id"] == payload.get("check_id")), None)
         if check is None:
             self.store.resolve_inbox(item.id, {"closed": "the check no longer exists"})
@@ -2817,6 +2825,38 @@ class Engine:
         text = (f"{by} failed the human check '{check['id']}' ({check['description']})"
                 + (f":\n\n{note}" if note else "."))
         await self.merger.human_failed(t.id, check["id"], text)
+
+    async def _control_verdict(self, t: Task, item: Any, verdict: str, note: str, response: dict[str, Any]) -> None:
+        """A person's answer to a control file approval (T120): ``pass`` approves exactly the changes the item showed
+        (an evidence row bound to their digest) and the merge carries on; ``fail`` refuses them and sends the task
+        back for a fix. There is nothing to waive: approving is the waiver. The verdict is an evidence row and a
+        ``control_files`` event; it isn't committed to decisions.md, which would move main and re-run the gate."""
+        if verdict == "waive":
+            raise ValueError("changes to control files can't be waived: approve them (verdict 'pass') or refuse them "
+                             "(verdict 'fail')")
+        by = self._person(response.get("by"))
+        payload = item.payload
+        op = self.store.open_merge_op(t.id)
+        sha = (op or {}).get("validated_sha") or str(payload.get("candidate", ""))
+        files = [str(f) for f in payload.get("files") or []]
+        self.store.resolve_inbox(item.id, {**response, "verdict": verdict, "by": by})
+        check = {"id": merge.CONTROL_CHECK, "kind": merge.CONTROL_KIND, "required": True}
+        evidence.record_human(self.store, t, check, evidence.PASSED if verdict == "pass" else evidence.FAILED,
+                              sha=sha, op_id=str(payload.get("op_id", "")), by=by,
+                              note=note, version=str(payload.get("check_version", "")))
+        word = "approved" if verdict == "pass" else "refused"
+        self.store.emit("control_files", {"verdict": word, "files": files, "by": by,
+                                          "version": str(payload.get("check_version", ""))},
+                        task_id=t.id, actor="user", op_id=(op or {}).get("id", ""), commit_sha=sha,
+                        reason=f"{by} {word} the changes to control files: {', '.join(files)}"[:300])
+        if verdict == "pass":
+            await self.merger.checks_resolved(t.id)
+            return
+        text = (f"{by} refused your changes to control files ({', '.join(files)})"
+                + (f":\n\n{note}" if note else ".") + "\n\nThese files change what later sessions, the merge gate or "
+                "git may do. Undo those changes (for example `git checkout main -- <file>`) unless the task needs "
+                "them; if it does, explain why in your complete_task summary.")
+        await self.merger.human_failed(t.id, merge.CONTROL_CHECK, text, stage="control_files")
 
     async def waive_check(self, task_id: str, check_id: str, reason: str, by: Any = "",
                           actor: str = "user") -> dict[str, Any]:
@@ -3346,7 +3386,8 @@ MAX_MAIN_MOVES = merge.MAX_MAIN_MOVES   # re-exported; lives in merge.py
 
 # Who a merge-gate failure is attributed to, by GateResult.stage
 _GATE_ACTORS = {"rebase": "git", "scope": "git", "merge": "git", "push": "git", "gate": "ci", "ci": "ci",
-                "review": "agent", "pr_review": "user", "acceptance": "ci", "integration": "ci"}
+                "review": "agent", "pr_review": "user", "acceptance": "ci", "integration": "ci",
+                "control_files": "user"}
 
 
 def _scope_files(output: str) -> list[str]:
