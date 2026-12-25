@@ -32,6 +32,9 @@ INTEGRATION_BRANCH_PREFIX = "workgang/int/"
 STALE_LOCK_S = 2.0                                  # a live git holds a lock for moments, not seconds
 _LOCK_HELD = re.compile(r"Unable to create '([^']+\.lock)': File exists")
 KILLED_EXIT = (137, 143)                            # 128 + SIGKILL / SIGTERM, as a shell reports a killed git
+# T128: the core.hooksPath Workgang's own git calls get when the configured one can't be trusted. git treats a leading
+# "/" as absolute on Windows too, and finds no hooks under it there or anywhere else.
+NO_HOOKS = "/dev/null"
 
 
 class GitError(RuntimeError):
@@ -69,25 +72,90 @@ class Git:
     def run(self, *args: str, cwd: Path | None = None, check: bool = True,
             timeout: float | None = 300, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         full_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true", **(env or {})}
-        p = subprocess.run(["git", *args], cwd=str(cwd or self.repo), capture_output=True, text=True,
+        # T128: a relative core.hooksPath (husky's ".husky/_") resolves in whichever checkout git runs in, so in a task
+        # worktree it names hooks the session wrote. Every call gets an absolute hooks path instead (``hooks_path``).
+        argv = ["git", *args] if args[:1] == ("config",) else ["git", "-c", f"core.hooksPath={self.hooks_path()}", *args]
+        p = subprocess.run(argv, cwd=str(cwd or self.repo), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", env=full_env, timeout=timeout)
         if p.returncode != 0 and self._clear_stale_lock(p.stderr):   # once: a killed git's lock in a task worktree
-            p = subprocess.run(["git", *args], cwd=str(cwd or self.repo), capture_output=True, text=True,
+            p = subprocess.run(argv, cwd=str(cwd or self.repo), capture_output=True, text=True,
                                encoding="utf-8", errors="replace", env=full_env, timeout=timeout)
         if check and p.returncode != 0:
             raise GitError(f"git {' '.join(args)} failed ({p.returncode}): {p.stderr.strip() or p.stdout.strip()}")
         return p
 
-    def _worktrees_admin(self) -> Path | None:
-        """``<git common dir>/worktrees``: where git keeps each linked worktree's index and locks."""
-        if not hasattr(self, "_admin"):
+    def _common_dir(self) -> Path | None:
+        """The repository's git common dir (``.git`` of the primary checkout), from git discovery in ``self.repo``."""
+        if getattr(self, "_common", None) is None:            # not cached while unknown (not a repo yet)
             p = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=str(self.repo), capture_output=True,
                                text=True, encoding="utf-8", errors="replace")
-            common = Path(p.stdout.strip()) if p.returncode == 0 else None
+            common = Path(p.stdout.strip()) if p.returncode == 0 and p.stdout.strip() else None
             if common is not None and not common.is_absolute():
                 common = self.repo / common
-            self._admin = (common.resolve() / "worktrees") if common is not None else None
-        return self._admin
+            self._common = common.resolve() if common is not None else None
+        return self._common
+
+    def _config_files(self) -> list[Path]:
+        """The config files a change to core.hooksPath is likely to be made in (system config is not watched)."""
+        files = [Path.home() / ".gitconfig",
+                 Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "git" / "config"]
+        if os.environ.get("GIT_CONFIG_GLOBAL"):
+            files.append(Path(os.environ["GIT_CONFIG_GLOBAL"]))
+        common = self._common_dir()
+        if common is not None:
+            files.append(common / "config")
+        return files
+
+    def hooks_path(self) -> str:
+        """The absolute ``core.hooksPath`` every git call Workgang makes runs with (T128).
+
+        The configured value is read in the primary checkout. A relative one (husky's ``.husky/_``) is resolved against
+        the primary checkout, as git would there, so the hooks your own commits on main run are the ones Workgang's
+        commits, rebases and merges in task worktrees run too, never a copy a session wrote in its worktree. With no
+        value, it is git's default, ``<common dir>/hooks``. A path inside the worktree root (where every task worktree
+        lives), or a value that can't be read, gives ``NO_HOOKS``: no hooks at all. Cached until a config file changes.
+        """
+        key = []
+        for f in self._config_files():
+            try:
+                st = f.stat()          # git rewrites a config file by renaming a new one over it: a new inode
+                key.append((str(f), st.st_mtime_ns, st.st_size, st.st_ino))
+            except OSError:
+                key.append((str(f), None))
+        cached = getattr(self, "_hooks", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        self._hooks = (key, self._resolve_hooks_path())
+        return self._hooks[1]
+
+    def _resolve_hooks_path(self) -> str:
+        p = subprocess.run(["git", "config", "--path", "--get", "core.hooksPath"], cwd=str(self.repo),
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if p.returncode == 1 and not p.stdout.strip():          # not set: git's default
+            common = self._common_dir()
+            if common is None:
+                return NO_HOOKS
+            path = common / "hooks"
+        elif p.returncode != 0:
+            return NO_HOOKS
+        else:
+            value = p.stdout.rstrip("\r\n")
+            path = Path(value)
+            if not path.is_absolute():
+                path = self.repo / value
+        try:
+            path = path.resolve()
+            root = self.worktree_root.resolve()
+        except (OSError, RuntimeError):
+            return NO_HOOKS
+        if path == root or root in path.parents:
+            return NO_HOOKS                                     # a session could write hooks there
+        return path.as_posix()
+
+    def _worktrees_admin(self) -> Path | None:
+        """``<git common dir>/worktrees``: where git keeps each linked worktree's index and locks."""
+        common = self._common_dir()
+        return common / "worktrees" if common is not None else None
 
     def _clear_stale_lock(self, stderr: str, max_age: float = STALE_LOCK_S) -> bool:
         """Remove the lock named in a "File exists" error when it belongs to a linked worktree's admin folder and is

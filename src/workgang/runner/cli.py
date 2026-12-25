@@ -8,7 +8,8 @@ gate (tests, write scope checked against the real diff, optional reviewer) is wh
 
 The briefing goes in a file in the worktree (``.workgang-briefing.md``, excluded from git) and the
 command gets a short instruction pointing at it, so no long or quoted text is passed on a command
-line (which is fragile with Windows ``.cmd`` shims).
+line (which is fragile with Windows ``.cmd`` shims). The session controls the worktree, so the file is
+never written through a link planted there (``write_new_file``, security finding H3).
 
 Under the ``restricted`` security profile (T34) a profile must give a ``restricted_command`` (and, to resume,
 ``restricted_resume_command``) that uses the CLI's own limits, e.g. ``codex exec --sandbox workspace-write``;
@@ -18,8 +19,10 @@ without one the agent can't run restricted. The CLI then gets only the minimal e
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import shutil
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -216,27 +219,39 @@ class CliBackend(LegacyRunner):
         return argv
 
     def _write_briefing(self, cwd: Path, message: str, role: str) -> Path:
+        """Write the briefing into the worktree. The session controls the worktree, so the path may hold a symlink
+        (or hard link) planted to make Workgang overwrite a host file (security finding H3): a link there is refused
+        with ``UnsafePath``, an old regular file is removed, and the new one is created exclusively, which never
+        follows a link that appears in between."""
         path = cwd / BRIEFING
         text = message + "\n" + (REVIEW_CONTRACT if role == "reviewer" else CONTRACT)
-        path.write_text(text, encoding="utf-8", newline="\n")
+        write_new_file(path, text)
         try:
             g = Git(cwd)
             common = Path(g.out("rev-parse", "--git-common-dir", cwd=cwd))
             if not common.is_absolute():
-                common = (cwd / common).resolve()
-            excl = common / "info" / "exclude"
-            excl.parent.mkdir(parents=True, exist_ok=True)
+                common = cwd / common
+            # git discovery reads the worktree's own `.git` file, which the session can rewrite: resolve the folder
+            # and refuse links on the two components below it, so the append can't be steered to a host file
+            info = common.resolve() / "info"
+            excl = info / "exclude"
+            if _is_link(info) or _is_link(excl):
+                return path
+            info.mkdir(exist_ok=True)
             have = excl.read_text(encoding="utf-8") if excl.exists() else ""
             if BRIEFING not in have.splitlines():
-                with excl.open("a", encoding="utf-8", newline="\n") as f:
-                    f.write(("" if not have or have.endswith("\n") else "\n") + BRIEFING + "\n")
+                _append_no_follow(excl, ("" if not have or have.endswith("\n") else "\n") + BRIEFING + "\n")
         except Exception:
             pass   # not a git checkout (tests); the merge gate would still commit it, which is harmless
         return path
 
     async def _produce(self, s: StreamSession, spec: SessionSpec, host: Host, ref: str | None, message: str) -> None:
         cwd = spec.cwd
-        self._write_briefing(cwd, message, spec.role)
+        try:
+            self._write_briefing(cwd, message, spec.role)
+        except OSError as e:   # UnsafePath (a planted link), or the file couldn't be written
+            s.fail("backend_error", f"could not write the briefing {BRIEFING}: {e}")
+            return
         mode = str(self.profile.get("prompt_mode") or "file")
         instruction = (f"Read {BRIEFING} in the current directory and do what it says. "
                        "End with the report it asks for.")
@@ -317,6 +332,62 @@ class CliBackend(LegacyRunner):
             _fail_exit(s, proc.returncode, text)
         else:
             s.fail("no_signal", f"the agent ended without a `{MARK}` line. Its last output:\n{text[-1500:]}")
+
+
+class UnsafePath(OSError):
+    """A host-side write target in a worktree is a symlink or another reparse point (security finding H3)."""
+
+
+_REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+def _is_link(path: Path) -> bool:
+    """True for a symlink, and on Windows for any reparse point (junctions, mount points). No link is followed."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & _REPARSE)
+
+
+def _flags(*extra: int) -> int:
+    # O_NOFOLLOW is POSIX-only; elsewhere the lstat checks and O_EXCL carry the protection. O_BINARY (Windows) keeps
+    # the text's "\n" line endings as they are.
+    f = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
+    for x in extra:
+        f |= x
+    return f
+
+
+def write_new_file(path: Path, text: str) -> None:
+    """Write ``text`` (UTF-8, "\\n" line endings) to ``path`` inside a worktree the session controls, without ever
+    writing through a link: a symlink or reparse point there raises ``UnsafePath`` and is left alone, any other
+    existing entry is removed (which also breaks a planted hard link), and the file is created with ``O_EXCL``,
+    which fails rather than follows if a link reappears in between."""
+    if _is_link(path):
+        raise UnsafePath(f"{path} is a symbolic link or reparse point; refusing to write through it")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if not stat.S_ISREG(st.st_mode):
+            raise UnsafePath(f"{path} is not a regular file; refusing to replace it")
+        os.unlink(path)
+    try:
+        fd = os.open(path, _flags(os.O_WRONLY, os.O_CREAT, os.O_EXCL), 0o644)
+    except FileExistsError:
+        raise UnsafePath(f"{path} reappeared while it was being written; refusing to write through it") from None
+    with os.fdopen(fd, "wb") as f:
+        f.write(text.encode("utf-8"))
+
+
+def _append_no_follow(path: Path, text: str) -> None:
+    if _is_link(path):
+        raise UnsafePath(f"{path} is a symbolic link or reparse point; refusing to append through it")
+    fd = os.open(path, _flags(os.O_WRONLY, os.O_APPEND, os.O_CREAT), 0o644)
+    with os.fdopen(fd, "ab") as f:
+        f.write(text.encode("utf-8"))
 
 
 def _fail_exit(s: StreamSession, code: int, text: str) -> None:

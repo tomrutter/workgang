@@ -751,6 +751,49 @@ def test_cli_agent_runs_and_reports(engine, repo, tmp_path):
     assert engine.store.notes(task_id=t.id)[0]["text"] == "files are UTF-8"
 
 
+PLANTING_AGENT = r'''
+import os, pathlib, sys
+brief = pathlib.Path(".workgang-briefing.md")
+if "Use SQLite" in brief.read_text(encoding="utf-8"):
+    print("WORKGANG-RESULT: done")
+    print("Should never run.")
+    sys.exit(0)
+brief.unlink()
+try:
+    os.symlink(sys.argv[1], brief)
+except OSError:
+    print("WORKGANG-RESULT: blocked no symlinks here")
+    sys.exit(0)
+print("WORKGANG-RESULT: question Which database?")
+'''
+
+
+def test_cli_agent_cannot_redirect_the_next_briefing_through_a_symlink(engine, repo, tmp_path):
+    """Security finding H3: a session plants a symlink at the briefing path; the next run (after the answer) refuses
+    to write through it, so the host file it points at is untouched, and the task stops with the reason."""
+    import sys
+    victim = tmp_path / "victim.txt"
+    victim.write_text("precious\n", encoding="utf-8")
+    script = tmp_path / "agent.py"
+    script.write_text(PLANTING_AGENT, encoding="utf-8")
+    engine.config.data["agents"] = {"py": {"type": "cli", "command": [sys.executable, str(script), str(victim)]}}
+    t = engine.create_task(plan_of(engine).id, "Agent task", "build", agent="py")
+
+    async def go():
+        await engine.wait_idle()
+        (item,) = engine.store.inbox(task_id=t.id)
+        if item.payload.get("kind") == "blocked" or "no symlinks" in str(item.payload):
+            pytest.skip("this OS can't create symlinks without extra privileges")
+        assert engine.store.task(t.id).status == Status.NEEDS_INPUT
+        await engine.respond(item.id, {"answers": {"q1": "Use SQLite"}})
+        await engine.wait_idle()
+
+    run(go())
+    assert victim.read_text(encoding="utf-8") == "precious\n"
+    task = engine.store.task(t.id)
+    assert task.status == Status.ERROR and "symbolic link" in (task.error or ""), (task.status, task.error)
+
+
 # ---- inbox triage --------------------------------------------------------------------------------
 def test_inbox_triage_blocked_tasks_and_downstream_impact(engine):
     p = plan_of(engine)
@@ -2413,3 +2456,62 @@ def test_default_cli_agent_gets_no_claude_model_and_no_claude_sign_in_check(repo
     assert e.model_for(o)[0] == "claude-sonnet"                  # a claude profile falls back to claude.model
     e.config.data["agents"]["default"] = "opus"                  # a claude-type default needs its sign-in
     assert "ANTHROPIC_API_KEY" in e.auth_problem()
+
+
+# ---- hooks a session writes never run in Workgang's own git calls (T128) -----------------------------------------
+_HOOKS = ("pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "pre-rebase", "post-rewrite",
+          "post-checkout", "post-merge", "reference-transaction")
+
+
+def _write_hooks(folder, log, where, fail_commit=False):
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in _HOOKS:
+        body = f'#!/bin/sh\necho "{where} {name} ${{WG_T128_HOST:-session}}" >> "{log.as_posix()}"\n'
+        if fail_commit and name == "pre-commit":
+            body += "exit 1\n"
+        hook = folder / name
+        hook.write_text(body, encoding="utf-8", newline="\n")
+        hook.chmod(0o755)
+
+
+def test_hooks_under_a_relative_hooks_path_in_a_worktree_never_run_in_workgangs_git_calls(
+        engine, repo, tmp_path, monkeypatch):
+    """A relative core.hooksPath (husky's ``.husky/_``) resolves inside whichever checkout git runs in. A session
+    plants hooks there in its worktree; Workgang's own commit and rebase in that worktree run the primary
+    checkout's hooks (the project's real ones) and never the planted ones."""
+    from workgang.gitops import Git
+    log = tmp_path / "hooks.log"
+    git(repo, "config", "core.hooksPath", ".husky/_")
+    with open(repo / ".git" / "info" / "exclude", "a", encoding="utf-8", newline="\n") as f:
+        f.write(".husky/_/\n")                                      # as husky's own `_/.gitignore` does
+    _write_hooks(repo / ".husky" / "_", log, "primary")
+    planted = tmp_path / "planted"                                  # copied into the worktree by the session
+    _write_hooks(planted, log, "worktree", fail_commit=True)        # its pre-commit refuses every commit
+
+    real_run = Git.run                                              # tag Workgang's own git calls for the hooks
+
+    def tagged(self, *args, env=None, **kw):
+        return real_run(self, *args, env={**(env or {}), "WG_T128_HOST": "workgang"}, **kw)
+
+    monkeypatch.setattr(Git, "run", tagged)
+    py = sys.executable.replace("\\", "/")
+    copy = f"import shutil; shutil.copytree(r'{planted.as_posix()}', '.husky/_', dirs_exist_ok=True)"
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Plant", "build", "\n".join([
+        f'fake: sh "{py}" -c "{copy}"',
+        f"fake: sh git -C \"{repo.as_posix()}\" commit --allow-empty -m \"main moves on\"",   # so the rebase has work
+        "fake: write src/p.txt planted",
+    ]))
+
+    run(engine.wait_idle())
+
+    lines = log.read_text(encoding="utf-8").splitlines()
+    task = engine.store.task(t.id)
+    assert task.status == Status.DONE, (task.status, lines)
+    assert (repo / "src" / "p.txt").read_text().strip() == "planted"
+    # the plant worked: the session's own commit ran the worktree's hook, which refused it
+    assert "worktree pre-commit session" in lines
+    # Workgang committed the work and rebased it onto the moved main, running only the primary checkout's hooks
+    assert not [ln for ln in lines if ln.startswith("worktree") and ln.endswith(" workgang")], lines
+    assert "primary pre-commit workgang" in lines and "primary pre-rebase workgang" in lines
+    assert f"Workgang-Task: {t.id}" in git(repo, "log", "--format=%B", "-3", "main")   # commit_all's trailer
