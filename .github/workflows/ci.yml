@@ -44,8 +44,10 @@ jobs:
         run: python -m pip install -e ".[dev]"
       - name: Test
         # Tests spawn many git and Python processes, which is slow on Windows and macOS runners, so spread them over
-        # every CPU. --durations lists the slowest tests so a new slow one shows up in the log.
-        run: python -m pytest -q -n auto --durations=15
+        # every CPU. --durations lists the slowest tests so a new slow one shows up in the log. --timeout fails a hung
+        # test with every thread's stack instead of letting the job sit until GitHub cancels it hours later.
+        timeout-minutes: 30
+        run: python -m pytest -q -n auto --durations=15 --timeout=300
 
   frontend:
     runs-on: ubuntu-latest

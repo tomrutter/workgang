@@ -20,7 +20,7 @@ import json
 import os
 import re
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -172,15 +172,11 @@ def check_with_grants(tool: str, args: dict[str, Any], allow: list[str], root: P
         used: list[str] = []
         relied: list[Grant] = []
         for part in split_command(cmd):
-            pat = next((p for p in allow if matches(p, "Bash", {"command": part}, root)), None)
-            if pat is None:
-                g = next((g for g in persistent if matches(g.pattern, "Bash", {"command": part}, root, strict=True)), None)
-                if g is None:
-                    return False, f"not in allowlist: Bash({part})", []
-                pat = f"grant #{g.id}"
-                if g not in relied:
-                    relied.append(g)
-            used.append(pat)
+            covered = _bash_cover(part, allow, persistent, root, 0)
+            if covered is None:
+                return False, f"not in allowlist: Bash({part})", []
+            used.append(covered[0])
+            relied += [g for g in covered[1] if g not in relied]
         return True, ", ".join(sorted(set(used))), relied
     for pat in allow:
         if matches(pat, tool, args, root):
@@ -189,6 +185,66 @@ def check_with_grants(tool: str, args: dict[str, Any], allow: list[str], root: P
         if matches(g.pattern, tool, args, root, strict=True):
             return True, f"grant #{g.id}", [g]
     return False, f"not in allowlist: {describe(tool, args)}", []
+
+
+def _vouches(parg: str, ws: list[str], program: int) -> bool:
+    """Does the pattern's literal start spell the launcher's words up to and including the program it runs
+    (``uv run pytest*`` for ``uv run pytest -q``)? ``uv run*`` doesn't: the wildcard would stand for the program."""
+    literal = re.split(r"[*?\[]", parg, maxsplit=1)[0]
+    lw = words(literal) if literal.strip() else []
+    return 0 <= program < len(lw) and lw[:program + 1] == ws[:program + 1]
+
+
+def _launches_ok(parg: str | None, ws: list[str], allow: list[str], grants: list["Grant"], root: Path | None,
+                 depth: int) -> list["Grant"] | None:
+    """The grants relied on when everything ``ws`` launches is allowed (named by the pattern ``parg`` itself, or
+    covered on its own), else None."""
+    try:
+        launches = launched(ws)
+    except Opaque:
+        return None
+    relied: list[Grant] = []
+    for ln in launches:
+        if ln.line is not None:
+            subs: list[str] = split_command(ln.line)
+        elif parg is not None and _vouches(parg, ws, ln.program) and not exec_risk(ln.argv)[0]:
+            more = _launches_ok(None, ln.argv, allow, grants, root, depth + 1)
+            if more is None:
+                return None
+            relied += more
+            continue
+        else:
+            import shlex
+            subs = [shlex.join(ln.argv)]
+        for sub in subs:
+            covered = _bash_cover(sub, allow, grants, root, depth + 1)
+            if covered is None:
+                return None
+            relied += covered[1]
+    return relied
+
+
+def _bash_cover(part: str, allow: list[str], grants: list["Grant"], root: Path | None,
+                depth: int) -> tuple[str, list["Grant"]] | None:
+    """(the allowlist entry or grant that covers one sub-command, the grants relied on), or None. A wildcard
+    never stretches over an option that runs a command or writes anywhere (:func:`exec_risk`) unless the pattern
+    spells it, and what a launcher runs (``uv run X``, ``env X``, ``sh -c "X"``) must be covered too (T116)."""
+    if depth > _MAX_DEPTH:
+        return None
+    ws = words(part)
+    risk_word = exec_risk(ws)[1]
+    candidates = [(p, p, None) for p in allow] + [(g.pattern, f"grant #{g.id}", g) for g in grants]
+    for pattern, label, grant in candidates:
+        if not matches(pattern, "Bash", {"command": part}, root, strict=grant is not None):
+            continue
+        if risk_word and risk_word not in pattern:
+            continue
+        m = _PAT.match(pattern.strip())
+        relied = _launches_ok(m.group("arg") or "" if m else "", ws, allow, grants, root, depth)
+        if relied is None:
+            continue
+        return label, ([grant] if grant is not None else []) + relied
+    return None
 
 
 def canonical_action(tool: str, args: dict[str, Any], root: Path | None) -> str:
@@ -393,8 +449,8 @@ def words(part: str) -> list[str]:
     text = part.strip().lstrip("(").rstrip(")").strip()
     try:
         out = shlex.split(text, posix="\\" not in text)
-    except ValueError:
-        out = text.split()
+    except ValueError:      # unbalanced quotes (a part cut inside a quoted string): drop the stray quotes
+        out = [w.strip("\"'") for w in text.split()]
     return [w[1:-1] if len(w) > 1 and w[0] == w[-1] and w[0] in "\"'" else w for w in out]
 
 
@@ -431,6 +487,438 @@ def _git_sub(args: list[str]) -> tuple[str, str | None]:
     return "", cdir
 
 
+# ---- what a command line launches, and the forms of allowed tools that run or write anything (T116) --------
+# A launcher (``uv run``, ``npx``, ``env``, ``xargs``, ``sh -c``...) runs another command. Workgang treats it as
+# transparent: what it launches must be allowed on its own, and the restricted checks (network, outside writes,
+# the workgang CLI) look at it too. Some options of otherwise harmless tools run a command or write any file
+# (``git rebase --exec``, ``git -c alias.x=!sh``, ``git log --output=<file>``); an allowlist wildcard never
+# stretches over them, and the restricted profile refuses them outright. Anything the parser can't see through
+# (an encoded PowerShell command, a program named by a variable, nesting deeper than _MAX_DEPTH) fails closed.
+_MAX_DEPTH = 4
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish", "busybox"}
+POWERSHELLS = {"powershell", "pwsh"}
+_PS_VALUE = {"-executionpolicy", "-ep", "-windowstyle", "-workingdirectory", "-wd", "-configurationname",
+             "-outputformat", "-of", "-inputformat", "-if", "-version", "-psconsolefile", "-custompipename",
+             "-settingsfile"}
+# value-taking options of the launchers that run a program after their own options
+_UV_VALUE = {"--with", "-w", "--with-editable", "--with-requirements", "--python", "-p", "--directory",
+             "--project", "--package", "--extra", "--group", "--only-group", "--no-group", "--no-extra", "--env-file",
+             "--index", "--default-index", "--index-url", "-i", "--extra-index-url", "--find-links", "-f",
+             "--config-file", "--cache-dir", "--exclude-newer", "--prerelease", "--resolution", "--link-mode",
+             "--refresh-package", "--upgrade-package", "-P", "--reinstall-package", "--no-binary-package",
+             "--no-build-package", "--python-platform", "--color", "--keyring-provider", "--allow-insecure-host",
+             "--index-strategy", "--config-setting", "-C", "--fork-strategy", "--python-preference", "--from"}
+_NPX_VALUE = {"-p", "--package", "--registry", "--cache", "--userconfig", "--prefix", "--workspace", "-w"}
+_PIPX_VALUE = {"--spec", "--python", "--pip-args", "--index-url", "-i"}
+_XARGS_VALUE = {"-I", "-n", "-L", "-P", "-d", "-E", "-s", "-a", "--arg-file", "--delimiter", "--max-args",
+                "--max-procs", "--replace", "--max-lines", "--eof", "--max-chars", "--process-slot-var"}
+_PREFIX_VALUE = {"nice": {"-n", "--adjustment"}, "timeout": {"-s", "--signal", "-k", "--kill-after"},
+                 "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
+                 "ionice": {"-c", "-n", "-p", "--class", "--classdata"},
+                 "sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-r", "-t", "-U", "-T"}, "doas": {"-u", "-C"},
+                 "time": {"-f", "--format", "-o", "--output"}, "nohup": set(), "exec": {"-a"}, "builtin": set(),
+                 "command": set(), "chronic": set(), "caffeinate": {"-t", "-w"}}
+# programs that run what follows their options as a whole command line, not an argv
+_WATCH_VALUE = {"-n", "--interval", "-d", "--differences", "-q", "--equexit"}
+
+# git: options that run a command or write a file, per subcommand; long options also by unambiguous prefix
+_GIT_EXEC_LONG = {"rebase": ("exec",), "grep": ("open-files-in-pager",), "fetch": ("upload-pack",),
+                  "pull": ("upload-pack",), "clone": ("upload-pack", "template"), "ls-remote": ("upload-pack",),
+                  "push": ("receive-pack", "exec"), "archive": ("exec", "remote", "output"),
+                  "send-pack": ("receive-pack", "exec"), "fetch-pack": ("upload-pack", "exec"),
+                  "difftool": ("extcmd", "tool"), "mergetool": ("tool",), }
+_GIT_EXEC_SHORT = {"rebase": "x", "grep": "O", "clone": "u", "ls-remote": "u", "difftool": "x", "archive": "o"}
+_GIT_ALWAYS_LONG = ("output", "ext-diff", "textconv")       # diff, log, show, format-patch, range-diff...
+_GIT_EXEC_SUBS = {"filter-branch", "filter-repo", "difftool", "mergetool", "instaweb", "web--browse",
+                  "credential", "daemon", "shell", "upload-pack", "receive-pack", "remote-ext", "p4", "svn",
+                  "cvsserver", "cvsimport", "send-email", "request-pull"}
+_GIT_GLOBAL_VALUE = {"-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--attr-source"}
+# keys a ``git -c`` may set; anything else can name a program (core.pager, core.sshCommand, alias.x=!...,
+# core.hooksPath, core.fsmonitor, filter.*, diff.*.textconv, credential.helper, include.path...)
+SAFE_GIT_CONFIG = ("user.name", "user.email", "color.*", "advice.*", "core.quotepath", "core.autocrlf",
+                   "core.safecrlf", "core.filemode", "core.ignorecase", "core.longpaths", "core.abbrev",
+                   "init.defaultbranch", "commit.gpgsign", "tag.gpgsign", "merge.conflictstyle", "diff.noprefix",
+                   "diff.renames", "diff.algorithm", "pull.rebase", "pull.ff", "rebase.autosquash",
+                   "rebase.autostash", "column.ui", "log.decorate", "status.showuntrackedfiles", "gc.auto",
+                   "i18n.*", "protocol.version", "maintenance.auto")
+_GIT_CONFIG_READ = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list", "get", "list",
+                    "--get-color", "--get-colorbool"}
+# environment variables that make a program load or run something else
+_RISKY_ENV = {"PAGER", "EDITOR", "VISUAL", "BASH_ENV", "ENV", "PROMPT_COMMAND", "NODE_OPTIONS", "PERL5OPT",
+              "RUBYOPT", "PYTHONSTARTUP", "PYTHONINSPECT", "SHELLOPTS", "BASHOPTS", "PS4", "IFS", "MANPAGER",
+              "BROWSER", "SSH_ASKPASS", "SUDO_ASKPASS", "npm_config_script_shell", "NPM_CONFIG_SCRIPT_SHELL"}
+_SAFE_GIT_ENV = {"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_NAME",
+                 "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE", "GIT_TERMINAL_PROMPT", "GIT_MERGE_AUTOEDIT",
+                 "GIT_OPTIONAL_LOCKS", "GIT_FLUSH", "GIT_TRACE", "GIT_PROGRESS_DELAY"}
+_HARMLESS_PROGRAM = {"", "true", ":", "cat"}
+_EDITOR_ENV = {"GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_PAGER", "PAGER", "EDITOR", "VISUAL", "MANPAGER"}
+_NPM_RISKY = ("script-shell", "prefix", "userconfig", "globalconfig", "node-options", "call", "shell")
+
+
+class Opaque(ValueError):
+    """A command line whose launched commands can't be worked out (fail closed)."""
+
+
+@dataclass
+class Launch:
+    """One command a sub-command launches: ``argv`` (``program`` is the index in the launcher's words of the
+    program it runs, or -1 when the argv isn't a plain slice of them), or ``line``, a whole command line
+    (``sh -c``, ``cmd /c``, ``env -S``, ``npx -c``)."""
+    argv: list[str] = field(default_factory=list)
+    program: int = -1
+    line: str | None = None
+
+
+def _skip_opts(ws: list[str], i: int, value_opts: set[str] | frozenset[str], stop_at_dashdash: bool = True) -> int:
+    """The index of the first word from ``i`` that isn't an option (or an option's value)."""
+    while i < len(ws):
+        a = ws[i]
+        if a == "--" and stop_at_dashdash:
+            return i + 1
+        if not a.startswith("-") or a == "-":
+            return i
+        i += 2 if (a in value_opts and "=" not in a) else 1
+    return i
+
+
+def _argv(ws: list[str], i: int, end: int | None = None, start: int | None = None) -> list[Launch]:
+    end = len(ws) if end is None else end
+    return [Launch(ws[i if start is None else start:end], i)] if i < end else []
+
+
+def _line_after(ws: list[str], i: int) -> list[Launch]:
+    return [Launch(line=" ".join(ws[i:]))] if i < len(ws) else []
+
+
+def _launch_offset(ws: list[str]) -> int:
+    i = 0
+    while i < len(ws) and _ASSIGN.match(ws[i]):
+        i += 1
+    return i
+
+
+def launched(ws: list[str]) -> list[Launch]:
+    """What a sub-command (its words) launches: [] when it isn't a launcher. Raises :class:`Opaque` when the
+    launched command can't be worked out."""
+    base = _launch_offset(ws)
+    name, args = command_name(ws)
+    if not name:
+        return []
+    off = base + 1                         # args[k] is ws[off + k]
+    if name in SHELLS:
+        if name == "busybox" and args and args[0] in SHELLS:
+            return [Launch(x.argv, x.program + off if x.program >= 0 else -1, x.line) for x in launched(ws[off:])]
+        inline, k = False, 0
+        while k < len(args):
+            a = args[k]
+            if a in ("-o", "+o", "--rcfile", "--init-file", "-O", "+O") and k + 1 < len(args):
+                k += 2
+                continue
+            if a == "--":
+                k += 1
+                break
+            if (a.startswith("-") or a.startswith("+")) and len(a) > 1:
+                if not a.startswith("--") and "c" in a[1:]:
+                    inline = True
+                k += 1
+                continue
+            break
+        if inline:
+            return [Launch(line=args[k])] if k < len(args) else []
+        return []                          # runs a script file (or stdin): the shell itself must be allowed
+    if name == "cmd":
+        for k, a in enumerate(args):
+            low = a.lower()
+            if low[:2] in ("/c", "/k", "/r"):
+                rest = [a[2:]] if len(a) > 2 else []
+                return _line_after(rest + args[k + 1:], 0)
+        return []
+    if name in POWERSHELLS:
+        k = 0
+        while k < len(args):
+            low = args[k].lower()
+            if low.startswith("-") and len(low) > 1:
+                if "-encodedcommand".startswith(low) or low in ("-ec", "-encodedarguments", "-ea"):
+                    raise Opaque(f"{name} {args[k]}: an encoded command can't be checked")
+                if "-command".startswith(low):
+                    return _line_after(args, k + 1)
+                if "-file".startswith(low) or low == "-f":
+                    return []
+                k += 2 if low in _PS_VALUE else 1
+                continue
+            return _line_after(args, k)    # a bare command after the options
+        return []
+    if name == "env":
+        k = 0
+        while k < len(args):
+            a = args[k]
+            if a in ("-S", "--split-string") or a.startswith("--split-string="):
+                text = a.split("=", 1)[1] if "=" in a else (args[k + 1] if k + 1 < len(args) else "")
+                rest = args[k + 2:] if "=" not in a else args[k + 1:]
+                return _line_after([text, *rest], 0)
+            if a.startswith("-S") and len(a) > 2:
+                return _line_after([a[2:], *args[k + 1:]], 0)
+            if a in ("-u", "--unset", "-C", "--chdir", "-P"):
+                k += 2
+                continue
+            if a == "--":
+                k += 1
+                break
+            if a.startswith("-") and len(a) > 1:
+                k += 1
+                continue
+            break
+        start = k
+        while k < len(args) and _ASSIGN.match(args[k]):
+            k += 1
+        return _argv(ws, off + k, start=off + start) if k < len(args) else []
+    if name in ("uv", "uvx"):
+        if name == "uv":
+            if args[:1] == ["run"]:
+                k = _skip_opts(args, 1, _UV_VALUE)
+                if any(a in ("-m", "--module") for a in args[1:k]):      # uv run -m <module>: python -m
+                    return [Launch(["python", "-m", *args[k:]])] if k < len(args) else []
+                return _argv(ws, off + k)
+            if args[:2] == ["tool", "run"]:
+                return _argv(ws, off + _skip_opts(args, 2, _UV_VALUE))
+            return []
+        return _argv(ws, off + _skip_opts(args, 0, _UV_VALUE))
+    if name in ("npx", "bunx") or (name in ("npm", "pnpm", "yarn", "bun") and args[:1] in (["exec"], ["x"], ["dlx"])):
+        first = 0 if name in ("npx", "bunx") else 1
+        k = first
+        while k < len(args):
+            a = args[k]
+            if a in ("-c", "--call") or a.startswith("--call="):
+                return [Launch(line=a.split("=", 1)[1] if "=" in a else (args[k + 1] if k + 1 < len(args) else ""))]
+            if a == "--":
+                k += 1
+                break
+            if a.startswith("-") and len(a) > 1:
+                k += 2 if (a in _NPX_VALUE and "=" not in a) else 1
+                continue
+            break
+        return _argv(ws, off + k)
+    if name == "pipx" and args[:1] == ["run"]:
+        return _argv(ws, off + _skip_opts(args, 1, _PIPX_VALUE))
+    if name in ("poetry", "pdm", "hatch", "rye") and args[:1] == ["run"]:
+        return _argv(ws, off + _skip_opts(args, 1, {"-p", "--project", "-e", "--env", "--venv"}))
+    if name == "xargs":
+        k = 0
+        while k < len(args):
+            a = args[k]
+            if a == "--":
+                k += 1
+                break
+            if not a.startswith("-") or a == "-":
+                break
+            k += 2 if (a in _XARGS_VALUE and "=" not in a) else 1
+        return _argv(ws, off + k)
+    if name == "find":
+        out: list[Launch] = []
+        k = 0
+        while k < len(args):
+            if args[k] in ("-exec", "-execdir", "-ok", "-okdir"):
+                j = k + 1
+                while j < len(args) and args[j] not in (";", "\\;", "+"):
+                    j += 1
+                out += _argv(ws, off + k + 1, off + j)
+                k = j
+            k += 1
+        return out
+    if name == "watch":
+        return _line_after(args, _skip_opts(args, 0, _WATCH_VALUE))
+    if name in _PREFIX_VALUE:
+        if name == "command" and any(a in ("-v", "-V") for a in args[:1]):
+            return []
+        k = _skip_opts(args, 0, _PREFIX_VALUE[name])
+        if name == "timeout" and k < len(args):
+            k += 1                         # the duration
+        return _argv(ws, off + k)
+    return []
+
+
+def _long_hits(arg: str, names: tuple[str, ...], prefixes: bool = True) -> str:
+    """``arg`` if it is one of these long options (with or without =), or with ``prefixes`` an abbreviation
+    git's option parser would expand to one (``git rebase --exe``)."""
+    if not arg.startswith("--") or len(arg) < 4:
+        return ""
+    opt = arg[2:].split("=", 1)[0].lower()
+    return arg if any(n == opt or (prefixes and n.startswith(opt)) for n in names) else ""
+
+
+def _git_config_key_risky(key: str) -> bool:
+    key = key.split("=", 1)[0].strip().lower()
+    return not any(fnmatch.fnmatchcase(key, p) for p in SAFE_GIT_CONFIG)
+
+
+def _git_risk(args: list[str]) -> tuple[str, str]:
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "-c":
+            key = args[i + 1] if i + 1 < len(args) else ""
+            if _git_config_key_risky(key):
+                return f"git -c {key.split('=', 1)[0]} can make git run a program", "-c"
+            i += 2
+            continue
+        if a.startswith("--config-env") or (a.startswith("--exec-path") and "=" in a):
+            return f"git {a.split('=', 1)[0]} can make git run a program", a.split("=", 1)[0]
+        if a in _GIT_GLOBAL_VALUE:
+            i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        break
+    if i >= len(args):
+        return "", ""
+    sub, rest = args[i].lower(), args[i + 1:]
+    if sub in _GIT_EXEC_SUBS:
+        return f"git {sub} runs other programs", sub
+    if sub == "submodule" and "foreach" in rest:
+        return "git submodule foreach runs a command", "foreach"
+    if sub == "bisect" and rest[:1] == ["run"]:
+        return "git bisect run runs a command", "run"
+    if sub == "config" and not any(r.lower() in _GIT_CONFIG_READ for r in rest):
+        return "git config writes git's configuration, outside the worktree, and can name programs", "config"
+    longs = _GIT_EXEC_LONG.get(sub, ())
+    short = _GIT_EXEC_SHORT.get(sub, "")
+    for r in rest:
+        if hit := (_long_hits(r, longs) or _long_hits(r, _GIT_ALWAYS_LONG, prefixes=False)):
+            return f"git {sub} {hit.split('=', 1)[0]} runs a command or writes a file anywhere", hit.split("=", 1)[0]
+        if short and r.startswith("-") and not r.startswith("--") and short in r[1:]:
+            return f"git {sub} -{short} runs a command", f"-{short}"
+    return "", ""
+
+
+def _npm_risk(args: list[str]) -> tuple[str, str]:
+    for a in args:
+        if a == "--":
+            break
+        if hit := _long_hits(a, _NPM_RISKY):
+            return f"npm {hit.split('=', 1)[0]} changes which program or package runs", hit.split("=", 1)[0]
+        if a == "-C":
+            return "npm -C runs another folder's package", "-C"
+    return "", ""
+
+
+def _env_risk(ws: list[str]) -> tuple[str, str]:
+    for w in ws[:_launch_offset(ws)]:
+        var, _, value = w.partition("=")
+        up = var.upper()
+        if up in _EDITOR_ENV and value.strip("\"'") in _HARMLESS_PROGRAM:
+            continue
+        if (up in _RISKY_ENV or var in _RISKY_ENV or up.startswith(("LD_", "DYLD_"))
+                or (up.startswith("GIT_") and up not in _SAFE_GIT_ENV)):
+            return f"{var}=... makes the program load or run something else", var
+    return "", ""
+
+
+def exec_risk(ws: list[str]) -> tuple[str, str]:
+    """(why, the word that does it) when a sub-command uses a form of an otherwise ordinary tool that runs an
+    arbitrary command or writes any file: ``git rebase --exec``, ``git -c core.pager=...``, ``git log
+    --output=...``, ``npm run --script-shell``, ``GIT_PAGER=sh git log``... ("", "") otherwise."""
+    why = _env_risk(ws)
+    if why[0]:
+        return why
+    name, args = command_name(ws)
+    if any(c in name for c in "$%`"):
+        return f"the program is named by a variable ({name})", name
+    if name == "git":
+        return _git_risk(args)
+    if name in ("npm", "pnpm", "yarn"):
+        return _npm_risk(args)
+    return "", ""
+
+
+def simple_commands(cmd: str) -> list[list[str]]:
+    """The simple commands of a command line as word lists, quotes understood (unlike :func:`split_command`):
+    ``;``, ``&&``, ``||``, ``|``, ``&`` and newlines outside quotes separate commands, redirections and their
+    targets are dropped. Raises :class:`Opaque` on unbalanced quotes."""
+    import shlex
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|<>()\n\r")
+    lex.whitespace = " \t"
+    lex.whitespace_split = True
+    lex.commenters = ""
+    if re.search(r"\\[A-Za-z0-9_.$ -]", cmd):      # Windows paths: backslashes are separators, not escapes
+        lex.escape = ""
+    try:
+        tokens = list(lex)
+    except ValueError as e:
+        raise Opaque(f"can't parse the command line: {e}") from e
+    out: list[list[str]] = [[]]
+    skip = False
+    for t in tokens:
+        if t and all(c in ";&|<>()\n\r" for c in t):
+            if "<" in t or ">" in t:
+                skip = True                           # the next word is the target (a file, or the 1 of >&1)
+                if out[-1] and out[-1][-1].isdigit():
+                    out[-1].pop()                     # the 2 of 2>&1
+                continue
+            out.append([])
+            continue
+        if skip:
+            skip = False
+            continue
+        out[-1].append(t)
+    return [c for c in out if c]
+
+
+def expand(cmd: str) -> tuple[list[list[str]], str]:
+    """Every simple command a command line runs, as word lists: its own and, recursively, what launchers among
+    them launch. The second item says why the line can't be fully seen through ("" when it can)."""
+    found: list[list[str]] = []
+    problem = ""
+
+    def walk(line: str, depth: int) -> None:
+        nonlocal problem
+        if depth > _MAX_DEPTH:
+            problem = problem or f"launchers nested more than {_MAX_DEPTH} deep"
+            return
+        try:
+            cmds = simple_commands(line)
+        except Opaque as e:
+            problem = problem or str(e)
+            return
+        for ws in cmds:
+            visit(ws, depth)
+
+    def visit(ws: list[str], depth: int) -> None:
+        nonlocal problem
+        found.append(ws)
+        if depth > _MAX_DEPTH:
+            problem = problem or f"launchers nested more than {_MAX_DEPTH} deep"
+            return
+        try:
+            for ln in launched(ws):
+                if ln.line is not None:
+                    walk(ln.line, depth + 1)
+                else:
+                    visit(ln.argv, depth + 1)
+        except Opaque as e:
+            problem = problem or str(e)
+
+    walk(cmd, 0)
+    return found, problem
+
+
+def _command_words(cmd: str) -> list[list[str]]:
+    """The word lists the restricted checks look at: each :func:`split_command` part as before, plus everything
+    :func:`expand` finds (so a launched command is checked too)."""
+    return [words(p) for p in split_command(cmd)] + expand(cmd)[0]
+
+
+def risky_command(cmd: str) -> str:
+    """Why a command line, or a command it launches, runs or writes something its allowlist entry can't show
+    (:func:`exec_risk`), or why it can't be seen through; "" when neither."""
+    cmds, problem = expand(cmd)
+    for ws in cmds:
+        why, _ = exec_risk(ws)
+        if why:
+            return why
+    return problem
+
+
 def _outside(target: str, root: Path) -> bool:
     """Is ``target`` (absolute, ``~``-relative or relative to the worktree) outside ``root``? Targets with
     variables can't be resolved and count as inside (the heuristic's known gap)."""
@@ -442,48 +930,112 @@ def _outside(target: str, root: Path) -> bool:
     return not inside(t, root)
 
 
+# options whose value is a file or folder the program writes (checked like a redirection target)
+WRITE_OPTIONS = {"--output", "--output-file", "--outfile", "--out-file", "--output-dir", "--output-directory",
+                 "--out-dir", "--outdir", "--log-file", "--cache-dir", "--basetemp", "--junitxml", "--junit-xml",
+                 "--report-log", "--resultlog", "--html", "--json-report-file", "--target-dir", "--debug-file"}
+_WRITE_SHORT = {"git": {"-o"}, "ruff": {"-o"}, "curl": {"-o"}, "wget": {"-O", "-P"},
+                "sort": {"-o"}, "gcc": {"-o"}, "cc": {"-o"}}
+# programs that rewrite the paths they are given (``ruff format x``, ``ruff check --fix x``, ``sed -i``...)
+_REWRITES = {"ruff": lambda a: "format" in a or any(x.startswith("--fix") for x in a), "black": lambda a: True,
+             "isort": lambda a: True, "autopep8": lambda a: "-i" in a or "--in-place" in a,
+             "prettier": lambda a: "--write" in a or "-w" in a,
+             "sed": lambda a: any(x == "-i" or x.startswith("-i") or x.startswith("--in-place") for x in a),
+             "perl": lambda a: any(x.startswith("-") and not x.startswith("--") and "i" in x[1:] for x in a)}
+
+
+def _option_targets(name: str, args: list[str]) -> list[str]:
+    """Paths given to options that name what a program writes: ``--output=x``, ``--basetemp x``, ``git
+    format-patch -o dir``, ``pytest --cov-report=html:dir``, ``-o cache_dir=x``..."""
+    out: list[str] = []
+    short = _WRITE_SHORT.get(name, set())
+    for i, a in enumerate(args):
+        nxt = args[i + 1] if i + 1 < len(args) else ""
+        opt, eq, val = a.partition("=")
+        if opt.lower() in WRITE_OPTIONS or (name == "mypy" and opt.endswith("-report")):
+            out.append(val if eq else nxt)
+        elif a in short:
+            out.append(nxt)
+        elif opt == "--cov-report" and ":" in (val if eq else nxt):
+            out.append((val if eq else nxt).split(":", 1)[1])
+        elif a in ("-o", "--override-ini") or opt == "--override-ini":
+            ini = val if opt == "--override-ini" and eq else nxt
+            if ini.split("=", 1)[0].strip() in ("cache_dir", "junit_logging", "log_file"):
+                out.append(ini.split("=", 1)[1] if "=" in ini else "")
+    return [t for t in out if t]
+
+
+def _git_write_targets(args: list[str]) -> list[str]:
+    """Paths a git command creates outside the repository: ``worktree add <path>``, ``init <path>``, ``clone
+    <src> <path>``, ``bundle create <file>``."""
+    i = _skip_opts(args, 0, _GIT_GLOBAL_VALUE | {"-c"}, stop_at_dashdash=False)
+    sub, rest = (args[i].lower(), args[i + 1:]) if i < len(args) else ("", [])
+    pos = [a for a in rest if not a.startswith("-")]
+    if sub == "worktree" and pos[:1] == ["add"]:
+        return pos[1:2]
+    if sub == "init":
+        return pos[:1]
+    if sub == "clone":
+        return pos[1:2]
+    if sub == "bundle" and pos[:1] == ["create"]:
+        return pos[1:2]
+    return []
+
+
+def _outside_in(ws: list[str], root: Path) -> list[str]:
+    found: list[str] = []
+    name, args = command_name(ws)
+    if name in CD_COMMANDS:
+        dest = next((a for a in args if not a.startswith("-")), "~")
+        if dest != "-" and _outside(dest, root):
+            found.append(dest)
+    elif name in WRITE_COMMANDS:
+        found += [a for a in args if not a.startswith("-") and _outside(a, root)]
+    elif name == "dd":
+        found += [a[3:] for a in args if a.startswith("of=") and _outside(a[3:], root)]
+    elif name == "git":
+        sub, cdir = _git_sub(args)
+        if cdir is not None and sub not in GIT_READ and _outside(cdir, root):
+            found.append(cdir)
+        found += [t for t in _git_write_targets(args) if _outside(t, root)]
+    elif name in _REWRITES and _REWRITES[name](args):
+        found += [a for a in args if not a.startswith("-") and _outside(a, root)]
+    found += [t for t in _option_targets(name, args) if _outside(t, root)]
+    return found
+
+
 def outside_writes(cmd: str, root: Path) -> list[str]:
     """What a command line visibly writes, or moves into, outside ``root``: redirection targets, the paths of
-    file-changing commands (``rm``, ``cp``, ``mkdir``, ``tee``, ``New-Item``...), ``git -C <dir>`` for a
-    writing git command, and ``cd`` out of the worktree (a later relative write would land there; the
-    Bash tool keeps its directory between calls)."""
+    file-changing commands (``rm``, ``cp``, ``mkdir``, ``tee``, ``New-Item``...), output options (``--output``,
+    ``pytest --basetemp``...), ``git -C <dir>`` for a writing git command, and ``cd`` out of the worktree (a
+    later relative write would land there; the Bash tool keeps its directory between calls). Commands that
+    launchers run (``uv run``, ``env``, ``sh -c``...) are checked too."""
     found: list[str] = []
     for part in split_command(cmd):
         for m in _REDIRECT_TARGET.finditer(part):
             target = m.group(1).strip("\"'")
             if _outside(target, root):
                 found.append(target)
-        name, args = command_name(words(part))
-        if name in CD_COMMANDS:
-            dest = next((a for a in args if not a.startswith("-")), "~")
-            if dest != "-" and _outside(dest, root):
-                found.append(dest)
-        elif name in WRITE_COMMANDS:
-            found += [a for a in args if not a.startswith("-") and _outside(a, root)]
-        elif name == "dd":
-            found += [a[3:] for a in args if a.startswith("of=") and _outside(a[3:], root)]
-        elif name == "git":
-            sub, cdir = _git_sub(args)
-            if cdir is not None and sub not in GIT_READ and _outside(cdir, root):
-                found.append(cdir)
+    for ws in _command_words(cmd):
+        found += [t for t in _outside_in(ws, root) if t not in found]
     return found
 
 
 def network_command(cmd: str) -> str:
     """The first sub-command that is a network client (``curl``, ``wget``, ``ssh``, ``Invoke-WebRequest``, a
     remote git command...), or ""."""
-    for part in split_command(cmd):
-        name, args = command_name(words(part))
+    for ws in _command_words(cmd):
+        name, args = command_name(ws)
         if name in NETWORK_COMMANDS or (name == "git" and _git_sub(args)[0] in GIT_NETWORK):
-            return part
+            return " ".join(ws)
     return ""
 
 
 def runs_workgang(cmd: str) -> str:
     """The first sub-command that runs the ``workgang`` CLI (directly, ``python -m workgang``, ``uv run``,
     ``uvx``, ``pipx run``), or ""."""
-    for part in split_command(cmd):
-        ws = words(part)
+    for ws in _command_words(cmd):
+        part = " ".join(ws)
         name, args = command_name(ws)
         if name == "workgang":
             return part
