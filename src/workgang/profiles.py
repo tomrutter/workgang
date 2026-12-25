@@ -107,12 +107,48 @@ def validate(data: Mapping[str, Any], user: Mapping[str, Any]) -> list[str]:
         raise ValueError(f"security.env lists names, not values: {bad[0].split('=', 1)[0]!r}")
     if not isinstance(sec.get("network", True), bool):
         raise ValueError("security.network must be true or false")
+    sandbox = sec.get("sandbox") or {}
+    if not isinstance(sandbox, Mapping):
+        raise ValueError("security.sandbox must be a table")
+    if "image" in sandbox:
+        check_image(sandbox["image"])
     warnings: list[str] = []
     if "profile" not in (user.get("security") or {}):
         warnings.append("security.profile isn't set, so sessions run as trusted-local: with your whole environment "
                         "and Claude Code's own read-only tools unchecked. Set security.profile = \"restricted\" (or "
                         "\"trusted-local\" to keep this and silence the warning) in .workgang/config.toml.")
     return warnings
+
+
+# A container image reference as runtimes accept it: [registry[:port]/]name[:tag][@digest]. Deliberately loose about
+# the parts, strict about what matters (T120, finding H4): it starts with a letter or digit, so the runtime can't
+# read it as an option (``--privileged``), and has no whitespace, control or shell characters.
+IMAGE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@+-]{0,254}")
+
+
+def check_image(image: Any, where: str = "security.sandbox.image") -> str:
+    """``image`` if it is a safe container image name, else ValueError. Called where the config loads
+    (:func:`validate`) and again where the image is used (:func:`sandbox_image`)."""
+    if not isinstance(image, str) or not image:
+        raise ValueError(f"{where} must be an image name such as \"ghcr.io/acme/dev:1.2\"")
+    if image.startswith("-"):
+        raise ValueError(f"{where} = {image!r} starts with '-', so the container runtime would read it as an "
+                         "option; use an image name")
+    if any(ch.isspace() or not ch.isprintable() for ch in image):
+        raise ValueError(f"{where} = {image!r} contains whitespace or control characters")
+    if not IMAGE_RE.fullmatch(image):
+        raise ValueError(f"{where} = {image!r} is not an image name: use letters, digits and . _ / : @ + -, "
+                         "starting with a letter or digit (at most 255 characters)")
+    return image
+
+
+def sandbox_image(config: Any) -> str:
+    """The configured sandbox image (``security.sandbox.image``), checked again at the point of use, or "" when
+    none is set. Whatever starts a container must take the image from here (and put ``--`` before it in the
+    runtime's argv where the runtime supports it), never straight from the config."""
+    get = getattr(config, "get", lambda _k, _d=None: None)
+    image = get("security.sandbox.image")
+    return "" if image is None else check_image(image)
 
 
 def for_task(config: Any, task: Any = None) -> SecurityProfile:

@@ -95,6 +95,24 @@ What the profile refuses, it refuses outright: no permission request, and no gra
 
 The write-scope check is a separate policy and applies under every profile: at merge time, the branch's diff must stay inside the task's write scope.
 
+### Changes to control files need your approval
+
+Some files change what later sessions, the merge gate or git may do once they reach main. A session could otherwise widen its own powers through them: a `SessionStart` hook in `.claude/settings.json` runs in every later session (and in your own Claude Code), and `.workgang/config.toml` sets the profile, the allowlists, `server.require_key` and the sandbox image. These are the **control files** (the list is `scopes.CONTROL_FILES`; case never counts):
+
+| Path | Why |
+|---|---|
+| `.claude/` (at any depth) | Claude Code settings: hooks, `env`, `apiKeyHelper`, MCP switches; commands and agents |
+| `.mcp.json` | MCP servers that Claude Code starts as processes |
+| `.workgang/`, except `.workgang/reviews/` | `config.toml`, and the context, plans and goals every briefing is built from |
+| `.gitattributes` (at any depth), `.gitmodules`, `.githooks/`, `.husky/` | git filters and merge drivers, submodule URLs, shared hooks |
+| `.github/workflows/` | CI that runs with the repository's secrets |
+
+When a task's branch changes any of them, the merge gate runs as usual and then waits. The task stays `merging`, and the inbox gets an **Approve changes to control files** item that lists the files and shows their diff. **Approve and land** lands the candidate you looked at. **Refuse** sends the task back to its session for a fix, with your note. There is nothing to waive, and only a person can answer: an agent relaying through MCP is refused, and a session can't reach the API. The approval covers exactly the content you saw. If the session changes those files again, or touches another control file, you are asked again. Your answer is recorded as evidence and as a `control_files` event in the task's history.
+
+A change that touches a control file is never treated as docs-only, so `gate.skip_for_docs_only` doesn't skip the gate commands for it, even though `.workgang/` changes otherwise count as documentation. `.workgang/reviews/` is left out because review, plan and grill sessions write their documents there.
+
+`security.sandbox.image` (for the coming `sandboxed` profile) must be an image name: it must start with a letter or digit and use only letters, digits and `. _ / : @ + -`. A name that starts with `-` (which a container runtime would read as an option such as `--privileged`), or that has whitespace or control characters, stops Workgang at start-up. The name is checked again wherever the image is used.
+
 ### Sessions can't act as you through the API
 
 Under every profile, a session's shell commands and `WebFetch` calls that name Workgang's port (`127.0.0.1:8765`, `localhost:8765`, `("127.0.0.1", 8765)`, any `host:8765`), and commands that run the `workgang` CLI, are refused, so a session can't approve its own permission requests or waive its own checks with `curl`. The server backs this up: `workgang serve` makes a fresh **control key** on every start and puts it in the URL it prints and opens (`?token=...`). Requests that change something (anything but `GET`) and the take-over terminal need that key; reading doesn't. The key lives only in the server's memory and that URL. It is never written to disk or passed to a session. A page you opened without the key can look but not act: open the printed URL again. With `server.token` set, the token guards everything instead. `server.require_key = false` turns the key off, which lets any program on your machine, sessions included, change things through the API.

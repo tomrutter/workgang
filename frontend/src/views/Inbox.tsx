@@ -156,7 +156,7 @@ export function Item({ it, onDone, picked, onPick, onLink, linked = [] }: {
     permission: "Permission requested",
     external: "Waiting for external data",
     error: it.payload?.kind === "blocked" ? "Blocked" : it.payload?.kind === "budget" ? "Spending cap reached" : "Failed",
-    check: "Confirm a human check",
+    check: it.payload?.kind === "control_files" ? "Approve changes to control files" : "Confirm a human check",
   };
   const unlink = async () => {
     setErr("");
@@ -199,7 +199,7 @@ export function Item({ it, onDone, picked, onPick, onLink, linked = [] }: {
       {it.type === "permission" && <PermissionBox payload={it.payload} busy={busy} onSubmit={respond} taskId={it.task_id} taskKind={it.task?.kind} />}
       {it.type === "external" && <ExternalBox payload={it.payload} busy={busy} onSubmit={respond} />}
       {it.type === "error" && <ErrorBox it={it} busy={busy} onSubmit={respond} />}
-      {it.type === "check" && <CheckBox payload={it.payload} busy={busy} onSubmit={respond} />}
+      {it.type === "check" && <CheckBox payload={it.payload} busy={busy} onSubmit={respond} taskId={it.task_id} />}
       {err && <p className="error-text">{err}</p>}
     </article>
   );
@@ -456,9 +456,35 @@ function ExternalBox({ payload, busy, onSubmit }: { payload: any; busy: boolean;
   );
 }
 
-/** A required human acceptance check: the merge gate passed and waits for a person (T16). */
-function CheckBox({ payload, busy, onSubmit }: { payload: any; busy: boolean; onSubmit: (b: unknown) => void }) {
+/** Changes to control files (.claude/, .mcp.json, .workgang/ ...): the merge gate passed and waits for a person to
+ * approve exactly these changes (T120, security finding H4). There is no waive: approving is the decision. */
+function ControlFilesBox({ payload, busy, onSubmit, taskId }: { payload: any; busy: boolean; onSubmit: (b: unknown) => void; taskId: string }) {
   const [text, setText] = useState("");
+  const files: string[] = payload.files || [];
+  return (
+    <div className="form">
+      <p>This task changes control files: files that change what later sessions, the merge gate or git may do once they are on main (hooks, MCP servers, Workgang's config and allowlists, CI).</p>
+      <pre className="code">{files.join("\n")}</pre>
+      <p className="muted">Candidate <code>{String(payload.candidate || "").slice(0, 12)}</code> on <code>{payload.branch}</code> passed the merge gate. It lands only once you approve these changes; a later edit of them asks again.</p>
+      <details open={files.length <= 3}>
+        <summary>The changes{payload.diff_truncated ? " (cut short; see all the task's changes)" : ""}</summary>
+        <pre className="code">{payload.diff}</pre>
+      </details>
+      <label>Note<textarea rows={2} value={text} onChange={(e) => setText(e.target.value)}
+        placeholder="What you checked, or what the session should undo" /></label>
+      <div className="row wrap">
+        <button disabled={busy} onClick={() => onSubmit({ verdict: "pass", text })}>Approve and land</button>
+        <button className="quiet" disabled={busy} onClick={() => onSubmit({ verdict: "fail", text })}>Refuse (send back for a fix)</button>
+        <a className="button quiet" href={`#/task/${taskId}/diff`}>See all the task's changes</a>
+      </div>
+    </div>
+  );
+}
+
+/** A required human acceptance check: the merge gate passed and waits for a person (T16). */
+function CheckBox({ payload, busy, onSubmit, taskId }: { payload: any; busy: boolean; onSubmit: (b: unknown) => void; taskId: string }) {
+  const [text, setText] = useState("");
+  if (payload.kind === "control_files") return <ControlFilesBox payload={payload} busy={busy} onSubmit={onSubmit} taskId={taskId} />;
   return (
     <div className="form">
       <p><b>{payload.check_id}</b>: {payload.description}</p>

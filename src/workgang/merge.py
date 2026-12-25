@@ -127,6 +127,19 @@ def is_transient(error: BaseException | str) -> bool:
     return bool(TRANSIENT.search(str(error)))
 
 
+# T120: the pseudo-check a person answers to approve changes to control files. Its id can't clash with an
+# acceptance check's (``models.CHECK_ID`` has no ':'); its evidence rows' version is the digest of the changes.
+CONTROL_CHECK = "workgang:control-files"
+CONTROL_KIND = "control_files"
+CONTROL_DIFF_MAX = 60_000    # characters of the control files' diff kept in the inbox item
+
+
+def _docs_only(g: Any, files: list[str]) -> bool:
+    """Only documentation changed, so ``gate.skip_for_docs_only`` may skip the gate commands. Never when a control
+    file changed (T120): ``.workgang/config.toml`` is under ``.workgang/`` but is no document."""
+    return g.is_docs_only(files) and not scopes.control_files(files)
+
+
 def gate_digest(commands: list[str]) -> str:
     return hashlib.sha256("\n".join(commands).encode("utf-8")).hexdigest()[:16]
 
@@ -451,7 +464,7 @@ class MergeOps:
                 validated = op["validated_sha"]
             else:
                 cmds: list[str] = []
-                if not (c["skip_docs"] and g.is_docs_only(files)):
+                if not (c["skip_docs"] and _docs_only(g, files)):
                     groups = self.e.scoped_gate_groups(files)
                     cmds = c["gate_cmds"] + [cmd for grp in groups for cmd in grp["commands"]]
                     if groups:
@@ -495,15 +508,18 @@ class MergeOps:
                 op = self.observe(op, validated_sha=validated, data=data,
                                   reason=(f"gate passed on {validated[:12]}" if ran else "no gate commands to run")
                                   + (f"; acceptance check(s) not passing: {', '.join(bad)}" if bad else ""))
+                pending: list[dict[str, Any]] = []
                 if t is not None and t.acceptance and validated == rebased:   # enforcement (T16)
                     failed, pending = evidence.blocking(evidence.status(self.store, t, validated))
                     if failed:
                         return Outcome(S.FAILED_CHECKS, "acceptance",
                                        evidence.failure_text(self.store, t, failed, validated), files,
                                        pending=failed)
-                    if pending:
-                        return Outcome(S.AWAITING_CHECKS, "acceptance", "", files, pending=pending)
-            integrate = c.get("integration") and not g.is_docs_only(files) and not (
+                if validated == rebased:   # T120: changed control files wait for a person's approval
+                    pending = pending + self.control_pending(task_id, expected_old, validated, files)
+                if pending:
+                    return Outcome(S.AWAITING_CHECKS, "acceptance", "", files, pending=pending)
+            integrate = c.get("integration") and not _docs_only(g, files) and not (
                 resume == "land" and op["state"] in (str(S.ROLLBACK_POINT_CREATED), str(S.LANDING)))
             if validated != rebased:
                 res: GateResult = GateResult(False, "branch_moved",
@@ -630,23 +646,45 @@ class MergeOps:
         """The gate passed but required human checks have no verdict: park the op in AWAITING_CHECKS and ask a
         person, one inbox item per check. The task stays ``merging``; nothing holds the merge lock meanwhile."""
         ids = [p["id"] for p in out.pending]
+        what = [f"approval of control file changes ({', '.join(p['files'])})" if p["id"] == CONTROL_CHECK
+                else f"human check {p['id']}" for p in out.pending]
         with self.store.transaction():
             op = self.step(op, S.AWAITING_CHECKS, phase="observed", actor="system",
                            data={"pending": ids, "candidate": op["validated_sha"]},
-                           reason=f"gate passed on {op['validated_sha'][:12]}; waiting for a person to confirm "
-                                  f"human check(s): {', '.join(ids)}"[:300])
+                           reason=f"gate passed on {op['validated_sha'][:12]}; waiting for a person: "
+                                  f"{'; '.join(what)}"[:300])
             self.ensure_check_items(op, out.pending)
         self.e.poke()
 
     def ensure_check_items(self, op: dict[str, Any], pending: list[dict[str, Any]]) -> list[int]:
         """An open ``check`` inbox item for each pending human check that has none. Returns the new item ids."""
         task_id = op["task_id"]
-        have = {it.payload.get("check_id") for it in self.store.inbox(task_id=task_id) if it.type == InboxType.CHECK}
+        have = {}
+        asked = {p["version"] for p in pending if p["id"] == CONTROL_CHECK}
+        for it in self.store.inbox(task_id=task_id):
+            if it.type != InboxType.CHECK:
+                continue
+            if it.payload.get("check_id") == CONTROL_CHECK and it.payload.get("check_version") not in asked:
+                # T120: it showed other changes than the candidate has now; ask about these instead
+                self.store.resolve_inbox(it.id, {"closed": "the control file changes it asked about changed"})
+                continue
+            have[it.payload.get("check_id")] = it
         t = self.store.task(task_id)
         title = t.title if t else task_id
         made = []
         for p in pending:
             if p["id"] in have:
+                continue
+            if p["id"] == CONTROL_CHECK:
+                item = self.store.add_inbox(task_id, InboxType.CHECK, {
+                    "kind": CONTROL_KIND, "check_id": CONTROL_CHECK, "description": p["description"],
+                    "check_version": p["version"], "required": True, "op_id": op["id"],
+                    "candidate": op["validated_sha"], "branch": self.git.branch(task_id), "files": p["files"],
+                    "diff": p["diff"], "diff_truncated": p["diff_truncated"],
+                    "reason": f"{task_id} ({title}) passed the merge gate but changes control files that widen what "
+                              f"later sessions or the gate may do: {', '.join(p['files'])}. Read the changes and "
+                              "approve them (it lands) or refuse them (sends it back for a fix)."})
+                made.append(item.id)
                 continue
             item = self.store.add_inbox(task_id, InboxType.CHECK, {
                 "kind": "acceptance_check", "check_id": p["id"], "description": p.get("description", ""),
@@ -663,11 +701,52 @@ class MergeOps:
                 self.store.resolve_inbox(it.id, {"closed": reason})
 
     def pending_checks(self, op: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """(failed, pending) for an op's recorded candidate (``evidence.blocking``)."""
+        """(failed, pending) for an op's recorded candidate (``evidence.blocking``), with the control file approval
+        it still needs (:meth:`control_pending`)."""
         t = self.store.task(op["task_id"])
         if t is None:
             return [], []
-        return evidence.blocking(evidence.status(self.store, t, op["validated_sha"]))
+        failed, pending = evidence.blocking(evidence.status(self.store, t, op["validated_sha"]))
+        old, new = op["expected_old"], op["validated_sha"]
+        if old and new:
+            pending = pending + self.control_pending(t.id, old, new, self.git.files_between(old, new))
+        return failed, pending
+
+    # ---- control files (security finding H4, T120) -----------------------------------------------------------
+    def control_changes(self, old: str, new: str, files: list[str]) -> tuple[str, list[str]]:
+        """(version, paths): the control files (``scopes.control_files``) among ``files`` that differ between
+        ``old`` and ``new``, and a digest of what they hold at ``new`` (path, mode and blob, or deleted). A person's
+        approval is bound to that digest: any later change to those files, or another control file, asks again."""
+        ctl = scopes.control_files(files)
+        if not ctl:
+            return "", []
+        want = set(ctl)
+        raw = self.git.run("diff", "--raw", "-z", "--no-renames", "--no-abbrev", old, new).stdout.split("\0")
+        entries = []
+        for meta, path in zip(raw[0::2], raw[1::2]):   # ":<old mode> <new mode> <old blob> <new blob> <status>"
+            if path in want:
+                parts = meta.split()
+                entries.append(f"{path}\0{parts[1] if len(parts) > 1 else ''}\0{parts[3] if len(parts) > 3 else ''}")
+        if not entries:
+            return "", []
+        version = hashlib.sha256("\n".join(sorted(entries)).encode("utf-8", "surrogateescape")).hexdigest()
+        return version, sorted(p.split("\0", 1)[0] for p in entries)
+
+    def control_pending(self, task_id: str, old: str, new: str, files: list[str]) -> list[dict[str, Any]]:
+        """The control file approval the candidate ``new`` still needs (one pending entry), or nothing: no control
+        file changed, or a person approved exactly these changes (an evidence row, ``CONTROL_CHECK`` at the digest)."""
+        version, paths = self.control_changes(old, new, files)
+        if not paths:
+            return []
+        rows = self.store.evidence(task_id, check_id=CONTROL_CHECK, check_version=version)
+        if any(r["status"] == evidence.PASSED for r in rows):
+            return []
+        p = self.git.run("diff", "--no-renames", old, new, "--", *paths, check=False,
+                         env={"GIT_LITERAL_PATHSPECS": "1"})
+        diff = p.stdout
+        return [{"id": CONTROL_CHECK, "kind": CONTROL_KIND, "required": True, "version": version, "files": paths,
+                 "description": "Changes to control files: " + ", ".join(paths),
+                 "diff": diff[:CONTROL_DIFF_MAX], "diff_truncated": len(diff) > CONTROL_DIFF_MAX}]
 
     async def checks_resolved(self, task_id: str, actor: str = "user") -> bool:
         """After a verdict, a waiver or an edit of the checks: carry on an op in AWAITING_CHECKS whose required
@@ -682,13 +761,14 @@ class MergeOps:
         self.e._track(asyncio.create_task(self.merge(task_id, actor, op, "checks"), name=f"merge-checks-{task_id}"))
         return True
 
-    async def human_failed(self, task_id: str, check_id: str, text: str) -> None:
-        """A person failed a human check: end the waiting op in FAILED_CHECKS and send the task back for a fix."""
+    async def human_failed(self, task_id: str, check_id: str, text: str, stage: str = "acceptance") -> None:
+        """A person failed a human check (or refused control file changes, ``stage`` ``control_files``): end the
+        waiting op in FAILED_CHECKS and send the task back for a fix."""
         async with self.e.merge_lock:
             op = self.store.open_merge_op(task_id)
             if op is None or op["state"] != str(S.AWAITING_CHECKS):
                 return
-            await self._failed(op, Outcome(S.FAILED_CHECKS, "acceptance", text, pending=[{"id": check_id}]), "user")
+            await self._failed(op, Outcome(S.FAILED_CHECKS, stage, text, pending=[{"id": check_id}]), "user")
         self.e.poke()
 
     def close_open(self, task_id: str, state: OpState, reason: str, actor: str = "git") -> None:

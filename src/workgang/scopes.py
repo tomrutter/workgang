@@ -22,6 +22,23 @@ from pathlib import Path, PurePosixPath
 
 DEFAULT_ALWAYS = [".workgang/reviews/**"]
 
+# Control files (security finding H4, T120): files that change what later sessions, the merge gate or git itself
+# may do once they reach main. A task whose diff touches one never counts as docs-only, and it lands only after a
+# person approves those exact changes at the merge gate (``merge.MergeOps.control_pending``). This is the one
+# list; docs/security-profiles.md describes it. Matched like scope patterns, always ignoring case.
+CONTROL_FILES = (
+    "**/.claude/**",          # Claude Code settings (hooks, env, apiKeyHelper, MCP switches), commands, agents
+    ".mcp.json",              # MCP servers Claude Code starts as processes
+    ".workgang/**",           # config.toml (profile, allowlists, require_key, sandbox image), context, plans, goals
+    "**/.gitattributes",      # filters and merge drivers
+    ".gitmodules",            # submodule URLs
+    ".githooks/**",           # shared git hooks
+    ".husky/**",
+    ".github/workflows/**",   # CI that runs with the repository's secrets
+)
+# Written by review, plan and grill sessions as their normal output; not control files.
+CONTROL_EXEMPT = (".workgang/reviews/**",)
+
 
 def nfc(text: str) -> str:
     """Unicode NFC: macOS hands out file names decomposed (NFD), git and agents usually send them composed."""
@@ -121,6 +138,14 @@ def in_scope(path: str, scope: list[str], always: list[str] | None = None, ci: b
 
 def outside(paths: list[str], scope: list[str], always: list[str] | None = None, ci: bool = False) -> list[str]:
     return [p for p in paths if not in_scope(p, scope, always, ci)]
+
+
+def control_files(paths: list[str]) -> list[str]:
+    """The paths in ``paths`` that are control files (:data:`CONTROL_FILES` minus :data:`CONTROL_EXEMPT`). Case never
+    counts, whatever this filesystem does: a ``.Claude/Settings.json`` that lands on main is ``.claude/settings.json``
+    in a checkout on Windows or macOS. The exemption is matched with case, so it can't be borrowed that way."""
+    return [p for p in paths if any(matches(p, pat, True) for pat in CONTROL_FILES)
+            and not any(matches(p, pat, False) for pat in CONTROL_EXEMPT)]
 
 
 def static_prefix(pattern: str) -> str:

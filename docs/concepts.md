@@ -144,7 +144,7 @@ Every task that is not running says why, and when tasks compete for slots the re
 
 ## The merge gate
 
-When a build task finishes: commit leftovers → rebase onto main → run `gate.commands` (skipped for docs-only changes) → tag `workgang/pre-<task>` → move main to the validated commit with a compare-and-swap (`git update-ref` with the expected old value), then bring the primary checkout along with `git read-tree -m -u`. If main moved meanwhile, nothing lands and the candidate is validated again. Each merge is a recorded operation that a restart picks up where it stopped.
+When a build task finishes: commit leftovers → rebase onto main → run `gate.commands` (skipped for docs-only changes) → wait for your approval if the branch changes [control files](configuration.md#changes-to-control-files-need-your-approval) → tag `workgang/pre-<task>` → move main to the validated commit with a compare-and-swap (`git update-ref` with the expected old value), then bring the primary checkout along with `git read-tree -m -u`. If main moved meanwhile, nothing lands and the candidate is validated again. Each merge is a recorded operation that a restart picks up where it stopped.
 
 If the rebase conflicts or the checks fail, the same session resumes with the output and fixes it, up to `gate.max_fix_attempts` times. After that the task goes to `error`, and its worktree is kept so you can diagnose it. Every merge can be rolled back from the GUI to its `workgang/pre-<task>` tag.
 
