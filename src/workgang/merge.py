@@ -367,11 +367,13 @@ class MergeOps:
                     self.store.emit("merge_step", {"step": str(S.LANDED), "phase": "observed", "code": "cancel_too_late"},
                                     task_id=task_id, actor="git", op_id=op["id"],
                                     reason="the cancel came after the compare-and-swap; the landing stands")
-                if cfg.get("git.push_after_merge"):
-                    await asyncio.to_thread(self.git.push, cfg.get("git.remote", "origin"))
-                    self.observe(op, reason=f"pushed {self.git.main} to the remote", data={"pushed": True})
         await e._finish(task_id, "git", "merge gate passed and the validated commit landed on main"
                         if out.state == S.LANDED else "no changes to merge")
+        if out.state == S.LANDED and cfg.get("git.push_after_merge"):
+            # after _finish, so the remote also gets the "done" spec commit: a task branched from main after this
+            # one finished would otherwise carry that commit (a control file change, T120) onto a fresh clone's main
+            await asyncio.to_thread(self.git.push, cfg.get("git.remote", "origin"))
+            self.observe(op, reason=f"pushed {self.git.main} to the remote", data={"pushed": True})
         self._complete(op)
 
     def _complete(self, op: dict[str, Any]) -> None:

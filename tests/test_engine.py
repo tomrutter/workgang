@@ -2585,3 +2585,20 @@ def test_safe_sandbox_image_name_loads(repo):
         encoding="utf-8")
     assert profiles.sandbox_image(Config.load(repo)) == "ghcr.io/acme/dev:1.2@sha256:abc"
     assert profiles.sandbox_image(Config({})) == ""
+
+
+def test_push_after_merge_also_pushes_the_done_spec_commit(engine, repo, tmp_path):
+    """With git.push_after_merge the remote gets main after the task's "done" spec commit, not just the merge: a fresh
+    clone (the GitHub Action's next runner) would otherwise see a later task's branch carry that spec commit, a
+    control file change that waits for a person (T120)."""
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+    git(repo, "remote", "add", "origin", str(origin))
+    git(repo, "push", "-u", "origin", "main")
+    engine.config.data["git"]["push_after_merge"] = True
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write feat.txt v1\nfake: commit feat")
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE
+    assert git(origin, "rev-parse", "main").strip() == git(repo, "rev-parse", "main").strip()
+    assert f"workgang: {t.id} done" in git(origin, "log", "-1", "--format=%s", "main")
