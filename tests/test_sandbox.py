@@ -432,3 +432,155 @@ def test_real_container_cannot_read_outside_its_mounts_or_reach_the_network(real
     left = subprocess.run([rt.path, "ps", "-aq", "--filter", "label=workgang.task=T1"], capture_output=True,
                           text=True, check=False).stdout.strip()
     assert not left        # --rm: no container left behind
+
+
+# ---- gate commands and acceptance checks run in the task's container (security finding H1, T117) ---------------
+def _boxed(**kw):
+    return profiles.SecurityProfile.from_dict({"name": "sandboxed", "sandbox_image": IMAGE, "network": False, **kw})
+
+
+def _managed_worktree(repo, tmp_path, task_id="T1"):
+    from workgang.gitops import Git
+    g = Git(repo, worktree_root=tmp_path / "wts")
+    return g, g.create_worktree(task_id).resolve()
+
+
+def _recording_runtime(tmp_path, monkeypatch):
+    """A stand-in runtime that records each launch and exits 0."""
+    log = tmp_path / "launches.jsonl"
+    fake = tmp_path / "fake-docker"
+    fake.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
+                    f"with open({str(log)!r}, 'a') as f:\n"
+                    "    f.write(json.dumps({'argv': sys.argv[1:], 'env': sorted(os.environ)}) + '\\n')\n",
+                    encoding="utf-8")
+    fake.chmod(0o755)
+    fake_runtime(monkeypatch, sandbox.Runtime("docker", str(fake)))
+    return log
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the sandboxed profile is unavailable on native Windows")
+def test_sandboxed_gate_commands_run_through_the_container_command(repo, tmp_path, monkeypatch):
+    from workgang.sandbox import commands
+    log = _recording_runtime(tmp_path, monkeypatch)
+    g, wt = _managed_worktree(repo, tmp_path)
+    common = g.common_dir()
+    confine = commands.Confinement(_boxed(env=("ALLOWED_VAR",)), g, "T1",
+                                   base_env={"PATH": os.environ["PATH"], "ALLOWED_VAR": "yes", "HOST_SECRET": "s"})
+    r = g.run_gate("T1", ["pytest -q"], 30, confine=confine)
+    assert r.ok, r.output
+    assert "[sandboxed: commands run in the task's container]" in r.output
+    (launch,) = [json.loads(ln) for ln in log.read_text().splitlines()]
+    argv = launch["argv"]
+    assert argv[0] == "run" and argv[argv.index(IMAGE) + 1:] == ["sh", "-c", "pytest -q"]
+    assert flag_values(argv, "--network") == ["none"] and flag_values(argv, "--workdir") == [str(wt)]
+    mounts = flag_values(argv, "--mount")
+    assert f"type=bind,source={wt},target={wt}" in mounts and f"type=bind,source={common},target={common}" in mounts
+    assert "ALLOWED_VAR" in flag_values(argv, "--env") and "HOST_SECRET" not in json.dumps(argv)
+    assert "ALLOWED_VAR" in launch["env"] and "HOST_SECRET" not in launch["env"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the sandboxed profile is unavailable on native Windows")
+def test_sandboxed_commands_never_pass_when_the_sandbox_cannot_run(repo, tmp_path, monkeypatch):
+    """No runtime, or a redirected .git file: the command doesn't run, and that is a failure (gate) or an error
+    (acceptance check), never a pass on the host."""
+    from workgang import evidence
+    from workgang.sandbox import commands
+    marker = tmp_path / "ran.txt"
+    cmd = f'"{sys.executable}" -c "open({str(marker)!r}, \'w\').write(\'x\')"'
+    g, wt = _managed_worktree(repo, tmp_path)
+    fake_runtime(monkeypatch, None)
+    confine = commands.Confinement(_boxed(), g, "T1")
+    r = g.run_gate("T1", [cmd], 30, confine=confine)
+    assert not r.ok and "could not run the command" in r.output and "sandboxed profile unavailable" in r.output
+    run_ = evidence.run_command(cmd, wt, 30, confine)
+    assert run_.status == evidence.ERROR and b"sandboxed profile unavailable" in run_.output
+    fake_runtime(monkeypatch)
+    (wt / ".git").write_text(f"gitdir: {(tmp_path / 'elsewhere').as_posix()}\n", newline="\n")
+    run_ = evidence.run_command(cmd, wt, 30, commands.Confinement(_boxed(), g, "T1"))
+    assert run_.status == evidence.ERROR and b"refused to run" in run_.output
+    assert not marker.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the sandboxed profile is unavailable on native Windows")
+def test_sandboxed_task_gate_and_acceptance_checks_run_in_its_container(engine, tmp_path, monkeypatch):
+    """End to end: a sandboxed task's gate commands and command checks go through the runtime, with the task's
+    worktree mounts and only the allowed environment. The stand-in runtime plays the agent for the session and the
+    container for `sh -c` launches (running the command in --workdir with only the --env names)."""
+    log = tmp_path / "launches.jsonl"
+    fake = tmp_path / "fake-docker"
+    fake.write_text(
+        f"#!{sys.executable}\nimport json, os, pathlib, subprocess, sys\n"
+        "args = sys.argv[1:]\n"
+        f"with open({str(log)!r}, 'a') as f:\n"
+        "    f.write(json.dumps({'argv': args, 'env': sorted(os.environ)}) + '\\n')\n"
+        "if args[0] != 'run':\n    sys.exit(0)\n"
+        f"cmd = args[args.index({IMAGE!r}) + 1:]\n"
+        "if cmd[:2] == ['sh', '-c']:\n"
+        "    names = [a for i, a in enumerate(args) if i and args[i - 1] == '--env' and '=' not in a]\n"
+        "    env = {n: os.environ[n] for n in names if n in os.environ}\n"
+        "    env['PATH'] = os.environ.get('PATH', '')\n"
+        "    wd = args[args.index('--workdir') + 1]\n"
+        "    sys.exit(subprocess.run(cmd[2], shell=True, cwd=wd, env=env).returncode)\n"
+        "pathlib.Path('feature.txt').write_text('boxed\\n')\n"
+        "print('WORKGANG-RESULT: done')\nprint('ok')\n", encoding="utf-8")
+    fake.chmod(0o755)
+    fake_runtime(monkeypatch, sandbox.Runtime("docker", str(fake)))
+    monkeypatch.setenv("WORKGANG_HOST_SECRET", "s3cret")
+    monkeypatch.setenv("ALLOWED_VAR", "yes")
+    dump = tmp_path / "dump.py"
+    dump.write_text("import json, os, sys\nopen(sys.argv[1], 'w').write(json.dumps(sorted(os.environ)))\n",
+                    newline="\n")
+    gate_out, check_out = tmp_path / "gate.json", tmp_path / "check.json"
+    gate_cmd = f'"{sys.executable}" "{dump}" "{gate_out}"'
+    check_cmd = f'"{sys.executable}" "{dump}" "{check_out}"'
+    engine.config.data["security"] = {"profile": "sandboxed", "network": False, "env": ["ALLOWED_VAR"],
+                                      "sandbox": {"image": IMAGE}}
+    engine.config.data["agents"] = {"box": {"type": "cli", "command": ["agent", "{prompt}"]}}
+    engine.config.data["gate"]["commands"] = [gate_cmd]
+    p = engine.create_plan(engine.create_goal("Box it", auto_plan=False).id, "Plan", with_planner=False)
+    t = engine.create_task(p.id, "Boxed work", "build", "", agent="box",
+                           acceptance=[{"id": "env", "command": check_cmd}])
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE
+    launches = [json.loads(ln) for ln in log.read_text().splitlines()]
+    boxed = {ln["argv"][ln["argv"].index(IMAGE) + 3]: ln["argv"] for ln in launches
+             if ln["argv"][0] == "run" and ln["argv"][ln["argv"].index(IMAGE) + 1:][:2] == ["sh", "-c"]}
+    assert set(boxed) == {gate_cmd, check_cmd}
+    wt = engine.git.worktree_path(t.id).resolve()
+    for argv in boxed.values():
+        assert f"type=bind,source={wt},target={wt}" in flag_values(argv, "--mount")
+        assert flag_values(argv, "--network") == ["none"] and "--cap-drop" in argv
+        assert "WORKGANG_HOST_SECRET" not in flag_values(argv, "--env")
+    for out in (gate_out, check_out):
+        names = set(json.loads(out.read_text()))
+        assert "ALLOWED_VAR" in names and "WORKGANG_HOST_SECRET" not in names
+
+
+GATE_SCRIPT = """\
+cat SECRET >/dev/null 2>&1 && echo outside-read=ok || echo outside-read=no
+env | grep -q HOST_SECRET && echo env-secret=ok || echo env-secret=no
+env | grep -q ALLOWED_VAR && echo env-allowed=ok || echo env-allowed=no
+echo hi > from-gate.txt && echo wt-write=ok || echo wt-write=no
+"""
+
+
+def test_real_container_runs_the_gate_commands(real_sandbox, repo, tmp_path):
+    """Integration: under sandboxed, a gate command really runs in the container (skipped without a runtime)."""
+    from workgang.sandbox import commands
+    rt, image = real_sandbox
+    g, wt = _managed_worktree(repo, tmp_path)
+    secret = tmp_path / "secret.txt"
+    secret.write_text("top secret\n")
+    profile = profiles.SecurityProfile.from_dict({"name": "sandboxed", "sandbox_image": image, "network": False,
+                                                  "sandbox_runtime": rt.name, "env": ["ALLOWED_VAR"]})
+    sandbox.clear_cache()
+    confine = commands.Confinement(profile, g, "T1", base_env={**os.environ, "HOST_SECRET": "x", "ALLOWED_VAR": "y"})
+    r = g.run_gate("T1", [GATE_SCRIPT.replace("SECRET", str(secret))], 120, confine=confine)
+    assert r.ok, r.output
+    seen = dict(ln.split("=", 1) for ln in r.output.splitlines() if "=" in ln and " " not in ln)
+    assert seen["outside-read"] == "no" and seen["env-secret"] == "no", r.output
+    assert seen["env-allowed"] == "ok" and seen["wt-write"] == "ok", r.output
+    assert (wt / "from-gate.txt").read_text() == "hi\n"
+    left = subprocess.run([rt.path, "ps", "-aq", "--filter", "label=workgang.task=T1"], capture_output=True,
+                          text=True, check=False).stdout.strip()
+    assert not left

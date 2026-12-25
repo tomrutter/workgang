@@ -400,6 +400,7 @@ def run_checks(engine: Any, task: Task, which: list[str]) -> str:
     """Run the contract checks for ``which`` paths in the task's worktree (at its head) and record evidence.
     Returns a failure report, or "" when every required check passed."""
     from . import evidence
+    from .sandbox import commands as confinement
 
     todo = checks(task, which)
     if not todo:
@@ -409,7 +410,7 @@ def run_checks(engine: Any, task: Task, which: list[str]) -> str:
     proxy = dataclasses.replace(task, acceptance=todo)
     timeout = int(engine.config.get("gate.timeout_s") or 1800)
     rows = evidence.run_checks(engine.store, engine.fdir, proxy, g.worktree_path(task.id), head, op_id="",
-                               timeout_s=timeout)
+                               timeout_s=timeout, confine=confinement.for_task(engine.config, g, task))  # H1
     failed = [r for r in rows if r["status"] != evidence.PASSED and r.get("required", 1)]
     return "\n\n".join(f"contract check {r['check_id']} ({r['command']}) {r['status'].replace('_', ' ')} on "
                        f"{head[:12]}:\n{(r.get('output') or '')[-3000:]}" for r in failed)

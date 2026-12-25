@@ -20,6 +20,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from . import procs
 
@@ -515,18 +516,27 @@ class Git:
             return GateResult(False, "rebase", out)
         return GateResult(True, "rebase", p.stdout)
 
-    def run_gate(self, task_id: str, commands: list[str], timeout_s: int) -> GateResult:
+    def run_gate(self, task_id: str, commands: list[str], timeout_s: int, confine: Any = None) -> GateResult:
+        """Run the gate commands in the task's worktree. ``confine`` (``sandbox.commands.Confinement``) runs them
+        under the task's security profile (H1): the restricted environment, or the task's container. Without it
+        they run on the host with Workgang's environment (trusted-local)."""
         wt = self.worktree_path(task_id)
         if os.path.lexists(wt / ".git"):
             self.worktree_git(wt)     # C1: no gate command in a worktree whose .git file was redirected
-        log = []
+        label = confine.label() if confine is not None else ""
+        log = [label] if label else []
+        kw: dict[str, Any] = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+                                  encoding="utf-8", errors="replace", timeout=timeout_s)
         for cmd in commands:
             try:
-                p = procs.run(cmd, cwd=str(wt), shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
-                              timeout=timeout_s)
+                if confine is not None:
+                    p = confine.run(cmd, cwd=wt, **kw)
+                else:
+                    p = procs.run(cmd, cwd=str(wt), shell=True, **kw)
             except subprocess.TimeoutExpired:
                 return GateResult(False, "gate", "\n".join(log) + f"\n$ {cmd}\n[timed out after {timeout_s}s]")
+            except OSError as e:      # the sandbox can't run, or the command can't start: nothing ran, so no pass
+                return GateResult(False, "gate", "\n\n".join([*log, f"$ {cmd}\n[could not run the command: {e}]"]))
             log.append(f"$ {cmd}\n{p.stdout}{p.stderr}".rstrip())
             if p.returncode != 0:
                 return GateResult(False, "gate", "\n\n".join(log)[-20_000:])

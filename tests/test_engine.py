@@ -2649,3 +2649,53 @@ def test_redirected_worktree_git_file_is_refused_and_parks_the_task(engine, repo
     run(engine.task_action(t.id, "retry"))
     run(engine.wait_idle())
     assert engine.store.task(t.id).status == Status.DONE
+
+
+# ---- gate commands and acceptance checks run under the task's profile (security finding H1, T117) -------------
+def _env_dump(tmp_path, name):
+    """A gate command that records the names of the environment variables it sees."""
+    script = tmp_path / f"{name}.py"
+    out = tmp_path / f"{name}.json"
+    script.write_text(f"import json, os\nopen({str(out)!r}, 'w').write(json.dumps(sorted(os.environ)))\n",
+                      newline="\n")
+    return f'"{sys.executable}" "{script}"', out
+
+
+@pytest.mark.parametrize("profile", ["restricted", "trusted-local"])
+def test_gate_and_acceptance_commands_get_the_tasks_environment(engine, repo, tmp_path, monkeypatch, profile):
+    """Under restricted, the gate's commands and the task's command checks run the session's code with the
+    restricted environment only: a secret in Workgang's environment never reaches them, a name in security.env
+    does. Trusted-local keeps Workgang's whole environment."""
+    monkeypatch.setenv("WORKGANG_HOST_SECRET", "s3cret")
+    monkeypatch.setenv("ALLOWED_VAR", "yes")
+    engine.config.data["security"] = {"profile": profile, "env": ["ALLOWED_VAR"]}
+    gate_cmd, gate_out = _env_dump(tmp_path, "gate")
+    check_cmd, check_out = _env_dump(tmp_path, "check")
+    engine.config.data["gate"]["commands"] = [gate_cmd]
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f",
+                           acceptance=[{"id": "env", "command": check_cmd}])
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE
+    for out in (gate_out, check_out):
+        names = set(json.loads(out.read_text()))
+        assert "ALLOWED_VAR" in names
+        assert ("WORKGANG_HOST_SECRET" in names) is (profile == "trusted-local")
+    (op,) = engine.store.merge_ops(t.id)
+    gate = next(e for e in engine.store.merge_op_events(op["id"]) if e["type"] == "merge_step"
+                and e["data"]["step"] == "VALIDATING" and e["data"]["phase"] == "observed")
+    assert ("[restricted: commands run with the restricted environment]" in gate["data"]["tail"]) is (
+        profile == "restricted")
+
+
+def test_integration_commands_follow_the_strictest_profile_in_the_candidate(engine, repo, tmp_path, monkeypatch):
+    """Integration commands follow the project profile, unless a task in the candidate runs under a stricter one."""
+    monkeypatch.setenv("WORKGANG_HOST_SECRET", "s3cret")
+    engine.config.data["security"] = {"profile": "trusted-local", "kinds": {"build": "restricted"}}
+    cmd, out = _env_dump(tmp_path, "integration")
+    engine.config.data["gate"]["integration_commands"] = [cmd]
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "X", "build", "fake: write x.txt x\nfake: commit add x")
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE
+    assert "WORKGANG_HOST_SECRET" not in json.loads(out.read_text())

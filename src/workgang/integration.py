@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import evidence, faults
+from .sandbox import commands as confinement
 from .gitops import INTEGRATION_DIR, TAG_PREFIX, LandResult
 from .merge import MAX_MAIN_MOVES, OP_TRANSITIONS, OpState, _Abort, is_transient
 from .models import InboxType, Status
@@ -433,6 +434,8 @@ class Integrator:
         in the candidate: same op, same SHA, ``stage = "integration"``. A result this op already recorded for the
         same SHA (a resume after a restart), or a pass on the same SHA, is reused."""
         out: list[dict[str, Any]] = []
+        # H1: the project profile, or a stricter one of a task in the candidate
+        confine = confinement.for_integration(self.e.config, self.git, [self.store.task(t) for t in tasks])
         for i, cmd in enumerate(self.commands()):
             cid, ver = check_id(i), command_version(cmd)
             prior = ([evidence.reusable(self.store, t, cid, ver, sha, op_id) for t in tasks] if record else [])
@@ -446,7 +449,7 @@ class Integrator:
                 continue
             if faults._armed:
                 faults.point("integration.gate.during", argv=cmd, cwd=str(cwd))
-            r = evidence.run_command(cmd, cwd, self.timeout())
+            r = evidence.run_command(cmd, cwd, self.timeout(), confine)
             rel = ""
             try:
                 folder = self.log_dir(op_id)

@@ -23,6 +23,7 @@ can do that thing, even if Workgang would refuse a tool call that asks for it di
 | Writing files | Anything you can write | File tools and visible shell writes stay in the worktree. Programs those commands start can write anywhere | Only the worktree, the shared git directory and `write_paths`. Anything else is written inside the container and discarded |
 | Environment variables | All of yours | A minimal set, plus the agent's credentials and `security.env` | The same set as restricted, without host-specific paths |
 | Network | On | On. With `security.network = false`, the network tools are off, but commands can still reach the network | With `security.network = false`, there is no network at all (`--network none`) |
+| Gate commands and command checks | On your machine, with your whole environment | On your machine, with the restricted environment | In the task's container, like the agent |
 
 ## Refused under every profile
 
@@ -30,6 +31,39 @@ A session's shell commands and web fetches may not call Workgang's own API (the 
 `workgang` CLI. That way, a session can't approve its own permission requests. These checks read the command line
 and work for agents whose tool calls Workgang sees one by one (Claude). The merge gate's write-scope check on the
 real diff also applies under every profile.
+
+## Gate commands and acceptance checks
+
+Gate commands (`gate.commands` and the scoped gate groups), `command` acceptance checks and integration commands
+run code the session wrote: a `conftest.py`, `package.json` scripts, a `Makefile`. So Workgang runs them with the
+same confinement the session had (security finding H1):
+
+- **trusted-local**: on your machine, in the worktree, with your whole environment (as before).
+- **restricted**: on your machine, in the worktree, with only the restricted environment: `PATH`, `HOME`,
+  `TEMP`/`TMP`/`TMPDIR`, `LANG`, the Windows system variables and the names in `security.env`. The agent's
+  credentials and Workgang's own variables (its control key, tokens) are not passed. If your gate needs a variable
+  such as `VIRTUAL_ENV` or `DATABASE_URL`, add it to `security.env`.
+- **sandboxed**: inside a container started the same way as the agent's: the worktree and the shared git directory
+  mounted at the same paths (taken from Workgang's record of the worktree, never from its `.git` file),
+  `read_paths` and `write_paths`, the `security.network` setting and the restricted environment passed by name.
+  The command runs as `sh -c "<command>"`, so **the image must contain the tools your gate uses** (your test
+  runner, `npm`, `make`). If the sandbox can't run (no runtime, no image, a changed `.git` file), the command does
+  not run on your machine instead: a gate command fails and an acceptance check is recorded as an error.
+
+Before every command under restricted and sandboxed, the worktree's `.git` file is checked against Workgang's
+record, and nothing runs in a worktree whose file was changed. `GIT_DIR` is not exported to the commands, so a
+test suite that creates repositories of its own doesn't write into the task's git directory.
+
+Integration commands (`gate.integration_commands`) run on a candidate that holds several tasks' code, so they run
+under the strictest profile among the project's profile and the profiles of the tasks in the candidate.
+
+What is left over:
+
+- Under trusted-local, gate commands have everything you have.
+- Under restricted, the commands still run on your machine. Only the environment is filtered: the code they run
+  can read your files, write anywhere you can and reach the network, whatever `security.network` says.
+- The gate log says how its commands ran (for example `[restricted: commands run with the restricted
+  environment]`).
 
 ## trusted-local
 
@@ -52,7 +86,8 @@ this and prints a warning at start-up.
 
 What restricted does **not** enforce: it checks what a tool call *says*, not what the program does. A test suite,
 a build script or `python -c` started by an allowed command can read your files, write anywhere you can and reach
-the network. Agent CLIs are confined only by their own `restricted_command` flags.
+the network. Agent CLIs are confined only by their own `restricted_command` flags. Gate commands and acceptance checks get the restricted environment but
+also run on your machine (see [Gate commands and acceptance checks](#gate-commands-and-acceptance-checks)).
 
 ## sandboxed
 
@@ -83,6 +118,8 @@ program it starts**:
   dropped, `no-new-privileges`, and at most 4096 processes.
 - **Clean-up.** Containers run with `--rm` and a `workgang.task=<id>` label. When a run is cancelled (timeout,
   take-over, cancel), Workgang removes the container as well as stopping the client.
+- **Gate commands and acceptance checks.** They run in a container of their own, with the same mounts, network
+  setting and environment as the agent's (see [Gate commands and acceptance checks](#gate-commands-and-acceptance-checks)).
 - **No silent fallback.** If the profile is asked for (as `security.profile`, or under `kinds` or `tasks`) and
   the sandbox can't run, Workgang stops at start-up with "sandboxed profile unavailable" and the reason. The task
   page and the API show a session as sandboxed only while a sandbox is actually confining it.
