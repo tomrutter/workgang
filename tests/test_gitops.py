@@ -174,3 +174,15 @@ def test_a_killed_rebase_is_aborted_and_raised_not_reported_as_a_conflict(repo, 
         g.rebase_onto_main("T1")
     assert not (gitdir / "index.lock").exists()
     assert merge.is_transient(e.value)
+
+
+def test_hooks_path_is_absolute_and_never_inside_the_worktree_root(repo, tmp_path):
+    from workgang.gitops import NO_HOOKS
+    g = Git(repo, worktree_root=tmp_path / "wt")
+    assert g.hooks_path() == (repo / ".git" / "hooks").resolve().as_posix()      # git's default when unset
+    git(repo, "config", "core.hooksPath", ".husky/_")
+    assert g.hooks_path() == (repo / ".husky" / "_").resolve().as_posix()         # relative: the primary checkout's
+    git(repo, "config", "core.hooksPath", (tmp_path / "wt" / "T1" / "hooks").as_posix())
+    assert g.hooks_path() == NO_HOOKS                                             # inside a task worktree: none
+    git(repo, "config", "core.hooksPath", (tmp_path / "shared-hooks").as_posix())
+    assert g.hooks_path() == (tmp_path / "shared-hooks").resolve().as_posix()

@@ -95,6 +95,23 @@ What the profile refuses, it refuses outright: no permission request, and no gra
 
 The write-scope check is a separate policy and applies under every profile: at merge time, the branch's diff must stay inside the task's write scope.
 
+### Git hooks in task worktrees
+
+Workgang runs git itself in each task worktree: it commits what a session left uncommitted, rebases the branch at the merge gate and updates refs. Git runs hooks for those calls, as your user and with Workgang's whole environment. A relative `core.hooksPath` (husky's `.husky/_` is the common case) is resolved inside whichever checkout git runs in, so in a task worktree it would name hooks the session itself can write.
+
+So every git call Workgang makes passes an absolute `core.hooksPath`, read from your configuration in the primary checkout:
+
+| `core.hooksPath` | Hooks Workgang's git calls run |
+|---|---|
+| not set | git's default, `.git/hooks` of the repository |
+| relative, such as `.husky/_` | that folder in the **primary checkout**, the hooks your own commits on main run |
+| absolute, outside the worktree root | that folder |
+| inside the worktree root (`git.worktree_root`), or unreadable | none |
+
+With husky, run `npm install` (or `husky`) in the primary checkout so `.husky/_` exists there, and the project's hooks keep running for Workgang's commits. Husky's `.husky/_/h` runs `.husky/<hook>` from the primary checkout, which is main's committed version, with the task worktree as its working directory, so a hook that starts the project's tools (`lint-staged`, `npm test`) runs the branch's code, the same way the merge gate's commands do. Hook edits a session makes reach your commits only once they pass the gate and land on main. A session's own `git commit` in its worktree still runs the worktree's hooks, like any other command it runs.
+
+The value is read again whenever the repository's `.git/config` or your global git config changes; a change to the system config is picked up at the next start.
+
 ### Sessions can't act as you through the API
 
 Under every profile, a session's shell commands and `WebFetch` calls that name Workgang's port (`127.0.0.1:8765`, `localhost:8765`, `("127.0.0.1", 8765)`, any `host:8765`), and commands that run the `workgang` CLI, are refused, so a session can't approve its own permission requests or waive its own checks with `curl`. The server backs this up: `workgang serve` makes a fresh **control key** on every start and puts it in the URL it prints and opens (`?token=...`). Requests that change something (anything but `GET`) and the take-over terminal need that key; reading doesn't. The key lives only in the server's memory and that URL. It is never written to disk or passed to a session. A page you opened without the key can look but not act: open the printed URL again. With `server.token` set, the token guards everything instead. `server.require_key = false` turns the key off, which lets any program on your machine, sessions included, change things through the API.

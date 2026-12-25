@@ -2413,3 +2413,62 @@ def test_default_cli_agent_gets_no_claude_model_and_no_claude_sign_in_check(repo
     assert e.model_for(o)[0] == "claude-sonnet"                  # a claude profile falls back to claude.model
     e.config.data["agents"]["default"] = "opus"                  # a claude-type default needs its sign-in
     assert "ANTHROPIC_API_KEY" in e.auth_problem()
+
+
+# ---- hooks a session writes never run in Workgang's own git calls (T128) -----------------------------------------
+_HOOKS = ("pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "pre-rebase", "post-rewrite",
+          "post-checkout", "post-merge", "reference-transaction")
+
+
+def _write_hooks(folder, log, where, fail_commit=False):
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in _HOOKS:
+        body = f'#!/bin/sh\necho "{where} {name} ${{WG_T128_HOST:-session}}" >> "{log.as_posix()}"\n'
+        if fail_commit and name == "pre-commit":
+            body += "exit 1\n"
+        hook = folder / name
+        hook.write_text(body, encoding="utf-8", newline="\n")
+        hook.chmod(0o755)
+
+
+def test_hooks_under_a_relative_hooks_path_in_a_worktree_never_run_in_workgangs_git_calls(
+        engine, repo, tmp_path, monkeypatch):
+    """A relative core.hooksPath (husky's ``.husky/_``) resolves inside whichever checkout git runs in. A session
+    plants hooks there in its worktree; Workgang's own commit and rebase in that worktree run the primary
+    checkout's hooks (the project's real ones) and never the planted ones."""
+    from workgang.gitops import Git
+    log = tmp_path / "hooks.log"
+    git(repo, "config", "core.hooksPath", ".husky/_")
+    with open(repo / ".git" / "info" / "exclude", "a", encoding="utf-8", newline="\n") as f:
+        f.write(".husky/_/\n")                                      # as husky's own `_/.gitignore` does
+    _write_hooks(repo / ".husky" / "_", log, "primary")
+    planted = tmp_path / "planted"                                  # copied into the worktree by the session
+    _write_hooks(planted, log, "worktree", fail_commit=True)        # its pre-commit refuses every commit
+
+    real_run = Git.run                                              # tag Workgang's own git calls for the hooks
+
+    def tagged(self, *args, env=None, **kw):
+        return real_run(self, *args, env={**(env or {}), "WG_T128_HOST": "workgang"}, **kw)
+
+    monkeypatch.setattr(Git, "run", tagged)
+    py = sys.executable.replace("\\", "/")
+    copy = f"import shutil; shutil.copytree(r'{planted.as_posix()}', '.husky/_', dirs_exist_ok=True)"
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Plant", "build", "\n".join([
+        f'fake: sh "{py}" -c "{copy}"',
+        f"fake: sh git -C \"{repo.as_posix()}\" commit --allow-empty -m \"main moves on\"",   # so the rebase has work
+        "fake: write src/p.txt planted",
+    ]))
+
+    run(engine.wait_idle())
+
+    lines = log.read_text(encoding="utf-8").splitlines()
+    task = engine.store.task(t.id)
+    assert task.status == Status.DONE, (task.status, lines)
+    assert (repo / "src" / "p.txt").read_text().strip() == "planted"
+    # the plant worked: the session's own commit ran the worktree's hook, which refused it
+    assert "worktree pre-commit session" in lines
+    # Workgang committed the work and rebased it onto the moved main, running only the primary checkout's hooks
+    assert not [ln for ln in lines if ln.startswith("worktree") and ln.endswith(" workgang")], lines
+    assert "primary pre-commit workgang" in lines and "primary pre-rebase workgang" in lines
+    assert f"Workgang-Task: {t.id}" in git(repo, "log", "--format=%B", "-3", "main")   # commit_all's trailer

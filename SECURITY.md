@@ -28,6 +28,7 @@ Workgang coordinates AI coding sessions on your own machine. It is not a sandbox
   and answers from a device record which device it was. Terminal take-over, grants beyond one task, caps,
   rollback and pairing are refused from a paired device. Off localhost, only private and Tailscale client
   addresses may connect (`server.allowed_clients` narrows it).
+- **Git hooks in task worktrees.** Workgang's own git calls in a task worktree (commits, rebases, ref updates) run the hooks from the primary checkout or `.git/hooks`, never hooks a session wrote under a relative `core.hooksPath` such as husky's `.husky/_` (T128; see [Configuration](docs/configuration.md#git-hooks-in-task-worktrees)).
 - **Your budget.** Spending caps stop Claude runs, and task caps stop new tasks, when a limit is reached.
 
 **What it doesn't protect against.**
