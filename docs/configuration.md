@@ -46,7 +46,7 @@ extra = ["Bash(cargo test*)", "Bash(dotnet test*)"]
 | `[notify]` | Webhook and desktop notifications; see [Messages, notes and notifications](messages-and-notes.md) |
 | `[notes]` | Who gets shared notes, and how much goes in a briefing |
 | `[pr]` | Pull-request landing (`git.land = "pr"`); see [Reviewer and pull requests](review-and-pull-requests.md) |
-| `[server]` | Host, port and token for `workgang serve`, and `allowed_hosts` (see [The web server](#the-web-server)) |
+| `[server]` | Host, port, `allowed_hosts` and session lifetimes for `workgang serve` (see [The web server](#the-web-server); the token is never set here) |
 
 Run `workgang doctor` after editing: it checks the gate commands, agent CLIs, `gh` for PR mode and notification settings.
 
@@ -97,9 +97,22 @@ The write-scope check is a separate policy and applies under every profile: at m
 
 ### Sessions can't act as you through the API
 
-Under every profile, a session's shell commands and `WebFetch` calls that name Workgang's port (`127.0.0.1:8765`, `localhost:8765`, `("127.0.0.1", 8765)`, any `host:8765`), and commands that run the `workgang` CLI, are refused, so a session can't approve its own permission requests or waive its own checks with `curl`. The server backs this up: `workgang serve` makes a fresh **control key** on every start and puts it in the URL it prints and opens (`?token=...`). Requests that change something (anything but `GET`) and the take-over terminal need that key; reading doesn't. The key lives only in the server's memory and that URL. It is never written to disk or passed to a session. A page you opened without the key can look but not act: open the printed URL again. With `server.token` set, the token guards everything instead. `server.require_key = false` turns the key off, which lets any program on your machine, sessions included, change things through the API.
+Under every profile, a session's shell commands and `WebFetch` calls that name Workgang's port (`127.0.0.1:8765`, `localhost:8765`, `("127.0.0.1", 8765)`, any `host:8765`), and commands that run the `workgang` CLI, are refused, so a session can't approve its own permission requests or waive its own checks with `curl`. The server backs this up: `workgang serve` makes a fresh **control key** on every start. Requests that change something (anything but `GET`) and the take-over terminal need that key; reading doesn't. The key lives only in the server's memory and in the page you signed in with. It is never written to disk, put in a URL or passed to a session. `server.require_key = false` turns the key off when no token is set, which lets any program on your machine, sessions included, change things through the API.
 
-A program that an allowed command starts runs as your user, so with enough effort it could still find the key (for example in your browser's history) or change `state.db` directly. Only the `sandboxed` profile will close that.
+**Signing a browser in.** The link `workgang serve` prints (and opens, with `--open`) carries a single-use **launch code** (`?launch=...`), not the key. The page trades the code for a session cookie and the key, keeps the key in memory and drops the code from the address bar. A copy of the link in your browser history, or in the command line of the browser `--open` started, is worthless once used. Each printed link works once and lasts until it is used or the server stops; a link `--open` makes lasts two minutes. Press **Enter** in the terminal running `workgang serve` for another link, for example for a second browser or after reloading the page. The terminal also prints the key itself, for scripts (`X-Workgang-Token`) and for the CLI (`WORKGANG_CONTROL_KEY`). Don't send `workgang serve`'s output to a file that sessions can read.
+
+**Why a browser's cookie alone only reads.** Restricted sessions may read any file you can, your browser's cookie store and history included. So the cookie a desktop browser gets lets it read but never change anything: every change still needs the key, which the page sends from memory. The cookie also ends with the `workgang serve` run that made it, and after `server.browser_session_hours` (12) at the most. After a reload the page can look but not act until you open a new link. A paired phone's cookie acts on its own, because it lives on the phone (see [Remote access](remote-access.md)).
+
+These are the routes around the key that Workgang closes (security finding H5), and what replaced each:
+
+| Route | Now |
+|---|---|
+| A desktop browser's session cookie, read from its cookie store | Reads only; ends with the serve run, 12 hours at most |
+| The `?token=` URL in browser history or a browser's command line | A single-use launch code; `?token=` on API requests is refused with a message (WebSockets, which can't send headers, still take it) |
+| `workgang serve --token ...`, visible in the process list | Refused with a message: use `WORKGANG_TOKEN` or the token file |
+| `server.token` in the committed `config.toml`, so every worktree and clone has it | `workgang serve` refuses to start and says where to put it instead |
+
+A program that an allowed command starts runs as your user, so with enough effort it could still change `state.db` directly or read the memory of the browser or the server. Only the `sandboxed` profile will close that.
 
 ## Retention and automatic backups
 
@@ -125,18 +138,26 @@ Pruning runs once a day at `run` or `serve` start, and `workgang data prune` run
 [server]
 host = "127.0.0.1"
 port = 8765
-token = ""                       # set one, or let `workgang serve` generate one off localhost
+# token: never here (config.toml is committed). See "The server token" below.
 allowed_hosts = ["mybox.tailnet.ts.net"]
 require_key = true               # changes need this run's control key (see Security profiles)
 allowed_clients = []             # beyond localhost: who may connect (CIDRs); empty = private ranges and Tailscale
 public_url = ""                  # the address phones use, if it isn't the bind address
 session_idle_days = 14           # a paired phone is signed out after this long unused
 session_max_days = 30            # and this long after pairing, whatever happens
+browser_session_hours = 12       # a desktop browser's (read-only) cookie lasts at most this long, and one serve run
 ```
+
+**The server token.** Off localhost, `workgang serve` generates an access token for scripts on each start and prints it. To keep one token across restarts, give it to `workgang serve` in one of two ways, never in `config.toml` (it's committed, so every worktree, container and clone would have it) and never on the command line (other programs can read a command line):
+
+- the `WORKGANG_TOKEN` environment variable. `workgang serve` removes it from its own environment before any session starts, so no session inherits it. On Linux, a process running as you can still read the environment `workgang serve` started with (`/proc/<pid>/environ`);
+- a token file outside every repository: `%APPDATA%\workgang\server-token` on Windows, `~/Library/Application Support/workgang/server-token` on macOS, `$XDG_CONFIG_HOME/workgang/server-token` (or `~/.config/...`) elsewhere, or the path in `WORKGANG_TOKEN_FILE`. Sessions running as you can read this file, so put the token's hash there rather than the token: a line `sha256:<64 hex digits>`, the SHA-256 of the token. `workgang serve` prints that line for you when the file holds the token itself. Your scripts keep the token.
+
+`workgang serve --token` and a `server.token` in `config.toml` stop `workgang serve` with a message that says this. Scripts send the token, or the control key, in an `X-Workgang-Token` header; the token works for changes too. The page in your browser never gets the token, only the run's control key. The CLI reads `WORKGANG_TOKEN`, or the token file when it holds the token itself.
 
 The server answers only to host names it knows, so a web page can't reach it through DNS rebinding: `localhost`, any IP address (such as `127.0.0.1` or a Tailscale address), the configured `host`, and the names in `allowed_hosts`. If you open Workgang by another name, such as a Tailscale MagicDNS name, add that name to `allowed_hosts`; otherwise requests get a 403 that says so. `allowed_hosts = ["*"]` turns the check off.
 
-Requests that change something (anything but `GET`) are also refused with a 403 when they come from another web origin (the `Origin` header) or carry a body that isn't `Content-Type: application/json`, so a page you visit can't drive the API, with or without a token. Scripts and `curl` work as long as they send JSON with that content type and the control key (`X-Workgang-Token` header) from the URL `workgang serve` printed. `GET /api/settings` hides secrets such as `server.token` and webhook URLs.
+Requests that change something (anything but `GET`) are also refused with a 403 when they come from another web origin (the `Origin` header) or carry a body that isn't `Content-Type: application/json`, so a page you visit can't drive the API, with or without a token. Scripts and `curl` work as long as they send JSON with that content type and the control key `workgang serve` printed (or the server token) in an `X-Workgang-Token` header. `GET /api/settings` hides secrets such as `server.token` and webhook URLs.
 
 When Workgang listens on anything but localhost, it also checks the client's address: only loopback, private
 ranges (192.168.x.x, 10.x.x.x, 172.16–31.x.x, link-local, IPv6 `fc00::/7`) and Tailscale's addresses may

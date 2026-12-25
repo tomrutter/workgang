@@ -36,6 +36,15 @@ def _generous_wait_idle(monkeypatch):
     monkeypatch.setattr(Engine, "wait_idle", wait_idle)
 
 
+@pytest.fixture(autouse=True)
+def _no_server_token(monkeypatch, tmp_path_factory):
+    """`workgang serve` reads its token from ``WORKGANG_TOKEN`` or a file in your user configuration folder (T121):
+    keep the developer's own out of every test."""
+    monkeypatch.delenv("WORKGANG_TOKEN", raising=False)
+    monkeypatch.delenv("WORKGANG_CONTROL_KEY", raising=False)
+    monkeypatch.setenv("WORKGANG_TOKEN_FILE", str(tmp_path_factory.mktemp("usercfg") / "server-token"))
+
+
 def git(cwd, *args):
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
 

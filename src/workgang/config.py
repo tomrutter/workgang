@@ -163,8 +163,9 @@ DEFAULTS: dict[str, Any] = {
     },
     # allowed_hosts: extra names the server answers to (the Host header), e.g. a Tailscale MagicDNS name.
     # localhost, loopback and IP addresses are always allowed; "*" turns the check off.
-    # require_key: `workgang serve` makes a fresh control key each run and puts it in the URL it prints and opens;
-    # requests that change something must carry it (sessions never get it). false = any local program may.
+    # require_key: `workgang serve` makes a fresh control key each run and hands it to the page that redeems the
+    # single-use link it prints; requests that change something must carry it (sessions never get it). false = any
+    # local program may. token: never set here (this file is committed): WORKGANG_TOKEN or the token file (T121).
     # T101 (design T98): finished tasks' runtime data is pruned at `run`/`serve` start and daily, each category at
     # its own age in days (0 = keep forever). Committed plans and tasks are never pruned.
     "retention": {"transcripts_days": 30, "prompts_days": 90, "events_days": 0, "evidence_days": 90,
@@ -176,7 +177,8 @@ DEFAULTS: dict[str, Any] = {
                # T109: beyond loopback, only these clients (CIDRs) may connect; empty = private ranges + Tailscale
                "allowed_clients": [],
                "public_url": "",            # the address phones use, if not the bind address
-               "session_idle_days": 14, "session_max_days": 30},
+               "session_idle_days": 14, "session_max_days": 30,
+               "browser_session_hours": 12},  # H5: a desktop browser's read-only cookie, within one serve run
 }
 
 DEFAULT_TOML = """# Workgang configuration. Anything omitted falls back to built-in defaults.
