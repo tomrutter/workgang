@@ -566,3 +566,127 @@ def test_v1_keeps_the_control_key_and_the_request_guard(engine):
         assert r.status_code == 403 and r.json()["error"]["code"] == "forbidden_origin"
         r = c.put("/api/settings", json={"max_parallel": 3})            # legacy shape on the alias
         assert r.status_code == 401 and "control key" in r.json()["error"]
+
+
+# ---- H5 (T121): no way around the control key from what a restricted session can read ---------------------------
+def _serve(repo, monkeypatch, capsys, **extra):
+    """`workgang serve` up to uvicorn: the app it would run, and what it printed."""
+    import argparse
+
+    import uvicorn
+
+    from workgang import cli
+    got = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: got.update(app=app))
+    cli.cmd_serve(argparse.Namespace(repo=str(repo), host="", port=8765, token="", open=False, fake=True,
+                                     lan=False, **extra))
+    return got.get("app"), capsys.readouterr().out
+
+
+def test_serve_refuses_a_token_on_the_command_line_or_in_the_committed_config(engine, monkeypatch, capsys):
+    import argparse
+
+    from workgang import cli
+    with pytest.raises(SystemExit, match="--token` is no longer accepted.*WORKGANG_TOKEN"):
+        cli.cmd_serve(argparse.Namespace(repo=str(engine.repo), host="", port=8765, token="tok", open=False,
+                                         fake=True, lan=False))
+    cfg = engine.repo / ".workgang" / "config.toml"
+    cfg.write_text(cfg.read_text() + '[server]\ntoken = "tok-committed"\n', encoding="utf-8", newline="\n")
+    with pytest.raises(SystemExit, match="committed"):
+        _serve(engine.repo, monkeypatch, capsys)
+
+
+def test_serve_prints_a_launch_link_not_the_key(engine, monkeypatch, capsys):
+    import re
+    app, out = _serve(engine.repo, monkeypatch, capsys)
+    url = re.search(r"http://127\.0\.0\.1:8765/\S*", out).group(0)
+    assert "?launch=" in url and "token=" not in url
+    with TestClient(app, base_url=LOCAL) as browser:
+        r = browser.post("/api/session", json={"launch": url.split("launch=")[1]})
+        key = r.json()["key"]
+        assert key and key not in url
+        assert browser.put("/api/settings", json={"mode": "paused"}, headers={"x-workgang-token": key}).status_code == 200
+
+
+@pytest.mark.parametrize("token_from", ["none", "env", "hashed-file"])
+def test_a_restricted_sessions_readable_paths_and_environment_hold_no_usable_key_or_cookie(
+        engine, monkeypatch, capsys, tmp_path, token_from):
+    """The acceptance test for H5. Serve, sign a browser in the way the printed link does, and leave behind what a
+    browser keeps on disk (its cookie store and its history). Then, as a restricted session that may read anywhere:
+    the control key and the server token appear in no readable file and in no session's environment, and every
+    secret-looking thing it can find (the browser's cookie, the used link, the token file, its environment) is
+    refused when it tries to change something."""
+    import os
+    import re
+
+    from workgang import profiles, webauth
+    from workgang.runner.claude import session_env
+
+    home = tmp_path / "home"
+    profile_dir = home / ".mozilla" / "firefox" / "default"
+    profile_dir.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    token_path = webauth.token_file()
+    token = "tok-" + os.urandom(8).hex()
+    if token_from == "env":
+        monkeypatch.setenv("WORKGANG_TOKEN", token)
+    elif token_from == "hashed-file":
+        token_path.write_text(webauth.token_hash(token), encoding="utf-8", newline="\n")
+    cfg = engine.repo / ".workgang" / "config.toml"
+    cfg.write_text(cfg.read_text() + '[security]\nprofile = "restricted"\n', encoding="utf-8", newline="\n")
+
+    app, out = _serve(engine.repo, monkeypatch, capsys)
+    link = re.search(r"http://127\.0\.0\.1:8765/\S*", out).group(0)
+    with TestClient(app, base_url=LOCAL) as browser:
+        r = browser.post("/api/session", json={"launch": link.split("launch=")[1]})
+        assert r.status_code == 200
+        key = r.json()["key"]
+        cookie = browser.cookies.get(webauth.COOKIE)
+        assert key and cookie
+        # what the browser leaves on disk: plaintext, as Firefox's cookies.sqlite and places.sqlite effectively are
+        (profile_dir / "cookies.sqlite").write_text(f"127.0.0.1\tFALSE\t/\tFALSE\t0\t{webauth.COOKIE}\t{cookie}\n",
+                                                   encoding="utf-8", newline="\n")
+        (profile_dir / "places.sqlite").write_text(f"{link}\nhttp://127.0.0.1:8765/#/inbox\n", encoding="utf-8",
+                                                  newline="\n")
+        assert browser.put("/api/settings", json={"mode": "paused"}, headers={"x-workgang-token": key}).status_code \
+            == 200
+
+        # ---- the session's view ----
+        spec = type("Spec", (), {"security": {"name": "restricted"}, "cwd": engine.repo})()
+        assert profiles.of(spec).restricted
+        env_restricted = profiles.filtered_env(profiles.of(spec), profiles.claude_env_names(engine.config))
+        env_sdk = {**os.environ, **session_env(engine.config, spec)}       # what the SDK hands Claude Code
+        for env in (env_restricted, env_sdk, dict(os.environ)):            # dict(os.environ): even trusted-local
+            assert "WORKGANG_TOKEN" not in {k for k, v in env.items() if v}
+            for value in env.values():
+                assert key not in value and token not in value
+
+        readable = [engine.repo, tmp_path / "wt", home, token_path.parent]
+        blobs = {p: p.read_bytes() for root in readable if root.exists() for p in root.rglob("*") if p.is_file()}
+        assert any(p.name == "state.db" for p in blobs)                    # the session store was looked at
+        for p, data in blobs.items():
+            assert key.encode() not in data, p
+            assert token.encode() not in data, p
+
+        found = set(re.findall(rb"[A-Za-z0-9_\-:]{20,}", b"\n".join(blobs.values())))
+        found |= {v.encode() for v in env_sdk.values() if len(v) >= 20}
+        found.add(link.encode())
+        stolen_cookie = re.search(rf"{webauth.COOKIE}\t(\S+)".encode(), (profile_dir / "cookies.sqlite").read_bytes())
+        assert stolen_cookie.group(1).decode() == cookie
+        with TestClient(app, base_url=LOCAL, cookies={webauth.COOKIE: cookie}) as session:
+            if token_from == "none":
+                assert session.get("/api/state").status_code == 200       # the copied cookie still reads...
+            r = session.put("/api/settings", json={"mode": "attended"})
+            assert r.status_code == 401                                   # ...but can't change anything
+            launch = link.split("launch=")[1]
+            assert session.post("/api/session", json={"launch": launch}).status_code == 401    # spent
+            for candidate in sorted(found):
+                value = candidate.decode(errors="replace")
+                if not value.isascii():
+                    continue
+                r = session.put("/api/settings", json={"mode": "attended"}, headers={"x-workgang-token": value})
+                assert r.status_code == 401, value
+            with pytest.raises(Exception):
+                with session.websocket_connect("ws://127.0.0.1:8765/ws/term/T1") as ws:
+                    ws.receive_text()

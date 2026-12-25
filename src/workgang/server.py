@@ -30,7 +30,7 @@ from .service import OPERATIONS, TASK_ACTIONS, Op, Service, ServiceError, op
 from .service import _translate as translate
 # the gate views moved to the service layer (T52); kept importable from here
 from .service import candidate_view, integration_overview, task_gates  # noqa: F401
-from .webauth import COOKIE, WebAuth, clear_cookie_header, cookie_header, is_loopback, qr_svg
+from .webauth import COOKIE, WebAuth, clear_cookie_header, cookie_header, is_loopback, qr_svg, token_matches
 
 log = logging.getLogger("workgang.server")
 STATIC = Path(__file__).parent / "static"
@@ -175,7 +175,8 @@ def guard_settings(engine: Engine, host: str = "", port: int = 0) -> dict[str, A
 def make_webauth(engine: Engine) -> WebAuth:
     """Device sessions kept in the project's state.db (T107)."""
     return WebAuth(engine.store.path, idle_days=float(engine.config.get("server.session_idle_days", 14) or 14),
-                   max_days=float(engine.config.get("server.session_max_days", 30) or 30))
+                   max_days=float(engine.config.get("server.session_max_days", 30) or 30),
+                   browser_hours=float(engine.config.get("server.browser_session_hours", 12) or 12))
 
 
 def pairing_base_url(engine: Engine, host: str, port: int) -> str:
@@ -221,10 +222,15 @@ document.getElementById('f').onsubmit = async (e) => {
 
 def create_app(engine: Engine, token: str = "", start_engine: bool = True, host: str = "",
                port: int = 0, control_key: str = "", webauth: WebAuth | None = None) -> Starlette:
-    """``token`` guards every API call. ``control_key`` (T34; ``workgang serve`` makes a fresh one each run and
-    puts it in the URL it prints) guards the calls that change something and the terminal, so a session's own
-    commands can't approve its permission requests or waive its checks: sessions never get the key. A device
-    session cookie (T107) counts as both: only a person who paired, or opened the printed URL, has one."""
+    """``token`` (the token itself, or ``sha256:<hex>``) guards every API call. ``control_key`` (T34; ``workgang
+    serve`` makes a fresh one each run, keeps it in memory and hands it to the page that redeems the launch code in
+    the URL it prints) guards the calls that change something and the terminal, so a session's own commands can't
+    approve its permission requests or waive its checks: sessions never get the key. The token counts as the key.
+
+    A paired device's session cookie (T107) counts as both. A desktop browser's cookie (kind ``browser``) counts
+    only for reading: changes still need the key (or the token) in ``X-Workgang-Token``, which the page keeps in
+    memory. Sessions may read any file, the browser's cookie store included, so a copied cookie alone must not
+    be enough to act (security finding H5)."""
     subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
     loop_holder: dict[str, asyncio.AbstractEventLoop] = {}
 
@@ -246,8 +252,8 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         await engine.shutdown()
 
     # ---- auth -------------------------------------------------------------------------------
-    # With a token, every API call needs it (header, or ?token= for one more release) or a device session
-    # cookie (T107). Pairing and the pairing page are open: the code is the credential.
+    # With a token, every API call needs it (X-Workgang-Token), this run's control key or a device session cookie
+    # (T107). Pairing and the pairing page are open: the code is the credential; /api/session checks its own.
     wa = webauth or make_webauth(engine)
     wa.on_lockout = lambda address: engine.store.emit("pairing_lockout", {"address": address})
 
@@ -259,7 +265,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
                                    detail=f"From {sess.last_address}. Not you? Sign it out in Settings.")
 
     wa.on_new_device = on_new_device
-    OPEN_PATHS = {"/api/pair"}
+    OPEN_PATHS = {"/api/pair", "/api/session"}     # each checks its own credential
     UI_PATHS = ("/api/pair", "/api/session", "/api/devices", "/api/docs")    # not aliases of /api/v1
 
     def client_address(conn: Request | WebSocket) -> str:
@@ -276,22 +282,34 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         return is_loopback(client_address(conn)) and (sess is None or sess.kind != "paired")
 
     def token_ok(supplied: str) -> bool:
-        return bool(token and supplied and secrets.compare_digest(supplied, token))
+        return token_matches(supplied, token)
+
+    def key_ok(supplied: str) -> bool:
+        """The server token, or this run's control key (the page holds the key, never the token)."""
+        return token_ok(supplied) or bool(control_key and supplied and secrets.compare_digest(supplied, control_key))
+
+    def acts_alone(sess: Any) -> bool:
+        """A session whose cookie is enough to change things: a paired device. A desktop browser's isn't."""
+        return sess is not None and sess.kind == "paired"
+
+    NEEDS_KEY = ("this change needs this run's control key: a browser cookie alone only reads. Open the link "
+                 "`workgang serve` printed (press Enter in its terminal for a new one); scripts send the key or "
+                 "the server token in X-Workgang-Token")
 
     class TokenAuth(BaseHTTPMiddleware):
         async def dispatch(self, request: Request, call_next):
-            request.state.session = session_of(request)
-            if token and request.url.path.startswith("/api") and request.url.path not in OPEN_PATHS:
-                supplied = request.headers.get("x-workgang-token") or request.query_params.get("token") \
-                    or request.cookies.get("workgang_token")
-                if request.state.session is None and not token_ok(supplied or ""):
-                    return refuse(request, "unauthorised")
-            elif control_key and request.url.path.startswith("/api") and request.method not in SAFE_METHODS \
-                    and request.state.session is None and request.url.path not in OPEN_PATHS:
-                supplied = request.headers.get("x-workgang-token") or request.query_params.get("token") or ""
-                if not supplied or not secrets.compare_digest(supplied, control_key):
-                    return refuse(request, "this request needs the control key in the URL `workgang serve` printed: "
-                                           "open that URL (the page then sends it)")
+            sess = request.state.session = session_of(request)
+            guarded = request.url.path.startswith("/api") and request.url.path not in OPEN_PATHS
+            changes = request.method not in SAFE_METHODS
+            supplied = request.headers.get("x-workgang-token") or ""
+            if guarded and "token" in request.query_params:
+                # H5: URLs end up in browser history, proxies and logs
+                return refuse(request, "?token= in the URL is no longer accepted (URLs are kept in browser history "
+                                       "and logs): send the token or control key in the X-Workgang-Token header")
+            if token and guarded and sess is None and not key_ok(supplied):
+                return refuse(request, "unauthorised")
+            if (token or control_key) and guarded and changes and not acts_alone(sess) and not key_ok(supplied):
+                return refuse(request, NEEDS_KEY)
             response = await call_next(request)
             if request.url.path.startswith("/api/") and not request.url.path.startswith(("/api/v1/", *UI_PATHS)):
                 response.headers["deprecation"] = "true"     # a legacy alias of /api/v1 (T51 section 6)
@@ -303,14 +321,16 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         return JSONResponse({"error": message}, status_code=401)
 
     def ws_session(ws: WebSocket, changes: bool = False) -> tuple[bool, Any]:
+        """A browser can't set headers on a WebSocket, so the key travels as ``?token=`` here (never in history)."""
         sess = session_of(ws)
-        if sess is not None:
+        supplied = ws.query_params.get("token") or ""
+        if changes:
+            if acts_alone(sess) or not (token or control_key):
+                return True, sess
+            return key_ok(supplied), sess
+        if sess is not None or not token:
             return True, sess
-        key = token or (control_key if changes else "")
-        if not key:
-            return True, None
-        supplied = ws.query_params.get("token") or (ws.cookies.get("workgang_token") if token else "") or ""
-        return bool(supplied) and secrets.compare_digest(supplied, key), None
+        return key_ok(supplied), sess
 
     def ws_ok(ws: WebSocket, changes: bool = False) -> bool:
         return ws_session(ws, changes)[0]
@@ -318,9 +338,10 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
     def secure(r: Request) -> bool:
         return r.url.scheme == "https"
 
-    def session_response(data: dict[str, Any], secret: str, r: Request, status: int = 200) -> JSONResponse:
+    def session_response(data: dict[str, Any], secret: str, r: Request, status: int = 200,
+                         kind: str = "paired") -> JSONResponse:
         resp = JSONResponse(data, status_code=status)
-        resp.headers["set-cookie"] = cookie_header(secret, wa.max_s, secure(r))
+        resp.headers["set-cookie"] = cookie_header(secret, wa.max_age(kind), secure(r))
         resp.headers["cache-control"] = "no-store"
         return resp
 
@@ -353,7 +374,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         secret, sess = got
         if r.method == "GET":       # leave the address bar (and history) with a clean URL
             resp: Response = Response(status_code=303, headers={"location": "/#/inbox"})
-            resp.headers["set-cookie"] = cookie_header(secret, wa.max_s, secure(r))
+            resp.headers["set-cookie"] = cookie_header(secret, wa.max_age("paired"), secure(r))
             resp.headers["cache-control"] = "no-store"
             resp.headers["referrer-policy"] = "no-referrer"
             return resp
@@ -377,17 +398,30 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
                             headers={"cache-control": "no-store"})
 
     async def browser_session(r: Request) -> Response:
-        """Exchange the server token (header) for a cookie, so a page opened with ?token= can drop it."""
+        """Exchange the server token or control key (header), or a single-use launch code (``{"launch"}``, in the
+        URL ``workgang serve`` prints and opens), for a cookie. A launch code's answer carries this run's control
+        key, which the page keeps in memory: a ``browser`` cookie alone only reads (H5)."""
         supplied = r.headers.get("x-workgang-token") or ""
-        key_ok = bool(control_key and supplied and secrets.compare_digest(supplied, control_key))
-        if not (token_ok(supplied) or key_ok):
-            return _err(PermissionError("send the server token in X-Workgang-Token"), 401)
+        launch = ""
+        if not supplied:
+            try:
+                launch = str((await r.json()).get("launch") or "")
+            except (ValueError, AttributeError):
+                launch = ""
+        launched = bool(launch) and wa.redeem_launch(launch)
+        if not (key_ok(supplied) or launched):
+            msg = ("that link was already used or has expired: press Enter in the terminal running `workgang serve` "
+                   "for a new one" if launch else "send the server token or control key in X-Workgang-Token")
+            return _err(PermissionError(msg), 401)
+        extra = {"key": control_key} if launched and control_key else {}
         current = r.state.session
         if current is not None:
-            return JSONResponse({"ok": True, "device": current.to_dict()})
-        secret, sess = wa.create_session("paired" if not is_loopback(client_address(r)) else "browser",
-                                         client_address(r), r.headers.get("user-agent", ""))
-        return session_response({"ok": True, "device": sess.to_dict()}, secret, r)
+            return JSONResponse({"ok": True, "device": current.to_dict(), **extra}, headers={"cache-control": "no-store"})
+        # a launch code only ever reaches the desktop's terminal or browser, so its cookie is the weak kind even
+        # when the desktop reaches the server by a LAN address (serve --lan)
+        kind = "browser" if launched or is_loopback(client_address(r)) else "paired"
+        secret, sess = wa.create_session(kind, client_address(r), r.headers.get("user-agent", ""))
+        return session_response({"ok": True, "device": sess.to_dict(), **extra}, secret, r, kind=kind)
 
     async def devices(r: Request) -> Response:
         cur = r.state.session
