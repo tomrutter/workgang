@@ -268,6 +268,7 @@ def test_redirected_git_file_found_after_a_restart_parks_the_task(engine, repo, 
     wt = engine.git.worktree_path(t.id)
     marker = tmp_path / "hook-ran.txt"
     evil = plant_gitdir(wt / "evilgit", repo, marker, config=f"\tworktree = {tmp_path.as_posix()}\n")
+    (wt / ".git").unlink()                    # git for Windows hides .git files; mode "w" can't open a hidden file
     (wt / ".git").write_text(f"gitdir: {evil.as_posix()}\n", encoding="utf-8", newline="\n")
     calls, planted = len(engine.runner.calls), git(evil, "rev-parse", "planted")
 

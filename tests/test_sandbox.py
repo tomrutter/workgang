@@ -328,6 +328,7 @@ def test_sandbox_mounts_without_an_engine_record_ignore_a_gitdir_planted_in_the_
     (evil / "worktrees" / "x").mkdir(parents=True)            # even with back-links that look right
     (evil / "worktrees" / "x" / "commondir").write_text("../..\n")
     (evil / "worktrees" / "x" / "gitdir").write_text(f"{(wt / '.git').as_posix()}\n")
+    (wt / ".git").unlink()                    # git for Windows hides .git files; mode "w" can't open a hidden file
     (wt / ".git").write_text(f"gitdir: {(evil / 'worktrees' / 'x').as_posix()}\n", newline="\n")
     mounts = flag_values(_sandbox_launch(security, ["a"], wt, {}, "T9", False).argv, "--mount")
     assert mounts == [f"type=bind,source={wt},target={wt}"]
