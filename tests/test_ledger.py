@@ -331,3 +331,11 @@ def test_claude_results_become_token_counts_and_the_main_model():
     assert main_model({"claude-haiku-5-5": {"outputTokens": 10},
                        "opus[1m]": {"outputTokens": 900, "canonicalModel": "claude-opus-5-5"}}) == "claude-opus-5-5"
     assert main_model(None) == ""
+
+
+def test_a_run_interrupted_by_workgang_stopping_is_not_charged_its_allowance():
+    from workgang import ledger
+    run = {"cost_usd": None, "cost_source": "unavailable", "budget_usd": 5.0}
+    assert ledger.charged_usd(run) == 5.0                                   # unknown cost: its whole allowance
+    assert ledger.charged_usd({**run, "result": "interrupted"}) == 0.0     # a crash or restart: nothing more
+    assert ledger.charged_usd({**run, "result": "interrupted", "cost_usd": 0.4}) == 0.4

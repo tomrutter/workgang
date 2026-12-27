@@ -35,7 +35,8 @@ FIELDS: dict[str, tuple[str, str]] = {
     "takeover": ("**Take over** resumes its session in a terminal", "The terminal opens a plain shell in the worktree"),
     "efforts": ("Effort values it accepts", "`ignored`: an effort set on the task is refused; per-kind defaults are dropped"),
     "security_profiles": ("Security profiles it can run under",
-                          "`restricted` needs a CLI profile's `restricted_command`; `sandboxed` comes with T36"),
+                          "`restricted` needs a CLI profile's `restricted_command`; `sandboxed` runs a CLI agent in a "
+                          "container (`security.sandbox.image`), not yet the Claude backend"),
     "session_identity": ("When its session id is known", "`none`: it can't be resumed or taken over"),
     "model_selection": ("Runs the model Workgang picks", "Runs the agent's own default model"),
     "worktree": ("Runs in a per-task git worktree", "Not used by any built-in backend"),

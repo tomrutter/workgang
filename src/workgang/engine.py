@@ -14,7 +14,7 @@ from typing import Any
 from . import context as ctxmod
 from . import auth, contracts, dag, evidence, faults, integration, ledger, merge, permissions, planlint, procs, profiles, redact, scopes, specs
 from .config import DEFAULT_TOML, Config
-from .gitops import Git, GitError
+from .gitops import Git, GitError, WorktreeTampered
 from .models import (ACTIVE, HUMAN_KINDS, TERMINAL, Goal, InboxType, Kind, Mode, Plan, Status, Task)
 from .questions import answer_of, format_answers
 from .github import GitHubCli, GitHubError
@@ -84,6 +84,30 @@ RANK_RULES: dict[str, str] = {
 # A task this short (estimate) with unfinished work waiting on it may use a slot reserved by
 # ``limits.reserve_for_unblockers``.
 UNBLOCKER_MAX_ESTIMATE = 1.0
+# T45: the non-dollar budget dimensions a run is limited by while it runs, in words, and the least allowance worth
+# starting a session with (a second, a turn, a token)
+_DIM_WORDS = {"usd": "spending", "tasks": "tasks", "minutes": "wall-clock time", "turns": "model turns",
+              "tokens": "tokens"}
+_MIN_ALLOWANCE = {"minutes": 1 / 60, "turns": 1, "tokens": 1}
+
+
+def _amount(dim: str, n: float) -> str:
+    if dim == "usd":
+        return f"${n:.2f}"
+    if dim == "minutes":
+        return f"{n:.1f} min"
+    return f"{int(n)} {dim}"
+
+
+def _cap_text(scope: str, dim: str, used: float, cap: float, uncharged: int = 0) -> str:
+    """How a reached cap is described: "unattended task cap reached (3 of 3 tasks)", "daily token cap reached..."."""
+    name = {"usd": "spending", "tasks": "task", "minutes": "wall-clock", "turns": "turn", "tokens": "token"}[dim]
+    if dim == "usd" and uncharged:
+        return (f"{scope} spending cap reached: {uncharged} run(s) with an unknown cost and no dollar allowance "
+                f"count as the whole cap (${cap:.2f})")
+    if dim == "tasks":
+        return f"{scope} {name} cap reached ({int(used)} of {int(cap)} tasks)"
+    return f"{scope} {name} cap reached ({_amount(dim, used)} of {_amount(dim, cap)})"
 
 
 def deciding_rule(ahead: tuple[Any, ...], behind: tuple[Any, ...]) -> str:
@@ -100,6 +124,55 @@ def sched_reason(rule: str, text: str, tasks: list[str] | None = None, inbox: li
     assert rule in REASON_RULES, rule
     return {"rule": rule, "label": REASON_RULES[rule], "text": text, "tasks": list(tasks or []),
             "inbox": list(inbox or []), "detail": detail}
+
+
+class SessionLimiter:
+    """Watches one session against its non-dollar allowance (T45): ``allowance`` maps ``minutes``, ``turns`` and
+    ``tokens`` to ``(what is left, which cap)``. Turns are the larger of the agent's own count (its ``usage``
+    events) and the tool calls seen, so an agent that reports turns late, or never, is still counted. Tokens come only
+    from ``usage`` events: an agent that reports them at the end of the run is checked then. The first allowance used
+    up is ``hit``; the engine stops the session and parks the task."""
+
+    def __init__(self, allowance: dict[str, tuple[float, str]]):
+        self.allowance = allowance
+        self.reported_turns = 0
+        self.tool_calls = 0
+        self.tokens = 0
+        self.hit: dict[str, Any] | None = None
+
+    @property
+    def turns(self) -> int:
+        return max(self.reported_turns, self.tool_calls)
+
+    def _check(self, dim: str, used: float) -> dict[str, Any] | None:
+        if self.hit is not None or dim not in self.allowance:
+            return None
+        left, source = self.allowance[dim]
+        if dim == "minutes" or used > left:
+            self.hit = {"cap": f"{source}_{dim}", "dimension": dim, "used": used, "limit": round(left, 4),
+                        "text": f"it used up its {_DIM_WORDS[dim]} ({_amount(dim, used)} of the "
+                                f"{_amount(dim, left)} allowed by the {source} cap)"}
+            return self.hit
+        return None
+
+    def observe(self, ev: SessionEvent) -> dict[str, Any] | None:
+        """Count one event; the allowance it used up (once), else None."""
+        if ev.event == "tool_requested":
+            self.tool_calls += 1
+        elif ev.event == "usage":
+            self.reported_turns = max(self.reported_turns, int(ev.payload.get("turns") or 0))
+            self.tokens = max(self.tokens, sum(int(ev.payload.get(k) or 0) for k in
+                                               ("input_tokens", "output_tokens", "cache_read_tokens",
+                                                "cache_write_tokens")))
+        else:
+            return None
+        return self._check("turns", self.turns) or self._check("tokens", self.tokens)
+
+    def timed_out(self) -> dict[str, Any] | None:
+        """The wall-clock allowance ran out (called by the engine's timer)."""
+        if "minutes" not in self.allowance:
+            return None
+        return self._check("minutes", self.allowance["minutes"][0])
 
 
 class Schedule:
@@ -128,6 +201,7 @@ class Schedule:
 # git could not read a file another process still holds open (Windows), or was refused it for a moment
 _FILE_BUSY = re.compile(r"unable to access '|being used by another process|Permission denied", re.IGNORECASE)
 GIT_BUSY_RETRIES = 3
+TAMPERED = "worktree_tampered"   # the inbox item kind for a refused, redirected worktree .git file (C1)
 
 
 class Engine:
@@ -139,6 +213,7 @@ class Engine:
         self.config = config or Config.load(self.repo)
         wt_root = self.config.get("git.worktree_root") or None
         self.git = Git(self.repo, self.config.get("git.main_branch", "main"), Path(wt_root) if wt_root else None)
+        self.git.on_tampered = self._worktree_tampered   # C1: a redirected worktree .git file parks its task
         self.store = Store(self.fdir / "state.db")
         self.store.redactor = redact.for_config(lambda: self.config)   # secrets redacted on event write (T12)
         # the default agent backend (T38 decision 5: agents.default, or the claude.runner alias)
@@ -165,6 +240,9 @@ class Engine:
         self._git_busy_count: dict[str, int] = {}      # task id -> results lost to a busy git in a row (T91)
         self._backends: dict[str, AgentBackend] = {}  # per [agents.<name>] profile
         self._stop_by: dict[str, str] = {}            # why a run is being stopped: user | takeover
+        self._cap_hits: dict[str, dict[str, Any]] = {}  # task id -> allowance its last run used up (T45)
+        self._tampered: dict[str, tuple[str, str]] = {}  # task id -> (worktree, detail): a refused .git file (C1)
+        self._aloop: asyncio.AbstractEventLoop | None = None   # the scheduler's loop, for calls from git's threads
         if self.config.get("gate.reviewer") or self.config.get("gate.reviewer_agent"):
             self.reviewer_backend()                   # T38 decision 4: refuse a reviewer that can't review
         if self.config.get("plan.critique"):
@@ -427,19 +505,26 @@ class Engine:
         return {k: sorted(set(v)) for k, v in out.items()}
 
     # ==== caps & budgets =======================================================================
+    # Dollar caps (session, task, mode, daily) and, from T45, the same scopes for wall-clock minutes, model turns and
+    # tokens, plus task counts per mode and per day. See docs/ledger-and-caps.md for the rules.
     def caps(self, mode: Mode | str) -> dict[str, Any]:
         mode = str(Mode(mode))
         base = dict(self.config.get(f"caps.{mode}", {}) or {})
         base.update(self.store.get_setting(f"caps:{mode}", {}))
-        return {"max_tasks": int(base.get("max_tasks") or 0), "max_usd": float(base.get("max_usd") or 0.0)}
+        return {"max_tasks": int(base.get("max_tasks") or 0), "max_usd": float(base.get("max_usd") or 0.0),
+                "max_minutes": float(base.get("max_minutes") or 0.0), "max_turns": int(base.get("max_turns") or 0),
+                "max_tokens": int(base.get("max_tokens") or 0)}
 
-    def set_caps(self, mode: Mode | str, max_tasks: int | None = None, max_usd: float | None = None) -> None:
+    def set_caps(self, mode: Mode | str, max_tasks: int | None = None, max_usd: float | None = None,
+                 max_minutes: float | None = None, max_turns: int | None = None,
+                 max_tokens: int | None = None) -> None:
         mode = str(Mode(mode))
         cur = self.caps(mode)
-        if max_tasks is not None:
-            cur["max_tasks"] = max(0, int(max_tasks))
-        if max_usd is not None:
-            cur["max_usd"] = max(0.0, float(max_usd))
+        for key, value, kind in (("max_tasks", max_tasks, int), ("max_usd", max_usd, float),
+                                 ("max_minutes", max_minutes, float), ("max_turns", max_turns, int),
+                                 ("max_tokens", max_tokens, int)):
+            if value is not None:
+                cur[key] = max(kind(0), kind(value))
         self.store.set_setting(f"caps:{mode}", cur)
         self.poke()
 
@@ -455,39 +540,128 @@ class Engine:
     def set_session_budget(self, usd: float) -> None:
         self.store.set_setting("session_budget_usd", max(0.0, float(usd)))
 
+    def _limit(self, key: str) -> float:
+        """A ``[limits]`` number, 0 when unset or not a number."""
+        try:
+            return max(0.0, float(self.config.get(f"limits.{key}") or 0))
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _usage(self, runs: list[dict[str, Any]]) -> dict[str, Any]:
+        """``ledger.usage`` with the fallback charge for unknown-cost runs that had no allowance: the session cap."""
+        return ledger.usage(runs, fallback_usd=self.session_budget_usd or None)
+
+    def daily_usage(self) -> dict[str, Any]:
+        """Today's use (local calendar day) of every budget dimension, over the runs started today."""
+        midnight = time.mktime(time.strptime(time.strftime("%Y-%m-%d"), "%Y-%m-%d"))
+        return self._usage(self.store.runs(limit=100_000, since=midnight))
+
+    @staticmethod
+    def _over(dim: str, used: float, cap: float, uncharged: int = 0) -> bool:
+        if not cap:
+            return False
+        if dim == "usd":
+            return uncharged > 0 or used >= cap - 1e-9
+        return used >= cap
+
+    def daily_status(self) -> dict[str, Any]:
+        """The daily caps, today's usage against them, and the first one reached (as text) or None."""
+        used = self.daily_usage()
+        used["usd"] = self.store.spend_today() + used["unknown_usd"]    # the spend table, plus unknown costs charged
+        caps = {"tasks": self._limit("daily_max_tasks"), "usd": self._limit("daily_budget_usd"),
+                "minutes": self._limit("daily_max_minutes"), "turns": self._limit("daily_max_turns"),
+                "tokens": self._limit("daily_max_tokens")}
+        reached = None
+        for dim in ("usd", "minutes", "turns", "tokens", "tasks"):
+            if self._over(dim, used[dim], caps[dim], used["uncharged_runs"]):
+                reached = _cap_text("daily", dim, used[dim], caps[dim], used["uncharged_runs"])
+                break
+        return {"caps": caps, "used": used, "reached": reached}
+
     def caps_status(self, mode: Mode | str) -> dict[str, Any]:
         mode = str(Mode(mode))
         caps = self.caps(mode)
         since = float(self.store.get_setting(f"caps_reset:{mode}", 0.0))
-        used = self.store.window_usage(mode, since)
+        used = self._usage(self.store.runs(limit=100_000, since=since, mode=mode))
         reached = None
-        if caps["max_usd"] and used["usd"] >= caps["max_usd"]:
-            reached = f"{mode} spending cap reached (${used['usd']:.2f} of ${caps['max_usd']:.2f})"
-        elif caps["max_tasks"] and used["tasks"] >= caps["max_tasks"]:
-            reached = f"{mode} task cap reached ({used['tasks']} of {caps['max_tasks']} tasks)"
-        return {"mode": mode, **caps, "used_tasks": used["tasks"], "used_usd": used["usd"], "since": since,
+        for dim in ("usd", "minutes", "turns", "tokens", "tasks"):
+            if self._over(dim, used[dim], caps[f"max_{dim}"], used["uncharged_runs"]):
+                reached = _cap_text(mode, dim, used[dim], caps[f"max_{dim}"], used["uncharged_runs"])
+                break
+        return {"mode": mode, **caps, "used_tasks": used["tasks"], "used_usd": used["usd"],
+                "used_minutes": used["minutes"], "used_turns": used["turns"], "used_tokens": used["tokens"],
+                "known_usd": used["known_usd"], "unknown_runs": used["unknown_runs"],
+                "unknown_usd": used["unknown_usd"], "uncharged_runs": used["uncharged_runs"], "since": since,
                 "reached": reached}
 
     def _window_task_ids(self, mode: str) -> set[str]:
         since = float(self.store.get_setting(f"caps_reset:{mode}", 0.0))
         return {r["task_id"] for r in self.store.runs(limit=100_000, since=since, mode=mode)}
 
+    def _today_task_ids(self) -> set[str]:
+        midnight = time.mktime(time.strptime(time.strftime("%Y-%m-%d"), "%Y-%m-%d"))
+        return {r["task_id"] for r in self.store.runs(limit=100_000, since=midnight)}
+
+    def task_usage(self, task: Task) -> dict[str, Any]:
+        """Every budget dimension used by all of the task's runs (``usd`` charges unknown costs, see ledger.usage)."""
+        return self._usage(self.store.runs(limit=100_000, task_id=task.id))
+
     def budget_for(self, task: Task) -> float | None:
-        """The spending cap for the task's next run: the tightest of the session, task, mode and daily caps."""
+        """The spending cap for the task's next run: the tightest of the session, task, mode and daily caps. A run
+        with an unknown cost counts at the allowance it was given, never as $0 (T45)."""
         limits = []
         if self.session_budget_usd > 0:
             limits.append(self.session_budget_usd)
-        task_cap = float(self.config.get("limits.task_budget_usd") or 0)
+        task_cap = self._limit("task_budget_usd")
         if task_cap > 0:
-            limits.append(task_cap - task.cost_usd)
+            used = self.task_usage(task)
+            limits.append(0.0 if used["uncharged_runs"] else task_cap - task.cost_usd - used["unknown_usd"])
         if self.mode != Mode.PAUSED:
             st = self.caps_status(self.mode)
             if st["max_usd"]:
-                limits.append(st["max_usd"] - st["used_usd"])
-        daily = float(self.config.get("limits.daily_budget_usd") or 0)
+                limits.append(0.0 if st["uncharged_runs"] else st["max_usd"] - st["used_usd"])
+        daily = self._limit("daily_budget_usd")
         if daily > 0:
-            limits.append(daily - self.store.spend_today())
+            used = self.daily_usage()
+            limits.append(0.0 if used["uncharged_runs"] else daily - self.store.spend_today() - used["unknown_usd"])
         return max(0.0, min(limits)) if limits else None
+
+    def allowance_for(self, task: Task) -> dict[str, tuple[float, str]]:
+        """The non-dollar allowance of the task's next run (T45): for each of ``minutes``, ``turns`` and ``tokens``
+        that some cap limits, ``(what is left, which cap: session|task|<mode>|daily)`` for the tightest one."""
+        out: dict[str, tuple[float, str]] = {}
+
+        def offer(dim: str, left: float, source: str) -> None:
+            if dim not in out or left < out[dim][0]:
+                out[dim] = (max(0.0, left), source)
+
+        task_used = None
+        daily_used = None
+        mode = self.caps(self.mode) if self.mode != Mode.PAUSED else {}
+        mode_used = None
+        for dim in ("minutes", "turns", "tokens"):
+            if cap := self._limit(f"session_max_{dim}"):
+                offer(dim, cap, "session")
+            if cap := self._limit(f"task_max_{dim}"):
+                task_used = task_used or self.task_usage(task)
+                offer(dim, cap - task_used[dim], "task")
+            if cap := float(mode.get(f"max_{dim}") or 0):
+                if mode_used is None:
+                    since = float(self.store.get_setting(f"caps_reset:{self.mode}", 0.0))
+                    mode_used = self._usage(self.store.runs(limit=100_000, since=since, mode=str(self.mode)))
+                offer(dim, cap - mode_used[dim], str(self.mode))
+            if cap := self._limit(f"daily_max_{dim}"):
+                daily_used = daily_used or self.daily_usage()
+                offer(dim, cap - daily_used[dim], "daily")
+        return out
+
+    def _allowance_hold(self, task: Task) -> dict[str, Any] | None:
+        """Why the task's next run has no allowance left in some non-dollar dimension, or None."""
+        for dim, (left, source) in self.allowance_for(task).items():
+            if left < _MIN_ALLOWANCE[dim]:
+                return sched_reason("budget_reached", f"no {_DIM_WORDS[dim]} left for its next session "
+                                    f"({source} cap)", cap=f"{source}_{dim}", dimension=dim)
+        return None
 
     # ==== models, effort and agents ============================================================
     def _task_title(self, task_id: str) -> str:
@@ -601,13 +775,15 @@ class Engine:
     # ==== acceptance evidence (T15) ============================================================
     def evidence_head(self, task_id: str) -> str:
         """The commit a task's evidence must match: its branch tip while the worktree exists, else the candidate
-        the candidate its last landed merge operation validated."""
-        if self.git.worktree_exists(task_id):
+        the candidate its last landed merge operation validated. A done task always uses the landed candidate:
+        ``_finish`` marks it done before it removes the worktree, and the branch tip need not be the candidate."""
+        t = self.store.task(task_id)
+        if self.git.worktree_exists(task_id) and (t is None or t.status != Status.DONE):
             return self.git.worktree_head(task_id)
         for op in reversed(self.store.merge_ops(task_id)):
             if op["kind"] != "rollback" and (op["landed_sha"] or op["pr_merge_sha"]):
                 return op["validated_sha"] or op["landed_sha"]
-        return ""
+        return self.git.worktree_head(task_id) if self.git.worktree_exists(task_id) else ""
 
     def acceptance_status(self, task_id: str) -> list[dict[str, Any]]:
         """Each acceptance check with its current or stale evidence (``evidence.status``)."""
@@ -899,12 +1075,22 @@ class Engine:
         if time.time() < self.paused_until:
             return sched_reason("usage_limit", "usage limit: waiting until "
                                 f"{time.strftime('%H:%M', time.localtime(self.paused_until))}", until=self.paused_until)
-        daily = float(self.config.get("limits.daily_budget_usd") or 0)
-        if daily > 0 and self.store.spend_today() >= daily:
-            return sched_reason("cap_reached", f"daily budget of ${daily:.2f} reached", cap="daily_usd", limit=daily)
+        # T45: a daily or mode cap on spending, wall-clock time, turns or tokens stops every new start. Task-count caps
+        # don't: tasks already counted may still resume (see ``schedule``).
+        day = self.daily_status()
+        for dim in ("usd", "minutes", "turns", "tokens"):
+            cap = day["caps"][dim]
+            if self._over(dim, day["used"][dim], cap, day["used"]["uncharged_runs"]):
+                text = (f"daily budget of ${cap:.2f} reached" if dim == "usd" and not day["used"]["uncharged_runs"]
+                        else _cap_text("daily", dim, day["used"][dim], cap, day["used"]["uncharged_runs"]))
+                return sched_reason("cap_reached", text, cap=f"daily_{dim}", limit=cap)
         st = self.caps_status(self.mode)
-        if st["max_usd"] and st["used_usd"] >= st["max_usd"]:
-            return sched_reason("cap_reached", st["reached"], cap="mode_usd", limit=st["max_usd"], mode=st["mode"])
+        for dim in ("usd", "minutes", "turns", "tokens"):
+            cap = st[f"max_{dim}"]
+            if self._over(dim, st[f"used_{dim}"], cap, st["uncharged_runs"]):
+                return sched_reason("cap_reached", _cap_text(st["mode"], dim, st[f"used_{dim}"], cap,
+                                                             st["uncharged_runs"]),
+                                    cap=f"mode_{dim}", limit=cap, mode=st["mode"])
         if self.git.current_branch() != self.git.main:
             return sched_reason("not_on_main", f"primary checkout is not on {self.git.main}")
         return None
@@ -1019,6 +1205,8 @@ class Engine:
         busy: list[tuple[str, list[str]]] = [(i, self.effective_scope(by_id[i])) for i in running if i in by_id]
         max_tasks = self.caps(str(mode))["max_tasks"]
         counted = self._window_task_ids(str(mode)) if max_tasks else set()
+        daily_tasks = int(self._limit("daily_max_tasks"))
+        today = self._today_task_ids() if daily_tasks else set()
         def unblocker(t: Task) -> bool:
             return t.estimate <= UNBLOCKER_MAX_ESTIMATE and down.get(t.id, 0) > 0
 
@@ -1028,6 +1216,10 @@ class Engine:
                 return sched_reason(
                     "cap_reached", f"{mode} task cap reached ({len(counted)} of {max_tasks} tasks)",
                     cap="mode_tasks", limit=max_tasks, mode=str(mode), queue_position=pos)
+            if daily_tasks and t.id not in today and len(today) >= daily_tasks:
+                return sched_reason(
+                    "cap_reached", _cap_text("daily", "tasks", len(today), daily_tasks),
+                    cap="daily_tasks", limit=daily_tasks, queue_position=pos)
             if (at := self.retry_wait(t)) is not None:
                 return sched_reason("retry_wait", "the connection dropped during its last session; retrying at "
                                     f"{time.strftime('%H:%M:%S', time.localtime(at))}", until=at, queue_position=pos)
@@ -1035,6 +1227,8 @@ class Engine:
             if budget is not None and budget < 0.01:
                 return sched_reason("budget_reached", "no spending budget left for its next session",
                                     budget_usd=budget, queue_position=pos)
+            if (short := self._allowance_hold(t)) is not None:
+                return {**short, "detail": {**short["detail"], "queue_position": pos}}
             caps = self.capabilities_for(t)
             if mode == Mode.UNATTENDED and budget is not None and caps is not None and not caps.reports_cost:
                 agent = t.agent or default_backend_name(self.config)
@@ -1219,6 +1413,7 @@ class Engine:
         return out
 
     async def tick(self) -> list[str]:
+        self._aloop = asyncio.get_running_loop()
         self.refresh()
         if self._reclaim:
             self._reclaim_runs()
@@ -1362,6 +1557,7 @@ class Engine:
         try:
             backend = self.backend_for(t)
             cwd, lost = await asyncio.to_thread(self._worktree_for, t)
+            await asyncio.to_thread(self.git.worktree_git, cwd)   # C1: never start on a redirected .git file
             if lost:
                 pending = "\n\n".join([lost, *([pending] if pending else [])])
             if t.consumes:   # T26: record which version of each consumed contract this run builds on
@@ -1467,7 +1663,8 @@ class Engine:
             return
         self.store.set_setting(key, True)
         self.store.emit("warning", {"text": f"agent '{agent}' reports no cost: its runs are recorded as unknown "
-                                            "spending and dollar caps can't stop them", "agent": agent},
+                                            "spending, dollar caps can't stop them mid-run, and each run counts "
+                                            "against the dollar caps at its whole allowance", "agent": agent},
                         task_id=t.id)
 
     def _track(self, task: asyncio.Task[Any]) -> asyncio.Task[Any]:
@@ -1522,11 +1719,19 @@ class Engine:
         if caps is not None:      # T40: never pass a backend a value it can't use
             model = model if caps.model_selection else ""
             effort = effort if effort in caps.efforts else ""
+        security = profiles.for_task(self.config, task).as_dict()
+        # C1: the worktree and git directories as Workgang created them, for backends that need them (the sandbox's
+        # mounts, the briefing's exclude entry), so none of them asks git inside the session-writable worktree
+        try:
+            record = self.git.worktree_record(cwd)
+        except GitError as e:
+            record = {"refused": str(e)}
+        if record is not None:
+            security["git"] = record
         return SessionSpec(task_id=task.id, cwd=cwd, message=message, role=role, model=model, effort=effort,
                            budget_usd=self.budget_for(task), write_scope=self.effective_scope(task),
                            scope_always=self.scope_always(), allow=self.allow_for(task),
-                           timeouts=Timeouts.from_config(self.config), task=task,
-                           security=profiles.for_task(self.config, task).as_dict())
+                           timeouts=Timeouts.from_config(self.config), task=task, security=security)
 
     def _host(self, task: Task, spec: SessionSpec) -> BridgeHost:
         """The engine side of a run (``Host``): Workgang's permission decision with the user's grants (T31), the
@@ -1546,17 +1751,53 @@ class Engine:
         return BridgeHost(bridge, check=check, cwd=spec.cwd, ask=ask_live, role=spec.role,
                           live=caps is None or caps.live_questions)
 
-    async def _drive(self, task_id: str, session: Session, spec: SessionSpec, *, track_session: bool = True):
+    async def _drive(self, task_id: str, session: Session, spec: SessionSpec, *, track_session: bool = True,
+                     limiter: "SessionLimiter | None" = None):
         """Run a session to its terminal event under the engine's watchdog, recording every event (T38
-        decision 2: ``actor = backend``, with the session and run ids)."""
+        decision 2: ``actor = backend``, with the session and run ids). A ``limiter`` (T45) sees every event and
+        stops the session when it uses up its wall-clock, turn or token allowance."""
         def on_event(ev: SessionEvent) -> None:
             if ev.event == "started" and ev.payload.get("ref") and track_session:
                 self.store.update_task(task_id, session_id=str(ev.payload["ref"]))
             typ, data = record(ev)
             self.store.emit(typ, data, task_id=task_id, actor="backend", session_id=session.ref or "",
                             run_id=spec.run_id)
+            if limiter is not None and (hit := limiter.observe(ev)) is not None and not ev.terminal:
+                self._stop_for_cap(task_id, session, spec, hit)
 
-        return await drive(session, spec.timeouts, on_event)
+        if limiter is None or "minutes" not in limiter.allowance:
+            return await drive(session, spec.timeouts, on_event)
+        seconds = limiter.allowance["minutes"][0] * 60
+
+        def out_of_time() -> None:
+            if (hit := limiter.timed_out()) is not None:
+                self._stop_for_cap(task_id, session, spec, hit)
+
+        timer = asyncio.get_running_loop().call_later(max(0.0, seconds), out_of_time)
+        try:
+            return await drive(session, spec.timeouts, on_event)
+        finally:
+            timer.cancel()
+
+    def _end_run_with_usage(self, run_id: int, task_id: str, session: Session | None, limiter: SessionLimiter,
+                            **fields: Any) -> None:
+        """End a run that stopped without a result (cancelled), keeping what the session had used so far: its cost
+        (charged to the task) and tokens, so that caps see it (T45). With no session, nothing is known."""
+        if session is not None:
+            try:
+                res = to_result(SessionEvent("interrupted", {"reason": "stopped"}), session.usage(), session.ref)
+            except Exception:  # noqa: BLE001 - usage is best effort here; the run still ends
+                res = None
+            if res is not None:
+                fields.update(res.ledger())
+                fields["turns"] = max(res.turns, limiter.turns)
+                self.store.add_spend(task_id, res.cost_usd, res.cost_source)
+        self.store.end_run(run_id, **fields)
+
+    def _stop_for_cap(self, task_id: str, session: Session, spec: SessionSpec, hit: dict[str, Any]) -> None:
+        """Interrupt a session that used up an allowance (T45); ``_handle_result`` parks the task once it ends."""
+        self.store.emit("cap_reached", hit, task_id=task_id, actor="system", run_id=spec.run_id)
+        self._track(asyncio.ensure_future(session.interrupt(hit["text"], by="watchdog")))
 
     def _record_end(self, task_id: str, spec: SessionSpec, session: Session | None, event: str,
                     **payload: Any) -> None:
@@ -1725,6 +1966,11 @@ class Engine:
         spec.run_id = run_id
         if spec.budget_usd is not None:
             self.store.emit("budget", {"usd": spec.budget_usd}, task_id=task_id)
+        limiter = SessionLimiter(self.allowance_for(task))
+        self._cap_hits.pop(task_id, None)
+        if limiter.allowance:
+            self.store.emit("allowance", {k: {"left": round(v[0], 4), "cap": v[1]}
+                                          for k, v in limiter.allowance.items()}, task_id=task_id)
         session: Session | None = None
         try:
             if resumes:
@@ -1732,11 +1978,11 @@ class Engine:
             else:
                 session = await backend.start(spec, host)
             self.sessions[task_id] = session
-            terminal = await self._drive(task_id, session, spec)
+            terminal = await self._drive(task_id, session, spec, limiter=limiter)
         except asyncio.CancelledError:
             self._record_end(task_id, spec, session, "interrupted", reason="stopped",
                              by=self._stop_by.pop(task_id, "shutdown"))
-            self.store.end_run(run_id, result="cancelled")
+            self._end_run_with_usage(run_id, task_id, session, limiter, result="cancelled")
             self.running.pop(task_id, None)
             self._stash_mail(task_id, session)
             raise
@@ -1762,8 +2008,12 @@ class Engine:
         self.running.pop(task_id, None)
         self._stash_mail(task_id, session)
         result = to_result(terminal, session.usage(), session.ref or task.session_id)
-        self.store.end_run(run_id, session_id=result.session_id, turns=result.turns, **result.ledger(),
-                           context_tokens=result.context_tokens, result=_run_label(bridge, result))
+        if limiter.hit is not None:
+            self._cap_hits[task_id] = limiter.hit
+        self.store.end_run(run_id, session_id=result.session_id, turns=max(result.turns, limiter.turns),
+                           **result.ledger(), context_tokens=result.context_tokens,
+                           result="cap" if limiter.hit is not None and not bridge.signalled
+                           else _run_label(bridge, result))
         self.store.add_spend(task_id, result.cost_usd, result.cost_source)
         if result.session_id:
             self.store.update_task(task_id, session_id=result.session_id)
@@ -1790,7 +2040,8 @@ class Engine:
         running, it goes back to ready like a lost run end (``_reclaim_runs``), at most ``GIT_BUSY_RETRIES`` times in
         a row, instead of into error (T91)."""
         t = self.store.task(task_id)
-        if not (isinstance(error, GitError) and t is not None and t.status == Status.RUNNING
+        if not (isinstance(error, GitError) and not isinstance(error, WorktreeTampered) and t is not None
+                and t.status == Status.RUNNING
                 and (merge.is_transient(error) or _FILE_BUSY.search(str(error)))):
             return False
         n = self._git_busy_count.get(task_id, 0) + 1
@@ -1809,6 +2060,17 @@ class Engine:
             return
         if bridge.proposed is not None:
             self._materialise_proposal(t, bridge.proposed)
+        hit = self._cap_hits.pop(task_id, None)
+        if hit is not None and not bridge.signalled:
+            # T45: the session used up its wall-clock, turn or token allowance (stopped mid-run, or found over it when
+            # its usage arrived at the end). Like a spending cap: it waits in the inbox to be resumed.
+            self._fail(task_id, f"The session was stopped: {hit['text']}. Raise or reset the caps (Ledger page or "
+                                "[limits] in the config), then retry; the session resumes where it stopped with a "
+                                "fresh session allowance.",
+                       extra={"kind": "budget", "cap": hit["cap"], "dimension": hit["dimension"],
+                              "used": hit["used"], "limit": hit["limit"], "cost_usd": result.cost_usd},
+                       actor="system")
+            return
         if result.budget_exceeded and not bridge.signalled:
             cap = f"${result.cost_usd:.2f}"
             self._fail(task_id, f"The session reached its spending cap ({cap}) and was stopped. Raise or reset the "
@@ -1955,6 +2217,14 @@ class Engine:
         t = self.store.task(task_id)
         if t is None:
             return
+        if (extra or {}).get("kind") != TAMPERED:
+            # C1: the failure that follows a refused .git file (a failed merge, a crashed run) never replaces the
+            # inbox item that says what happened
+            if task_id in self._tampered and self._tampered_item(task_id) is None:
+                self._park_tampered(task_id)
+            if self._tampered_item(task_id) is not None:
+                self.store.emit("error", {"error": error[:2000]}, task_id=task_id)
+                return
         with self.store.transaction():   # all or nothing: never an error status without its inbox item (T91)
             if t.status != Status.ERROR:
                 first = next((line for line in error.splitlines() if line.strip()), "failed")
@@ -1963,6 +2233,69 @@ class Engine:
             self.store.close_inbox_for(task_id)
             self.store.add_inbox(task_id, InboxType.ERROR, {"kind": "error", "reason": error[:20_000], **(extra or {})})
             self.store.emit("error", {"error": error[:2000]}, task_id=task_id)
+
+    def _tampered_item(self, task_id: str) -> Any:
+        return next((it for it in self.store.inbox(task_id=task_id)
+                     if it.type == InboxType.ERROR and it.payload.get("kind") == TAMPERED), None)
+
+    def _worktree_tampered(self, task_id: str, worktree: Path, detail: str) -> None:
+        """``Git.on_tampered`` (security finding C1): a worktree's ``.git`` file no longer names the git directory
+        Workgang created, so every git call there and every sandboxed launch is refused. Called by git, often in a
+        worker thread and inside a store transaction the refusal then rolls back, so the task is parked from the
+        scheduler's loop (``_park_tampered``); a ``_fail`` that comes first parks it with this item instead."""
+        self._tampered[task_id] = (str(worktree), detail)
+        try:
+            loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = self._aloop
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(self._park_tampered_soon, task_id)
+                return
+            except RuntimeError:    # closed meanwhile
+                pass
+        self._park_tampered_soon(task_id)
+
+    def _park_tampered_soon(self, task_id: str) -> None:
+        try:
+            self._park_tampered(task_id)
+        finally:
+            self._tampered.pop(task_id, None)
+
+    def _park_tampered(self, task_id: str) -> None:
+        """Record a refused worktree (``_worktree_tampered``), stop the task's live session and park the task in error
+        with an inbox item that says what to check. Once per refusal: nothing happens while that item is open."""
+        if task_id not in self._tampered:
+            return
+        worktree, detail = self._tampered[task_id]
+        text = (f"Workgang refused to run git in {worktree}: its .git file no longer names the git directory "
+                f"Workgang created ({detail}). A session can write that file, and a redirected one would make "
+                "Workgang's own git calls run the session's hooks and config on this computer, or change what the "
+                "sandbox mounts. Nothing was committed, rebased or merged from this worktree since the change.\n\n"
+                "Look at the worktree's .git file and any folder it names before you do anything else. Then cancel "
+                "or reject the task, or delete the worktree folder and retry: Workgang creates a fresh worktree "
+                "from the task's branch.")
+        data = {"worktree": worktree, "detail": detail[:2000]}
+        t = self.store.task(task_id)
+        if t is None:   # the integration worktree, or a folder no task owns
+            self.store.emit("worktree_tampered", data, actor="system",
+                            reason=f"refused git in {Path(worktree).name}: its .git file was changed")
+            self.warnings.append(text)
+            return
+        if self._tampered_item(task_id) is not None:
+            return
+        with self.store.transaction():
+            self.store.emit("worktree_tampered", data, task_id=task_id, actor="system",
+                            reason="refused git in the task's worktree: its .git file was changed")
+            self._fail(task_id, text, extra={"kind": TAMPERED, **data}, actor="system")
+        run = self.running.get(task_id)
+        if run is not None and not run.done():   # its session may still be writing into the worktree
+            def stop() -> None:
+                self._track(asyncio.ensure_future(self._stop_run(task_id, by="system")))
+            try:
+                run.get_loop().call_soon_threadsafe(stop)
+            except RuntimeError:     # the loop is closed: nothing left to stop
+                pass
 
     # ==== proposals (planner output) ===========================================================
     def _drafts_of(self, task_id: str) -> list[str]:
@@ -3225,6 +3558,10 @@ class Engine:
         out["session_budget_usd"] = self.session_budget_usd
         out["task_budget_usd"] = float(self.config.get("limits.task_budget_usd") or 0)
         out["daily_budget_usd"] = float(self.config.get("limits.daily_budget_usd") or 0)
+        out["daily"] = self.daily_status()
+        out["limits"] = {f"{scope}_max_{dim}": self._limit(f"{scope}_max_{dim}")
+                         for scope in ("session", "task", "daily") for dim in ("minutes", "turns", "tokens")}
+        out["limits"]["daily_max_tasks"] = self._limit("daily_max_tasks")
         return out
 
     def ledger_commits(self, limit: int = 300) -> list[dict[str, Any]]:
