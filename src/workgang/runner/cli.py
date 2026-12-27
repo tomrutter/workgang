@@ -24,6 +24,7 @@ The same environment as under restricted is passed into the container by name.
 from __future__ import annotations
 
 import asyncio
+import sys
 import os
 import re
 import shutil
@@ -448,6 +449,11 @@ def _sandbox_launch(security: Any, argv: list[str], cwd: Path, env: dict[str, st
     if not st.available or st.runtime is None:
         raise ValueError(st.reason)
     worktree, git_dir = git_dirs(git, cwd)
+    if sys.platform == "darwin":       # the containers run in a VM, which shares only some folders (T79)
+        for folder in {worktree.parent, *([git_dir] if git_dir else [])}:
+            problem = sandbox.check_share(st.runtime, settings.image, folder).problem
+            if problem:
+                raise ValueError(f"{sandbox.UNAVAILABLE}: {problem}")
     return sandbox.build(st.runtime, settings, argv, worktree=worktree, cwd=cwd, env=env, common_dir=git_dir,
                          task_id=task_id, interactive=interactive)
 

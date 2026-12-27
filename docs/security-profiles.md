@@ -148,9 +148,9 @@ program it starts**:
 
 ### Setting it up
 
-1. Install Docker (Docker Desktop on macOS) or rootless Podman, and check that `docker info` (or `podman info`)
-   works without `sudo`. On macOS, the worktree folder (`git.worktree_root`) must be under a folder that Docker
-   Desktop shares (`/Users` by default).
+1. Install Docker or rootless Podman (on macOS, one of the runtimes under [On macOS](#on-macos)), and check that
+   `docker info` (or `podman info`) works without `sudo`. On macOS, the worktree folder (`git.worktree_root`) and
+   the repository must be in folders the runtime's VM shares.
 2. Build an image with your agent CLI and `git` installed, for example:
 
     ```dockerfile
@@ -182,9 +182,49 @@ program it starts**:
 
     An agent that needs the network to reach its model provider needs `security.network = true`.
 
-4. Run `workgang doctor`. It checks the platform, that the runtime is reachable, that the image is set and pulled
-   (a container without a network can't pull it), that the mounts exist, and which configured agents can't run in
-   the sandbox.
+4. Run `workgang doctor`. It checks the platform, that the runtime is reachable (and, on macOS, which VM it runs
+   in), that the image is set and pulled (a container without a network can't pull it), that the mounts exist, and
+   which configured agents can't run in the sandbox. With the image pulled, it also starts a throwaway container
+   to check that the worktree folder and the repository's git directory are shared with the container and writable,
+   that files written there come back owned by you, and that `--network none` leaves the container with only a
+   loopback interface.
+
+### On macOS
+
+A Mac can't run Linux containers directly: every runtime starts a small Linux VM and runs the containers in it.
+The container settings above are applied by the runtime inside that VM, so `--network none`, the dropped
+capabilities and `no-new-privileges` hold there as they do on Linux; your Mac's firewall plays no part. These
+runtimes work:
+
+| Runtime | Shared with the VM by default | To share another folder |
+|---|---|---|
+| Docker Desktop | `/Users`, `/Volumes`, `/private`, `/tmp`, `/var/folders` | Settings > Resources > File sharing, then Apply & restart |
+| OrbStack | Your home folder, `/Volumes` and most of the filesystem | Usually nothing to do |
+| colima | Your home folder and `/tmp/colima` (older versions mount the home folder read-only) | `colima start --edit`, add the folder under `mounts:` with `writable: true` |
+| Podman machine | Your home folder (`containers.conf` sets the default; recent versions add `/private` and `/Volumes`) | `podman machine init -v /path:/path` (recreate the machine) |
+| Rancher Desktop (moby) | Your home folder and `/Volumes` | Its lima `override.yaml` |
+
+Things that differ from Linux:
+
+- **Shared folders.** A folder the VM doesn't share either fails to mount ("mounts denied", Docker Desktop) or
+  shows up empty inside the container (colima, Podman). Workgang checks the worktree folder and the git directory
+  with a throwaway container before the first sandboxed session of each run, and refuses to start the session
+  with "sandboxed profile unavailable" and the fix for your runtime, instead of letting the agent work in an empty
+  folder. `workgang doctor` runs the same check.
+- **File ownership.** Files written in the container come back owned by you with each runtime above, because
+  their file sharing maps the VM's user to yours. The doctor check confirms it.
+- **The network when it is on.** The container can reach your Mac through `host.docker.internal` (Docker
+  Desktop, OrbStack) or the VM's gateway (colima, Podman), so services that listen on your Mac, including
+  `workgang serve`, are reachable. Requests that change something still need the control key, which sessions
+  never get. Set `security.network = false` to cut the container off.
+- **Speed.** File access through the VM's file sharing is slower than a local disk, and each gate command starts
+  a container. On Linux, starting one adds about 0.4 s to each gate command (measured with the demo project's
+  gate); on a Mac, expect more, and more again with many small files (`node_modules`, big git histories). The
+  figure for a Mac is recorded below once measured.
+
+| Measured | Linux, Docker 29 | macOS |
+|---|---|---|
+| One gate command, `python -m compileall` on the demo project | 0.45 s in a container, 0.05 s on the host | Not yet measured (T81) |
 
 Inside the container, the CLI runs its profile's `sandboxed_command` (or `sandboxed_resume_command` to resume) if
 set, otherwise its normal `command`. The container, not the CLI's own flags, does the confining. The `restricted_command`

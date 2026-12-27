@@ -60,6 +60,11 @@ class Runtime:
     path: str               # the executable
     rootless: bool = False  # rootless Docker or Podman: the container's root is the host user
     version: str = ""
+    vm: str = ""            # the Linux VM the containers run in on macOS ("Docker Desktop", "colima"...), or ""
+
+    def describe(self) -> str:
+        return (f"{self.name} {self.version}".strip() + (" (rootless)" if self.rootless else "")
+                + (f" in the {self.vm} VM" if self.vm else ""))
 
 
 @dataclass(frozen=True)
@@ -142,6 +147,7 @@ _lock = threading.Lock()
 def clear_cache() -> None:
     with _lock:
         _cache.clear()
+        _shared_ok.clear()
 
 
 def _platform() -> str:
@@ -168,11 +174,119 @@ def _probe(name: str, exe: str, run: Callable[..., Any]) -> tuple[Runtime | None
         if info.get("ServerErrors"):
             return None, f"the Docker daemon isn't reachable: {info['ServerErrors'][0]}"
         sec = " ".join(str(x) for x in info.get("SecurityOptions") or [])
-        return Runtime(name, exe, "rootless" in sec, str(info.get("ServerVersion") or "")), ""
+        return Runtime(name, exe, "rootless" in sec, str(info.get("ServerVersion") or ""), vm_of(name, info)), ""
     host = info.get("host") or {}
     rootless = bool(((host.get("security") or {}).get("rootless")))
     version = str((info.get("version") or {}).get("Version") or "")
-    return Runtime(name, exe, rootless, version), ""
+    return Runtime(name, exe, rootless, version, vm_of(name, info)), ""
+
+
+# The VMs that run Linux containers on a Mac, how `docker info` / `podman info` shows each, and how to share a
+# folder with it (T79). Bind mounts of a folder the VM doesn't share fail ("mounts denied") or show an empty folder.
+VMS = {
+    "Docker Desktop": "Docker Desktop > Settings > Resources > File sharing: add the folder (or a parent), then "
+                      "Apply & restart",
+    "OrbStack": "OrbStack shares your whole home folder and /Volumes; move the folder there",
+    "colima": "add the folder to `mounts:` in ~/.colima/default/colima.yaml (`colima start --edit`), with "
+              "`writable: true`, and restart colima. By default only your home folder is shared (read-only on "
+              "older versions)",
+    "Rancher Desktop": "Rancher Desktop shares your home folder and /Volumes; add others in "
+                       "~/Library/Application Support/rancher-desktop/lima/_config/override.yaml",
+    "Podman machine": "recreate the machine with the folder shared: `podman machine init -v <folder>:<folder>` "
+                      "(by default only your home folder is shared, plus /private and /Volumes in recent versions)",
+}
+
+
+def vm_of(name: str, info: Mapping[str, Any]) -> str:
+    """Which macOS VM a runtime's daemon runs in, from its ``info`` output; "" on Linux or when unknown."""
+    if _platform() != "darwin":
+        return ""
+    if name == "podman":
+        return "Podman machine" if (info.get("host") or {}).get("serviceIsRemote") else ""
+    os_name = str(info.get("OperatingSystem") or "").lower()
+    host = str(info.get("Name") or "").lower()
+    if "docker desktop" in os_name or host == "docker-desktop":
+        return "Docker Desktop"
+    if "orbstack" in os_name or host == "orbstack":
+        return "OrbStack"
+    if "rancher" in host:
+        return "Rancher Desktop"
+    if host.startswith("colima") or "colima" in os.environ.get("DOCKER_HOST", ""):
+        return "colima"
+    return "a Linux VM"
+
+
+@dataclass(frozen=True)
+class ShareCheck:
+    """What a probe container saw of a host folder: ``problem`` is "" when the folder is shared, writable and comes
+    back owned by you, and ``isolated`` says whether ``--network none`` left the container without a network."""
+    problem: str = ""
+    isolated: bool | None = None
+    seconds: float = 0.0
+
+
+_shared_ok: set[tuple[str, str]] = set()
+
+
+def check_share(rt: Runtime, image: str, folder: Path, *, run: Callable[..., Any] = subprocess.run,
+                ids: tuple[int, int] | None = None, use_cache: bool = True) -> ShareCheck:
+    """Start a throwaway container with ``folder`` mounted the way a session's worktree is, and check that it sees
+    a file written on the host, that a file it writes comes back owned by you, and that ``--network none`` leaves
+    it with only a loopback interface. On a Mac the container runs in a VM, which shares only some folders (T79).
+    Successes are remembered for the process."""
+    folder = Path(folder)
+    key = (rt.path, str(folder))
+    if use_cache and key in _shared_ok:
+        return ShareCheck()
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        return ShareCheck(f"can't create {folder}: {e}")
+    tag = uuid.uuid4().hex[:12]
+    marker, back = folder / f".workgang-share-{tag}", folder / f".workgang-share-{tag}.back"
+    try:
+        marker.write_text(tag, encoding="utf-8")
+    except OSError as e:
+        return ShareCheck(f"can't write in {folder}: {e}")
+    script = (f'cat "{marker}"; echo; touch "{back}" && echo wrote=yes || echo wrote=no; '
+              'echo ifaces=$(ls /sys/class/net 2>/dev/null)')
+    argv = [rt.path, "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            *user_args(rt, ids), "--mount", Mount(str(folder), str(folder)).arg(), "--entrypoint", "sh", image,
+            "-c", script]
+    started = time.monotonic()
+    try:
+        p = run(argv, capture_output=True, text=True, timeout=120, check=False)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return ShareCheck(f"the probe container didn't run: {e}")
+    finally:
+        seconds = time.monotonic() - started
+        marker.unlink(missing_ok=True)
+    out = p.stdout or ""
+    owner = None
+    try:
+        if back.exists():
+            owner = back.stat().st_uid
+    finally:
+        back.unlink(missing_ok=True)
+    ifaces = next((ln.split("=", 1)[1].split() for ln in out.splitlines() if ln.startswith("ifaces=")), None)
+    isolated = None if ifaces is None else set(ifaces) <= {"lo"}
+    how = VMS.get(rt.vm, "")
+    if p.returncode != 0 and tag not in out:
+        err = (p.stderr or out).strip().splitlines()
+        return ShareCheck(f"{folder} can't be mounted into a container ({err[-1] if err else f'exit {p.returncode}'})"
+                          + (f". {rt.vm}: {how}" if how else ""), isolated, seconds)
+    if tag not in out:
+        return ShareCheck(f"{folder} looks empty inside the container: {rt.vm or 'the runtime'} doesn't share it"
+                          + (f". {how}" if how else ""), isolated, seconds)
+    if "wrote=yes" not in out:
+        return ShareCheck(f"{folder} is read-only inside the container" + (f". {how}" if how else ""), isolated,
+                          seconds)
+    want = (ids or _ids() or (None,))[0]
+    if want is not None and owner is not None and owner != want:
+        return ShareCheck(f"files the container writes in {folder} come back owned by uid {owner}, not you "
+                          f"({want})", isolated, seconds)
+    _shared_ok.add(key)
+    return ShareCheck("", isolated, seconds)
 
 
 def detect(preference: str = "auto", *, which: Callable[[str], str | None] = shutil.which,
