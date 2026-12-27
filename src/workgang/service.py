@@ -1121,7 +1121,8 @@ def server_url(repo: Path, host: str = "", port: int = 0) -> tuple[str, str]:
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
     port = int(port or cfg.get("server.port", 8765) or 8765)
-    return f"http://{host}:{port}", str(os.environ.get("WORKGANG_TOKEN") or cfg.get("server.token", "") or "")
+    from .webauth import client_token
+    return f"http://{host}:{port}", client_token()     # never server.token from the committed config (H5)
 
 
 def connect(repo: Path, engine: Any | Callable[[], Any], *, wait: bool = True) -> HttpClient | LocalClient:
@@ -1148,6 +1149,6 @@ def call_with_fallback(client: HttpClient | LocalClient, name: str, args: dict[s
                 and not op(name).read_only):
             raise
     if warn:
-        warn("workgang serve needs its control key for changes (set WORKGANG_CONTROL_KEY to the key in the URL it "
-             "printed); acting on the project directly instead")
+        warn("workgang serve needs its control key for changes (set WORKGANG_CONTROL_KEY to the key it printed); "
+             "acting on the project directly instead")
     return LocalClient(engine).call(name, args)

@@ -68,9 +68,11 @@ To try it without a project, `workgang demo --lan` serves a throwaway demo repos
 
 ### Scripts and the token
 
-Off localhost, `workgang serve` still generates an access token. Scripts and the CLI send it in an
-`X-Workgang-Token` header. A page opened with `?token=` in its URL trades it for a cookie and removes it from
-the address bar; `?token=` in page URLs will stop working in a later release.
+Off localhost, `workgang serve` still generates an access token and prints it. Scripts and the CLI send it in
+an `X-Workgang-Token` header; `?token=` on API requests is refused. To keep a token across restarts, use the
+`WORKGANG_TOKEN` environment variable or a token file outside the repository, never `config.toml` or
+`--token` (see [The server token](configuration.md#the-web-server)). The browser on your computer signs in
+with the single-use link `workgang serve` prints, not the token.
 
 ## Tailscale today
 

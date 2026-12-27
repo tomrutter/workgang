@@ -1,22 +1,38 @@
-// Thin fetch wrapper. A token in the page URL (?token=) is traded for a session cookie and dropped from the
-// address bar (T107); until then it is kept in memory only, never in storage.
+// Thin fetch wrapper. The link `workgang serve` prints and opens carries a single-use launch code (?launch=),
+// which the page trades for a session cookie and this run's control key, then drops from the address bar. The
+// key stays in memory only, never in storage: a browser's cookie and storage are files that sessions can read,
+// so the cookie alone only reads (security finding H5). An older ?token= link is still traded the same way.
 
 const params = new URLSearchParams(window.location.search);
 const urlToken = params.get("token") || "";
+const launchCode = params.get("launch") || "";
+let key = urlToken;
 try { sessionStorage.removeItem("workgang_token"); } catch { /* storage unavailable */ }
 
+/** The control key (or server token) changes need, held in memory; "" after a reload. */
 export function token(): string {
-  return urlToken;
+  return key;
 }
 
-/** Resolves once a ?token= in the URL has been exchanged for a cookie (or there was none). */
-export const tokenExchanged: Promise<void> = urlToken
-  ? fetch("/api/session", { method: "POST", headers: { "content-type": "application/json", "x-workgang-token": urlToken }, body: "{}" })
-    .then((r) => {
+function dropFromUrl() {
+  params.delete("token");
+  params.delete("launch");
+  const q = params.toString();
+  window.history.replaceState(null, "", `${window.location.pathname}${q ? `?${q}` : ""}${window.location.hash}`);
+}
+
+/** Resolves once a ?launch= or ?token= in the URL has been exchanged for a cookie (or there was none). */
+export const tokenExchanged: Promise<void> = launchCode || urlToken
+  ? fetch("/api/session", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...(urlToken ? { "x-workgang-token": urlToken } : {}) },
+    body: JSON.stringify(urlToken ? {} : { launch: launchCode }),
+  })
+    .then(async (r) => {
+      dropFromUrl();      // a used launch code is worthless; never leave a token in the address bar
       if (!r.ok) return;
-      params.delete("token");
-      const q = params.toString();
-      window.history.replaceState(null, "", `${window.location.pathname}${q ? `?${q}` : ""}${window.location.hash}`);
+      const j = await r.json().catch(() => ({}));
+      if (typeof j.key === "string" && j.key) key = j.key;
     })
     .catch(() => undefined)
   : Promise.resolve();
