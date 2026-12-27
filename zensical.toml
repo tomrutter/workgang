@@ -27,6 +27,7 @@ nav = [
     "concepts.md",
     "configuration.md",
     "write-scopes.md",
+    "security-profiles.md",
     "ledger-and-caps.md",
     "metrics.md",
     "models-and-agents.md",

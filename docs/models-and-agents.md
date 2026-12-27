@@ -106,7 +106,7 @@ the presets with no overrides: a profile with `resume_command` and `session_patt
 | `reviewer`: Can run as the reviewer (`gate.reviewer_agent`) | yes | yes | yes | yes | Refused when the config is loaded |
 | `takeover`: **Take over** resumes its session in a terminal | yes | no | no | no | The terminal opens a plain shell in the worktree |
 | `efforts`: Effort values it accepts | low–max | ignored | ignored | ignored | `ignored`: an effort set on the task is refused; per-kind defaults are dropped |
-| `security_profiles`: Security profiles it can run under | trusted-local, restricted | trusted-local | trusted-local | trusted-local | `restricted` needs a CLI profile's `restricted_command`; `sandboxed` comes with T36 |
+| `security_profiles`: Security profiles it can run under | trusted-local, restricted | trusted-local, sandboxed | trusted-local, sandboxed | trusted-local, sandboxed | `restricted` needs a CLI profile's `restricted_command`; `sandboxed` runs a CLI agent in a container (`security.sandbox.image`), not yet the Claude backend |
 | `session_identity`: When its session id is known | `at_start` | `at_exit` | `none` | `none` | `none`: it can't be resumed or taken over |
 | `model_selection`: Runs the model Workgang picks | yes | yes | yes | yes | Runs the agent's own default model |
 | `worktree`: Runs in a per-task git worktree | yes | yes | yes | yes | Not used by any built-in backend |

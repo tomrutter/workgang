@@ -20,6 +20,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from . import procs
 
@@ -36,6 +37,72 @@ KILLED_EXIT = (137, 143)                            # 128 + SIGKILL / SIGTERM, a
 
 class GitError(RuntimeError):
     pass
+
+
+class WorktreeTampered(GitError):
+    """A task worktree's ``.git`` file no longer names the git directory Workgang created (security finding C1):
+    Workgang refuses to run git there. A session can write that file, and a redirected one would make Workgang's own
+    git calls run the session's hooks and config on the host, and the sandbox mount a folder of the session's
+    choosing."""
+
+    def __init__(self, task_id: str, worktree: Path, detail: str):
+        self.task_id, self.worktree, self.detail = task_id, Path(worktree), detail
+        super().__init__(f"refused to run git in {worktree}: its .git file was changed ({detail})")
+
+
+def _same_path(a: Path, b: Path) -> bool:
+    return os.path.normcase(str(a)) == os.path.normcase(str(b))
+
+
+def _path_file(path: Path, base: Path) -> Path:
+    """The path held by a one-line git link file (``gitdir``, ``commondir``), resolved against ``base``."""
+    text = path.read_text(encoding="utf-8", errors="replace").strip()
+    if not text or "\n" in text:
+        raise ValueError(f"{path.name} in {base} does not hold one path")
+    p = Path(text)
+    return (p if p.is_absolute() else base / p).resolve()
+
+
+def check_linked_worktree(worktree: Path, common: Path | None = None,
+                          gitdir: Path | None = None) -> tuple[Path, Path]:
+    """Check that ``worktree`` is a linked worktree whose ``.git`` file names ``gitdir`` (``<common>/worktrees/<n>``)
+    and that the gitdir's ``commondir`` and ``gitdir`` files still link back to ``common`` and to this worktree.
+    Returns ``(gitdir, common)``; raises ValueError saying what is wrong.
+
+    ``common`` and ``gitdir`` are Workgang's own record. Without them (a backend run outside the engine) the check is
+    structural: the git directories must exist outside the worktree, so a ``.git`` file the session wrote can't point
+    at a folder inside it."""
+    wt = Path(worktree).resolve()
+    dotgit = wt / ".git"
+    if dotgit.is_symlink() or not dotgit.is_file():
+        raise ValueError(f"{dotgit} is not the plain file git created")
+    raw = dotgit.read_text(encoding="utf-8", errors="replace")
+    m = re.fullmatch(r"gitdir: ([^\r\n]+)\r?\n?", raw)
+    if not m:
+        raise ValueError(f"{dotgit} does not hold a single gitdir line")
+    named = Path(m.group(1).strip())
+    named = (named if named.is_absolute() else wt / named).resolve()
+    if gitdir is not None and not _same_path(named, Path(gitdir).resolve()):
+        raise ValueError(f".git names {named}, but Workgang created {Path(gitdir).resolve()}")
+    if named.parent.name != "worktrees":
+        raise ValueError(f".git names {named}, which is not in a repository's worktrees folder")
+    cdir = named.parent.parent
+    if common is not None and not _same_path(cdir, Path(common).resolve()):
+        raise ValueError(f".git names a git directory of {cdir}, not of {Path(common).resolve()}")
+    if common is None and (_same_path(cdir, wt) or wt in cdir.parents):
+        raise ValueError(f".git names {named}, inside the worktree itself")
+    try:
+        back_common = _path_file(named / "commondir", named)
+        back_wt = _path_file(named / "gitdir", named)
+    except OSError as e:
+        raise ValueError(f"{named} is missing its links back to the repository ({e.__class__.__name__})") from None
+    if not _same_path(back_common, cdir):
+        raise ValueError(f"{named / 'commondir'} names {back_common}, not {cdir}")
+    if not _same_path(back_wt, dotgit):
+        raise ValueError(f"{named / 'gitdir'} names {back_wt}, not {dotgit}")
+    if (cdir / "commondir").exists():
+        raise ValueError(f"{cdir} has a commondir file: it redirects the repository itself")
+    return named, cdir
 
 
 @dataclass
@@ -64,11 +131,18 @@ class Git:
         self.main = main_branch
         self.worktree_root = Path(worktree_root) if worktree_root else (
             Path.home() / ".workgang" / "worktrees" / self.repo.name)
+        # C1: the gitdir Workgang created for each worktree under worktree_root (by folder name), and who to tell
+        # when a worktree's .git file no longer names it: on_tampered(name, worktree, detail), before the refusal.
+        self._gitdirs: dict[str, Path] = {}
+        self.on_tampered: Callable[[str, Path, str], None] | None = None
 
     # ---- plumbing -----------------------------------------------------------------------------
     def run(self, *args: str, cwd: Path | None = None, check: bool = True,
             timeout: float | None = 300, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-        full_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true", **(env or {})}
+        # in a task worktree: checked against Workgang's record, then run on that gitdir and folder explicitly, so
+        # whatever the worktree's .git file says afterwards can't redirect the call (C1)
+        pinned = self.worktree_git(cwd) if cwd is not None else None
+        full_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true", **(env or {}), **(pinned or {})}
         p = subprocess.run(["git", *args], cwd=str(cwd or self.repo), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", env=full_env, timeout=timeout)
         if p.returncode != 0 and self._clear_stale_lock(p.stderr):   # once: a killed git's lock in a task worktree
@@ -78,16 +152,104 @@ class Git:
             raise GitError(f"git {' '.join(args)} failed ({p.returncode}): {p.stderr.strip() or p.stdout.strip()}")
         return p
 
-    def _worktrees_admin(self) -> Path | None:
-        """``<git common dir>/worktrees``: where git keeps each linked worktree's index and locks."""
-        if not hasattr(self, "_admin"):
+    def common_dir(self) -> Path | None:
+        """The primary checkout's git common dir (absolute), asked once. Never taken from a task worktree."""
+        if not hasattr(self, "_common"):
             p = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=str(self.repo), capture_output=True,
                                text=True, encoding="utf-8", errors="replace")
-            common = Path(p.stdout.strip()) if p.returncode == 0 else None
+            common = Path(p.stdout.strip()) if p.returncode == 0 and p.stdout.strip() else None
             if common is not None and not common.is_absolute():
                 common = self.repo / common
-            self._admin = (common.resolve() / "worktrees") if common is not None else None
-        return self._admin
+            self._common = common.resolve() if common is not None else None
+        return self._common
+
+    def _worktrees_admin(self) -> Path | None:
+        """``<git common dir>/worktrees``: where git keeps each linked worktree's index and locks."""
+        common = self.common_dir()
+        return common / "worktrees" if common is not None else None
+
+    # ---- the worktree guard (security finding C1) -----------------------------------------------
+    def worktree_name(self, cwd: Path) -> str | None:
+        """The folder under ``worktree_root`` that ``cwd`` is in (a task id, or the integration worktree), or None
+        when ``cwd`` is not in a worktree Workgang manages."""
+        try:
+            root = self.worktree_root.resolve()
+            rel = Path(cwd).resolve().relative_to(root)
+        except (ValueError, OSError):
+            return None
+        return rel.parts[0] if rel.parts else None
+
+    def expected_gitdir(self, name: str) -> Path | None:
+        """The gitdir Workgang created for worktree ``name``: recorded when it was added, else (after a restart) the
+        folder in the primary checkout's ``<common>/worktrees`` that git registered for it, whose ``gitdir`` file
+        links back to it. Both come from the repository's side, never from the worktree's own ``.git`` file."""
+        if name in self._gitdirs:
+            return self._gitdirs[name]
+        admin = self._worktrees_admin()
+        if admin is None or not admin.is_dir():
+            return None
+        want = (self.worktree_root / name).resolve() / ".git"
+        candidates = [admin / name, *sorted(d for d in admin.iterdir() if d.name != name)]
+        for d in candidates:
+            try:
+                if (d / "gitdir").is_file() and _same_path(_path_file(d / "gitdir", d), want):
+                    self._gitdirs[name] = d.resolve()
+                    return self._gitdirs[name]
+            except (OSError, ValueError):
+                continue
+        return None
+
+    def _record_gitdir(self, name: str) -> None:
+        """Record the gitdir of a worktree just added (``create_worktree``, ``integration_checkout``)."""
+        self._gitdirs.pop(name, None)
+        self.expected_gitdir(name)
+
+    def worktree_record(self, cwd: Path) -> dict[str, str] | None:
+        """Workgang's record of the worktree ``cwd`` is in, after the guard: ``worktree``, ``gitdir`` and
+        ``common_dir``. None outside the worktrees Workgang manages; WorktreeTampered when the check fails."""
+        env = self.worktree_git(cwd)
+        if env is None:
+            return None
+        common = self.common_dir()
+        return {"worktree": env["GIT_WORK_TREE"], "gitdir": env["GIT_DIR"], "common_dir": str(common)}
+
+    def worktree_intact(self, name: str) -> bool:
+        """Whether worktree ``name``'s ``.git`` file still names the gitdir Workgang created (no refusal raised)."""
+        expected = self.expected_gitdir(name)
+        if expected is None:
+            return False
+        try:
+            check_linked_worktree(self.worktree_root / name, self.common_dir(), expected)
+        except (ValueError, OSError):
+            return False
+        return True
+
+    def worktree_git(self, cwd: Path | None) -> dict[str, str] | None:
+        """The guard in front of every git call in a worktree Workgang manages (C1). Checks that the worktree's
+        ``.git`` file still names exactly the gitdir Workgang created and that its back-links are intact, and returns
+        ``GIT_DIR``/``GIT_WORK_TREE`` pinned to Workgang's record. Anything else is refused: ``on_tampered`` is told,
+        then WorktreeTampered is raised. None when ``cwd`` is not in such a worktree (the primary checkout)."""
+        name = self.worktree_name(cwd) if cwd is not None else None
+        if name is None:
+            return None
+        wt = (self.worktree_root / name).resolve()
+        dotgit = wt / ".git"
+        if not dotgit.exists() and not dotgit.is_symlink():
+            raise GitError(f"{wt} is not a git worktree (it has no .git file)")
+        expected = self.expected_gitdir(name)
+        try:
+            if expected is None:
+                raise ValueError("git has no record of this worktree in the repository")
+            check_linked_worktree(wt, self.common_dir(), expected)
+        except (ValueError, OSError) as e:
+            detail = str(e)
+            if self.on_tampered is not None:
+                try:
+                    self.on_tampered(name, wt, detail)
+                except Exception:   # noqa: BLE001 - the refusal below must happen whatever the handler does
+                    pass
+            raise WorktreeTampered(name, wt, detail) from None
+        return {"GIT_DIR": str(expected), "GIT_WORK_TREE": str(wt)}
 
     def _clear_stale_lock(self, stderr: str, max_age: float = STALE_LOCK_S) -> bool:
         """Remove the lock named in a "File exists" error when it belongs to a linked worktree's admin folder and is
@@ -109,9 +271,8 @@ class Git:
     def clear_worktree_locks(self, wt: Path) -> list[str]:
         """Remove every lock file in a task worktree's admin folder, after the git that held them was killed."""
         admin = self._worktrees_admin()
-        p = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=str(wt), capture_output=True, text=True,
-                           encoding="utf-8", errors="replace")
-        gitdir = Path(p.stdout.strip()).resolve() if p.returncode == 0 else None
+        pinned = self.worktree_git(wt)     # Workgang's record of the gitdir, never the worktree's say-so (C1)
+        gitdir = Path(pinned["GIT_DIR"]) if pinned else None
         if admin is None or gitdir is None or admin not in gitdir.parents:
             return []
         removed = []
@@ -177,15 +338,19 @@ class Git:
             # add a worktree on a non-empty folder, and nothing in it is reachable from git any more
             shutil.rmtree(path, onerror=_rm_readonly)
         self.run("worktree", "prune", check=False)
+        self._gitdirs.pop(task_id, None)
         br = self.branch(task_id)
         if self.run("rev-parse", "--verify", "--quiet", f"refs/heads/{br}", check=False).returncode == 0:
             self.run("worktree", "add", str(path), br)
         else:
             self.run("worktree", "add", "-b", br, str(path), self.main)
+        self._record_gitdir(task_id)
         return path
 
     def remove_worktree(self, task_id: str, delete_branch: bool = True, attempts: int = 5) -> None:
         path = self.worktree_path(task_id)
+        if (path / ".git").exists() and not self.worktree_intact(task_id):
+            attempts = 0      # git would refuse a redirected worktree (C1): delete the folder, then prune
         for i in range(attempts):
             p = self.run("worktree", "remove", "--force", str(path), check=False)
             if p.returncode == 0 or not path.exists():
@@ -194,6 +359,7 @@ class Git:
         if path.exists():
             shutil.rmtree(path, onerror=_rm_readonly)
         self.run("worktree", "prune", check=False)
+        self._gitdirs.pop(task_id, None)
         if delete_branch:
             self.delete_branch(task_id)
 
@@ -233,7 +399,9 @@ class Git:
                 shutil.rmtree(path, onerror=_rm_readonly)
             self.worktree_root.mkdir(parents=True, exist_ok=True)
             self.run("worktree", "prune", check=False)
+            self._gitdirs.pop(INTEGRATION_DIR, None)
             self.run("worktree", "add", "--detach", str(path), sha)
+            self._record_gitdir(INTEGRATION_DIR)
         for name in ("CHERRY_PICK_HEAD", "sequencer"):
             p = self.run("rev-parse", "--git-path", name, cwd=path, check=False).stdout.strip()
             if p and (Path(p) if Path(p).is_absolute() else path / p).exists():
@@ -348,16 +516,27 @@ class Git:
             return GateResult(False, "rebase", out)
         return GateResult(True, "rebase", p.stdout)
 
-    def run_gate(self, task_id: str, commands: list[str], timeout_s: int) -> GateResult:
+    def run_gate(self, task_id: str, commands: list[str], timeout_s: int, confine: Any = None) -> GateResult:
+        """Run the gate commands in the task's worktree. ``confine`` (``sandbox.commands.Confinement``) runs them
+        under the task's security profile (H1): the restricted environment, or the task's container. Without it
+        they run on the host with Workgang's environment (trusted-local)."""
         wt = self.worktree_path(task_id)
-        log = []
+        if os.path.lexists(wt / ".git"):
+            self.worktree_git(wt)     # C1: no gate command in a worktree whose .git file was redirected
+        label = confine.label() if confine is not None else ""
+        log = [label] if label else []
+        kw: dict[str, Any] = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+                                  encoding="utf-8", errors="replace", timeout=timeout_s)
         for cmd in commands:
             try:
-                p = procs.run(cmd, cwd=str(wt), shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
-                              timeout=timeout_s)
+                if confine is not None:
+                    p = confine.run(cmd, cwd=wt, **kw)
+                else:
+                    p = procs.run(cmd, cwd=str(wt), shell=True, **kw)
             except subprocess.TimeoutExpired:
                 return GateResult(False, "gate", "\n".join(log) + f"\n$ {cmd}\n[timed out after {timeout_s}s]")
+            except OSError as e:      # the sandbox can't run, or the command can't start: nothing ran, so no pass
+                return GateResult(False, "gate", "\n\n".join([*log, f"$ {cmd}\n[could not run the command: {e}]"]))
             log.append(f"$ {cmd}\n{p.stdout}{p.stderr}".rstrip())
             if p.returncode != 0:
                 return GateResult(False, "gate", "\n\n".join(log)[-20_000:])
