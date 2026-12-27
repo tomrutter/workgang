@@ -89,3 +89,7 @@ Tom chose to wait for the 0.3 release: no separate release for the action and no
 ## 2026-12-19 · T103 · Design phone access: sign-in, LAN exposure, HTTPS and push
 
 Tom approved .workgang/reviews/T103.md with every recommendation. (1) Phones sign in with a pairing link and QR code (single use, 10 minutes, plus a typed 8-character code) exchanged for a session cookie; the header token stays for scripts; passkeys wait for T114. (2) Sessions end after 14 days idle or 30 days in all. (3) Desktop-only, enforced by client address and session kind: terminal take-over, settings changes, raising or resetting caps, rollback of main, grants wider than the request. (4) Plain HTTP on the trusted home WiFi at stage 1; HTTPS only through Tailscale at stage 2. (5) `notify.detail` defaults to `none` on ntfy.sh, `full` elsewhere. (6) ntfy for pushes; no Web Push in G4, no Pushover. (7) A home-screen manifest and icons now, no service worker (dropped from T111 unless T110 shows a need). (8) `segno` for QR codes. Stage 1 was built to these answers in PR 33.
+
+## 2026-12-22 · T37 · Independent security review of profiles, grants and the sandbox
+
+Tom approved .workgang/reviews/T37.md and chose to fix the critical and high findings before 0.3. They became plan P21: T115 (C1), T116 (C2), T117 (H1), T118 (H2), T119 (H3), T120 (H4) and T121 (H5), which T62 now depends on. The medium findings (T122-T126) and the low and info findings (T127) are normal tasks.
