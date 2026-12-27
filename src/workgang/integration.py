@@ -658,6 +658,9 @@ class Integrator:
         g = self.git
         if g.current_branch() != g.main:
             return self._policy(op, f"the primary checkout is not on {g.main}")
+        moved = g.refs_moved(op["candidate_sha"])   # H2: refs moved without Workgang while a session ran sandboxed
+        if moved and S(op["state"]) != S.LANDING:
+            return self._policy(op, g.refs_moved_text(moved), "refs_moved")
         st = S(op["state"])
         if st not in (S.ROLLBACK_POINT_CREATED, S.LANDING):
             main = g.head()

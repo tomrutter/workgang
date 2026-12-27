@@ -14,7 +14,7 @@
   friends, remote git commands). The network is on by default (Tom, T33 Q4). Allowed commands can still reach
   the network, and programs they run can still write anywhere you can: only an OS sandbox enforces that.
 * ``sandboxed`` (T36): everything ``restricted`` does, and the agent process runs in an OCI container (Docker or
-  rootless Podman, see ``workgang.sandbox``) with only the worktree, the shared git directory and the paths in
+  rootless Podman, see ``workgang.sandbox``) with only the worktree, the shared git directory (read-only) and the paths in
   ``[security.sandbox]`` mounted, and ``--network none`` when ``security.network = false``. It needs
   ``security.sandbox.image``, a reachable runtime and Linux or macOS: without them a config that asks for it fails
   at start-up ("sandboxed profile unavailable"). Agent CLIs support it; the Claude backend doesn't yet.
@@ -420,8 +420,8 @@ def effective(engine: Any, task: Any, base_env: Mapping[str, str] | None = None)
                      "note": "the container sees the worktree, the shared git directory, the image's own files and "
                              "the security.sandbox paths"}
         write_paths = [worktree, *profile.sandbox_write]
-        write_note = ("the container can write only the worktree, the shared git directory (its config and hooks are "
-                      "read-only), security.sandbox.write_paths and its own discarded filesystem")
+        write_note = ("the container can write only the worktree, the session's own git directory (the repository's "
+                      "is read-only), security.sandbox.write_paths and its own discarded filesystem")
         net_note = ("off: the container has no network (--network none)" if not profile.network else
                     "on: the container uses the runtime's default network (set security.network = false to cut it off)")
     return {

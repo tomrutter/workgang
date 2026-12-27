@@ -30,7 +30,8 @@ from types import SimpleNamespace
 from typing import Any
 
 from .. import procs, profiles, sandbox
-from ..gitops import check_linked_worktree
+from ..gitops import GitError, check_linked_worktree
+from ..sandbox import gitdir
 from ..models import EFFORTS
 from .host import LegacyRunner
 from .protocol import (USER_QUESTION, Capabilities, Host, SessionRef, SessionSpec, StreamSession, Summary,
@@ -280,6 +281,8 @@ class CliBackend(LegacyRunner):
                 stdin=asyncio.subprocess.PIPE if mode == "stdin" else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, **procs.group_kwargs())
         except (FileNotFoundError, PermissionError, OSError) as e:
+            if launch is not None and launch.shadow is not None:
+                await asyncio.to_thread(gitdir.finish, launch.shadow)
             s.fail("backend_error", f"could not start {argv[0]}: {e}")
             return
         s.started(ref or "", model=spec.model, argv=shown)
@@ -306,7 +309,16 @@ class CliBackend(LegacyRunner):
             _kill(proc)
             if launch is not None:       # killing the runtime client leaves the container running
                 sandbox.kill(launch)
+                if launch.shadow is not None:   # H2: keep the commits it made so far
+                    gitdir.finish(launch.shadow)
             raise
+        if launch is not None and launch.shadow is not None:
+            # H2: the container is gone; take its commits from its own git directory, and check the refs it can't
+            # have moved
+            done = await asyncio.to_thread(gitdir.finish, launch.shadow)
+            if done.failure():
+                s.fail("backend_error", done.failure(launch.shadow.git()))
+                return
         if chunk:
             s.progress("output", "\n".join(chunk)[-6000:])
         text = "\n".join(out)
@@ -379,8 +391,19 @@ def _sandbox_launch(security: Any, argv: list[str], cwd: Path, env: dict[str, st
     if not st.available or st.runtime is None:
         raise ValueError(st.reason)
     worktree, git_dir = git_dirs(git, cwd)
-    return sandbox.build(st.runtime, settings, argv, worktree=worktree, cwd=cwd, env=env, common_dir=git_dir,
-                         task_id=task_id, interactive=interactive)
+    shadow = None
+    if gitdir.usable(git):    # H2: a task worktree gets a git directory of its own; the shared one is read-only
+        try:
+            shadow = gitdir.prepare(dict(git or {}), task_id)
+        except (GitError, OSError) as e:
+            raise ValueError(f"refused to start: {e}") from None
+    try:
+        return sandbox.build(st.runtime, settings, argv, worktree=worktree, cwd=cwd, env=env, common_dir=git_dir,
+                             task_id=task_id, interactive=interactive, shadow=shadow)
+    except BaseException:
+        if shadow is not None:
+            gitdir.finish(shadow)
+        raise
 
 
 def _fail_exit(s: StreamSession, code: int, text: str) -> None:

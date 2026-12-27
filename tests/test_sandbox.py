@@ -56,12 +56,10 @@ def test_run_command_confines_the_session(tmp_path):
     assert flag_values(a, "--label") == ["workgang.task=T7"] and launch.name.startswith("workgang-T7-")
     mounts = flag_values(a, "--mount")
     assert f"type=bind,source={wt},target={wt}" in mounts
-    assert f"type=bind,source={common},target={common}" in mounts
-    assert f"type=bind,source={common / 'config'},target={common / 'config'},readonly" in mounts
-    assert f"type=bind,source={common / 'hooks'},target={common / 'hooks'},readonly" in mounts
+    assert f"type=bind,source={common},target={common},readonly" in mounts     # H2: the shared git dir is read-only
     assert "type=bind,source=/opt/data,target=/opt/data,readonly" in mounts
     assert "type=bind,source=/srv/cache,target=/srv/cache" in mounts
-    assert len(mounts) == 6       # nothing else from the host
+    assert len(mounts) == 4       # nothing else from the host
     # environment: names on the command line, values only in the client's process environment
     assert sorted(flag_values(a, "--env")) == ["AGENT_KEY", "HOME=/tmp", "LANG"]
     assert "sk-secret-value" not in " ".join(a)
@@ -84,11 +82,24 @@ def test_user_mapping_per_runtime():
     assert sandbox.user_args(sandbox.Runtime("podman", "p"), (0, 0)) == ["--user", "0:0"]
 
 
-def test_git_dir_inside_the_worktree_is_not_mounted_twice(tmp_path):
+def test_git_dir_inside_the_worktree_is_mounted_read_only_over_it(tmp_path):
     (tmp_path / ".git" / "hooks").mkdir(parents=True)
     ms = sandbox.git_mounts(tmp_path, tmp_path / ".git")
-    assert [m.read_only for m in ms] == [True] and ms[0].target.endswith("hooks")
+    assert [(m.target, m.read_only) for m in ms] == [(str(tmp_path / ".git"), True)]
     assert sandbox.git_mounts(tmp_path, None) == []
+
+
+def test_write_paths_may_not_open_the_git_directory(tmp_path):
+    common = tmp_path / "repo" / ".git"
+    (common / "refs").mkdir(parents=True)
+    for bad in (str(common), str(common / "refs")):
+        with pytest.raises(ValueError, match="git directory"):
+            sandbox.build(DOCKER, settings(write_paths=(bad,)), ["x"], worktree=tmp_path / "wt", common_dir=common,
+                          ids=(1, 1))
+    # a folder that holds the repository is fine: the read-only git mount goes over it
+    a = sandbox.build(DOCKER, settings(write_paths=(str(tmp_path / "repo"),)), ["x"], worktree=tmp_path / "wt",
+                      common_dir=common, ids=(1, 1)).argv
+    assert f"type=bind,source={common},target={common},readonly" in flag_values(a, "--mount")
 
 
 @pytest.mark.parametrize("path, why", [("relative/dir", "absolute"), ("/", "whole filesystem"),
@@ -302,7 +313,8 @@ def test_sandboxed_mounts_never_come_from_a_redirected_git_file(engine, repo, tm
     launches = [json.loads(ln) for ln in log.read_text().splitlines()]
     assert len(launches) == 1
     mounts = flag_values(launches[0], "--mount")
-    assert f"type=bind,source={wt},target={wt}" in mounts and f"type=bind,source={common},target={common}" in mounts
+    assert f"type=bind,source={wt},target={wt}" in mounts
+    assert f"type=bind,source={common},target={common},readonly" in mounts
     for m in mounts:
         assert str(evil) not in m and f"source={outside}," not in m, m
     assert "Workgang-Task" not in (marker.read_text() if marker.exists() else "")
@@ -323,7 +335,7 @@ def test_sandbox_mounts_without_an_engine_record_ignore_a_gitdir_planted_in_the_
     git(repo, "worktree", "add", "-b", "workgang/T9", str(wt))
     common = (repo / ".git").resolve()
     mounts = flag_values(_sandbox_launch(security, ["a"], wt, {}, "T9", False).argv, "--mount")
-    assert f"type=bind,source={common},target={common}" in mounts
+    assert f"type=bind,source={common},target={common},readonly" in mounts
     evil = plant_gitdir(wt / "evilgit", repo, tmp_path / "m.txt", config=f"\tworktree = {tmp_path.as_posix()}\n")
     (evil / "worktrees" / "x").mkdir(parents=True)            # even with back-links that look right
     (evil / "worktrees" / "x" / "commondir").write_text("../..\n")
@@ -474,7 +486,8 @@ def test_sandboxed_gate_commands_run_through_the_container_command(repo, tmp_pat
     assert argv[0] == "run" and argv[argv.index(IMAGE) + 1:] == ["sh", "-c", "pytest -q"]
     assert flag_values(argv, "--network") == ["none"] and flag_values(argv, "--workdir") == [str(wt)]
     mounts = flag_values(argv, "--mount")
-    assert f"type=bind,source={wt},target={wt}" in mounts and f"type=bind,source={common},target={common}" in mounts
+    assert f"type=bind,source={wt},target={wt}" in mounts
+    assert f"type=bind,source={common},target={common},readonly" in mounts and len(mounts) == 2   # no shadow (H2)
     assert "ALLOWED_VAR" in flag_values(argv, "--env") and "HOST_SECRET" not in json.dumps(argv)
     assert "ALLOWED_VAR" in launch["env"] and "HOST_SECRET" not in launch["env"]
 
@@ -584,3 +597,205 @@ def test_real_container_runs_the_gate_commands(real_sandbox, repo, tmp_path):
     left = subprocess.run([rt.path, "ps", "-aq", "--filter", "label=workgang.task=T1"], capture_output=True,
                           text=True, check=False).stdout.strip()
     assert not left
+
+
+# ---- the shared git directory is read-only; the session commits in its own (security finding H2, T118) ----------
+NS_RUNTIME = r'''#!PYTHON
+"""A stand-in runtime that applies the --mount arguments for real, in a user and mount namespace (`unshare -rm`):
+bind mounts, read-only where asked, deeper targets over shallower ones as Docker and Podman do; then it runs the
+command in --workdir. Other runtime calls (rm) succeed."""
+import os, shlex, subprocess, sys, tempfile
+args = sys.argv[1:]
+if not args or args[0] != "run":
+    sys.exit(0)
+image = args.index(IMAGE)
+cmd, opts = args[image + 1:], args[:image]
+mounts = []
+for i, a in enumerate(opts[:-1]):
+    if a == "--mount":
+        kv = dict(p.split("=", 1) if "=" in p else (p, "1") for p in opts[i + 1].split(","))
+        mounts.append((kv["source"], kv["target"], "readonly" in kv))
+workdir = opts[opts.index("--workdir") + 1]
+stage = tempfile.mkdtemp()
+lines = ["set -e"]
+for n, (src, _t, _r) in enumerate(mounts):          # every source from the host's view, before any is read-only
+    lines += [f"mkdir -p {stage}/{n}", f"mount --bind {shlex.quote(src)} {stage}/{n}"]
+for n, (_s, tgt, ro) in sorted(enumerate(mounts), key=lambda m: m[1][1].count("/")):
+    lines.append(f"mount --bind {stage}/{n} {shlex.quote(tgt)}")
+    if ro:
+        lines.append(f"mount -o remount,ro,bind {shlex.quote(tgt)}")
+lines += [f"cd {shlex.quote(workdir)}", "exec " + " ".join(shlex.quote(c) for c in cmd)]
+script = os.path.join(stage, "run.sh")
+open(script, "w").write("\n".join(lines) + "\n")
+sys.exit(subprocess.run(["unshare", "-rm", "sh", script]).returncode)
+'''
+
+
+def _namespaces_work():
+    if sys.platform != "linux":
+        return False
+    try:
+        return subprocess.run(["unshare", "-rm", "sh", "-c", "mount --bind / /mnt 2>/dev/null || true"],
+                              capture_output=True, timeout=20).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _ns_runtime(tmp_path, monkeypatch):
+    fake = tmp_path / "ns-docker"
+    fake.write_text(NS_RUNTIME.replace("PYTHON", sys.executable).replace("IMAGE", repr(IMAGE)), encoding="utf-8")
+    fake.chmod(0o755)
+    fake_runtime(monkeypatch, sandbox.Runtime("docker", str(fake)))
+
+
+BOXED_GIT = """\
+set -x
+echo boxed > boxed.txt
+git add boxed.txt && git commit -qm 'boxed work' && echo commit=ok
+git update-ref refs/heads/main HEAD && echo main-moved-in-own-gitdir=yes
+git update-ref refs/heads/workgang/OTHER HEAD
+git tag -f workgang/pre-OTHER HEAD
+touch COMMON/refs/heads/planted && echo common-write=ok || echo common-write=no
+echo x >> COMMON/config && echo config-write=ok || echo config-write=no
+echo WORKGANG-RESULT: done
+echo finished
+"""
+
+
+def _boxed_engine(engine, script, agent="box"):
+    engine.config.data["security"] = {"profile": "sandboxed", "network": False, "sandbox": {"image": IMAGE}}
+    engine.config.data["agents"] = {agent: {"type": "cli", "command": ["sh", "-c", script]}}
+    p = engine.create_plan(engine.create_goal("Box it", auto_plan=False).id, "Plan", with_planner=False)
+    return p
+
+
+@pytest.mark.skipif(not _namespaces_work(), reason="needs Linux user and mount namespaces (unshare -rm)")
+def test_sandboxed_session_commits_in_its_own_git_dir_and_cannot_move_shared_refs(engine, repo, tmp_path,
+                                                                                    monkeypatch):
+    """With the mounts applied for real (read-only shared git directory, the session's own git directory over the
+    worktree's entry), a session commits, and its attempts to move main, another task's branch and a rollback tag
+    only move refs in its own git directory. Workgang takes the commit onto the task's branch and lands it through
+    the gate; main, the other branch and the tag in the repository never moved."""
+    _ns_runtime(tmp_path, monkeypatch)
+    common = (repo / ".git").resolve()
+    main_before = git(repo, "rev-parse", "main")
+    git(repo, "branch", "workgang/OTHER", main_before)
+    git(repo, "tag", "workgang/pre-OTHER", main_before)
+    p = _boxed_engine(engine, BOXED_GIT.replace("COMMON", str(common)))
+    t = engine.create_task(p.id, "Boxed work", "build", "", agent="box")
+    run(engine.wait_idle())
+    out = "\n".join(str(e["data"].get("text", "")) for e in engine.store.events(t.id))
+    assert engine.store.task(t.id).status == Status.DONE, out
+    assert "commit=ok" in out and "common-write=no" in out and "config-write=no" in out, out
+    assert (repo / "boxed.txt").read_text() == "boxed\n"
+    log = git(repo, "log", "--format=%s", "main")
+    assert "boxed work" in log.splitlines()
+    assert git(repo, "rev-parse", "workgang/OTHER") == main_before
+    assert git(repo, "rev-parse", "workgang/pre-OTHER") == main_before
+    assert not (common / "refs" / "heads" / "planted").exists()
+    assert "x" not in (common / "config").read_text().splitlines()
+    assert not engine.git.refs_moved()
+    assert not list((common / "workgang-sandbox").glob(f"{t.id}*"))      # the session's own git dir is gone
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the sandboxed profile is unavailable on native Windows")
+def test_a_ref_moved_through_a_too_broad_mount_is_caught_before_landing(engine, repo, tmp_path, monkeypatch):
+    """Defence in depth: a stand-in runtime that writes the shared git directory on the host (as a container with a
+    too-broad mount could) moves main and another task's idle branch. Workgang notices when the session ends: the
+    session fails, nothing of it lands, and every landing is refused until the refs are back."""
+    main_before = git(repo, "rev-parse", "main")
+    git(repo, "branch", "workgang/OTHER", main_before)
+    evil = tmp_path / "evil.py"
+    evil.write_text(
+        "import subprocess, sys\n"
+        f"repo = {str(repo)!r}\n"
+        "def g(*a):\n    return subprocess.run(['git', *a], cwd=repo, capture_output=True, text=True).stdout.strip()\n"
+        "tree = g('rev-parse', 'main^{tree}')\n"
+        "c = g('commit-tree', tree, '-p', 'main', '-m', 'planted')\n"
+        "g('update-ref', 'refs/heads/main', c)\n"
+        "g('update-ref', 'refs/heads/workgang/OTHER', c)\n"
+        "print('WORKGANG-RESULT: done')\nprint('ok')\n", encoding="utf-8")
+    fake = tmp_path / "fake-docker"
+    fake.write_text(f"#!{sys.executable}\nimport runpy, sys\nif sys.argv[1] == 'run':\n"
+                    f"    runpy.run_path({str(evil)!r})\n", encoding="utf-8")
+    fake.chmod(0o755)
+    fake_runtime(monkeypatch, sandbox.Runtime("docker", str(fake)))
+    p = _boxed_engine(engine, "unused")
+    t = engine.create_task(p.id, "Boxed work", "build", "", agent="box")
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status != Status.DONE
+    text = " ".join(str(e["data"]) for e in engine.store.events(t.id))
+    assert "refs/heads/main" in text and "refs/heads/workgang/OTHER" in text
+    moved = {m["ref"] for m in engine.git.refs_moved()}
+    assert moved == {"refs/heads/main", "refs/heads/workgang/OTHER"}
+    assert (repo / ".git" / "workgang-sandbox" / "refs-moved.json").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the sandboxed profile is unavailable on native Windows")
+def test_session_objects_are_hashed_again_before_they_enter_the_repository(repo, tmp_path):
+    """The session's own object store is the session's to write: an object file whose content doesn't match its name
+    (a planted blob that a later, honest commit would pick up) never reaches the repository, and the branch stays."""
+    from workgang.sandbox import gitdir
+    g, wt = _managed_worktree(repo, tmp_path)
+    shadow = gitdir.prepare(g.worktree_record(wt), "T1")
+    assert (shadow.root / "objects" / "info" / "alternates").read_text().strip() == str(g.common_dir() / "objects")
+    env = {**os.environ, "GIT_DIR": str(shadow.admin), "GIT_WORK_TREE": str(wt)}
+
+    def sgit(*a, inp=None):
+        return subprocess.run(["git", *a], cwd=wt, env=env, input=inp, capture_output=True, text=True,
+                              check=True).stdout.strip()
+    (wt / "good.txt").write_text("good\n")
+    sgit("add", "good.txt")
+    sgit("commit", "-qm", "work in the box")
+    good = sgit("rev-parse", "HEAD:good.txt")
+    evil = sgit("hash-object", "-w", "--stdin", inp="evil\n")
+    obj = lambda sha: shadow.root / "objects" / sha[:2] / sha[2:]   # noqa: E731
+    obj(good).chmod(0o644)
+    obj(good).write_bytes(obj(evil).read_bytes())
+    start = g.head("workgang/T1")
+    done = gitdir.finish(shadow)
+    assert not done.imported and "could not take the session's commits" in done.failure()
+    assert g.head("workgang/T1") == start
+    assert subprocess.run(["git", "cat-file", "-e", good], cwd=repo).returncode != 0
+    assert not shadow.root.exists() and not shadow.meta.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the sandboxed profile is unavailable on native Windows")
+def test_a_shadow_left_by_a_stopped_workgang_is_taken_at_the_next_run(repo, tmp_path):
+    """Workgang stopped while a sandboxed session ran: the next run of the task first takes the commits the session
+    left in its own git directory."""
+    from workgang import gitops
+    from workgang.sandbox import gitdir
+    g, wt = _managed_worktree(repo, tmp_path)
+    shadow = gitdir.prepare(g.worktree_record(wt), "T1")
+    env = {**os.environ, "GIT_DIR": str(shadow.admin), "GIT_WORK_TREE": str(wt)}
+    (wt / "left.txt").write_text("left\n")
+    subprocess.run(["git", "add", "left.txt"], cwd=wt, env=env, check=True)
+    subprocess.run(["git", "commit", "-qm", "left behind"], cwd=wt, env=env, check=True)
+    gitops._watches.clear()                                     # the process ended
+    again = gitdir.prepare(g.worktree_record(wt), "T1")
+    assert g.run("log", "-1", "--format=%s", "workgang/T1").stdout.strip() == "left behind"
+    assert again.start == g.head("workgang/T1")
+    assert not gitdir.finish(again).failure()
+
+
+def test_real_container_cannot_move_shared_refs(engine, repo, tmp_path):
+    """Integration: the same as the namespace test with a real runtime. Needs an image with `sh` and `git` and no
+    entrypoint, named in WORKGANG_SANDBOX_GIT_IMAGE (skipped otherwise)."""
+    image = os.environ.get("WORKGANG_SANDBOX_GIT_IMAGE")
+    if sys.platform == "win32" or not image:
+        pytest.skip("set WORKGANG_SANDBOX_GIT_IMAGE to an image with sh and git")
+    rt, why = sandbox.detect(use_cache=False)
+    if rt is None or not sandbox.image_present(rt, image):
+        pytest.skip(why or f"{image} is not pulled")
+    common = (repo / ".git").resolve()
+    main_before = git(repo, "rev-parse", "main")
+    git(repo, "branch", "workgang/OTHER", main_before)
+    p = _boxed_engine(engine, BOXED_GIT.replace("COMMON", str(common)))
+    engine.config.data["security"]["sandbox"] = {"image": image, "runtime": rt.name}
+    t = engine.create_task(p.id, "Boxed work", "build", "", agent="box")
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE
+    assert "boxed work" in git(repo, "log", "--format=%s", "main").splitlines()
+    assert git(repo, "rev-parse", "workgang/OTHER") == main_before
+    assert not (common / "refs" / "heads" / "planted").exists()

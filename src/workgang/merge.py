@@ -435,6 +435,9 @@ class MergeOps:
                 expected_old, rebased = op["expected_old"], op["rebased_sha"]
                 files = g.files_between(expected_old, rebased)
             else:
+                moved_refs = g.refs_moved()   # H2: never rebase onto a main that moved behind Workgang's back
+                if moved_refs:
+                    return Outcome(S.FAILED_POLICY, "refs_moved", g.refs_moved_text(moved_refs), files)
                 expected_old = g.head()
                 op = self.step(op, S.REBASING, guard=True, onto_sha=expected_old,
                                branch_sha=g.worktree_head(task_id),
@@ -510,6 +513,9 @@ class MergeOps:
                         return Outcome(S.AWAITING_CHECKS, "acceptance", "", files, pending=pending)
             integrate = c.get("integration") and not g.is_docs_only(files) and not (
                 resume == "land" and op["state"] in (str(S.ROLLBACK_POINT_CREATED), str(S.LANDING)))
+            moved_refs = g.refs_moved(validated)   # H2: refs moved without Workgang while a sandboxed session ran
+            if moved_refs:
+                return Outcome(S.FAILED_POLICY, "refs_moved", g.refs_moved_text(moved_refs), files)
             if validated != rebased:
                 res: GateResult = GateResult(False, "branch_moved",
                                              f"the branch moved from {rebased} to {validated} during the gate")
@@ -809,6 +815,9 @@ class MergeOps:
         if self.store.open_merge_op(task_id) is not None:
             raise ValueError(f"{task_id} has a merge operation in progress; wait for it to finish")
         tag = f"{TAG_PREFIX}{task_id}"
+        moved = [m for m in g.refs_moved() if m["ref"] in (f"refs/heads/{g.main}", f"refs/tags/{tag}", "?")]
+        if moved:   # H2: the rollback point or main moved without Workgang while a sandboxed session ran
+            raise ValueError(f"rollback of {task_id} refused: {g.refs_moved_text(moved)}")
         base, old = self._tag_sha(task_id), g.head()
         if not g.is_ancestor(base, old):
             raise ValueError(f"{g.main} no longer contains the rollback point {tag} ({base[:12]}); nothing to roll back")
