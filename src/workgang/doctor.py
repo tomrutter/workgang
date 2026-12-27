@@ -281,6 +281,7 @@ def run_checks(repo: Path, config: Config | None = None) -> list[Check]:
                   "" if exe else "Install that CLI and sign it in, or fix the profile's `command`."))
 
     out.extend(backend_checks(cfg))
+    out.extend(sandbox_checks(cfg))
     if _os() == "darwin":
         out.extend(macos_checks(cfg))
 
@@ -338,6 +339,53 @@ def run_checks(repo: Path, config: Config | None = None) -> list[Check]:
         node = _version(["node", "--version"])
         add(Check("Web UI", "warn", "not built" + ("" if node else "; Node.js not found"),
                   "Run `python scripts/build_frontend.py` (needs Node.js 20.19+), or install the wheel from CI."))
+    return out
+
+
+# ---- the sandboxed profile (T36) -----------------------------------------------------------------------------
+def sandbox_checks(cfg: Any, *, platform: str | None = None, which: Any = shutil.which, run: Any = None) -> list[Check]:
+    """Prerequisites of the sandboxed profile, when the config asks for it anywhere: a supported OS, a reachable
+    Docker or Podman, ``security.sandbox.image`` (pulled), and agents that can run in it."""
+    from . import sandbox
+    sec = cfg.get("security") or {}
+    if not sandbox.wanted(sec):
+        return []
+    platform = platform or _os()
+    run = run or subprocess.run
+    out: list[Check] = []
+    if platform == "win32":
+        return [Check("Sandbox", "fail", sandbox.WINDOWS_REASON,
+                      "Use security.profile = \"restricted\" on Windows, or run Workgang on Linux or macOS.")]
+    settings = sandbox.settings_from_config(cfg)
+    rt, why = sandbox.detect(settings.runtime, which=which, run=run, use_cache=False)
+    if rt is None:
+        out.append(Check("Sandbox runtime", "fail", why,
+                         "Install Docker (Docker Desktop on macOS) or rootless Podman, start it, and check that "
+                         "`docker info` (or `podman info`) works without sudo."))
+    else:
+        out.append(Check("Sandbox runtime", "ok", f"{rt.name} {rt.version}".strip()
+                         + (" (rootless)" if rt.rootless else "") + f" at {rt.path}"))
+    if not settings.image:
+        out.append(Check("Sandbox image", "fail", "security.sandbox.image isn't set",
+                         "Build an image with your agent CLI and git installed, and set [security.sandbox] image."))
+    elif rt is not None:
+        present = sandbox.image_present(rt, settings.image, run=run)
+        out.append(Check("Sandbox image", "ok" if present else "warn",
+                         settings.image + ("" if present else " is not pulled"),
+                         "" if present else f"`{rt.name} pull {settings.image}` (sessions can't pull it without "
+                                            "a network)."))
+    for key, ro in (("read_paths", True), ("write_paths", False)):
+        for path in getattr(settings, key):
+            if not Path(path).expanduser().exists():
+                out.append(Check("Sandbox mount", "warn", f"security.sandbox.{key}: {path} doesn't exist",
+                                 "Create it or remove it from the list; the container won't start without it."))
+    for b in configured_backends(cfg):
+        caps = b["capabilities"]
+        if caps is not None and "sandboxed" not in caps.security_profiles:
+            out.append(Check(f"Sandbox: agent '{b['name']}'", "warn",
+                             f"the {b['type']} backend can't run sessions in the sandbox",
+                             "Tasks run by it are refused under sandboxed; use an agent CLI profile "
+                             "([agents.<name>] type = \"cli\") or set security.kinds/tasks for them."))
     return out
 
 

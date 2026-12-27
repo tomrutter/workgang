@@ -450,7 +450,7 @@ class ClaudeBackend:
 def claude_capabilities(config: Any = None) -> Capabilities:
     """Claude Code through the SDK. Token counts come from each result (T43); cost is known unless ``claude.auth = "local"``
     (Claude Code prices local models at Anthropic's rates, which means nothing). ``restricted`` arrived with T34,
-    ``sandboxed`` comes with T36. Cancelling closes the SDK client (T39 decision 6), so ``interrupt`` is ``kill``."""
+    ``sandboxed`` (a container behind ``claude.cli_path``) is not supported yet. Cancelling closes the SDK client (T39 decision 6), so ``interrupt`` is ``kill``."""
     cost = config is None or auth.tracks_cost(config)
     return Capabilities(
         resume=True, summarise=True, live_messages="tool_boundary", live_questions=True, workgang_tools="native",
