@@ -1,3 +1,4 @@
+import asyncio
 import json
 import pytest
 import sys
@@ -2990,3 +2991,21 @@ def test_integration_commands_follow_the_strictest_profile_in_the_candidate(engi
     run(engine.wait_idle())
     assert engine.store.task(t.id).status == Status.DONE
     assert "WORKGANG_HOST_SECRET" not in json.loads(out.read_text())
+
+
+def test_scheduler_loop_stops_when_cancelled_as_it_wakes(engine):
+    """A cancel that arrives in the same step as the wake event must stop ``Engine.loop``. On Python 3.11
+    ``asyncio.wait_for`` swallowed it, so the loop kept running and whoever awaited it hung (a CI hang)."""
+    async def go():
+        async def no_tick():
+            return False
+        engine.tick = no_tick
+        engine.housekeeping = lambda: None
+        task = asyncio.ensure_future(engine.loop(interval=30))
+        for _ in range(3):
+            await asyncio.sleep(0)          # the loop is now waiting on the wake event
+        engine.wake.set()                   # the wake fires...
+        task.cancel()                       # ...and the cancel arrives in the same step
+        done, _ = await asyncio.wait([task], timeout=5)
+        assert done, "the scheduler loop ignored the cancel"
+    run(go())

@@ -1489,9 +1489,12 @@ class Engine:
                 self.housekeeping()   # at `serve` start (the first idle tick) and then daily
             except Exception:  # a locked database: try again on the next tick
                 log.exception("housekeeping failed")
+            # asyncio.timeout, not wait_for: on Python 3.11, wait_for can swallow a cancel that arrives as the wake
+            # event fires, so `loop` never stopped and whoever awaited it after cancelling hung (seen in CI)
             try:
-                await asyncio.wait_for(self.wake.wait(), timeout=interval)
-            except asyncio.TimeoutError:
+                async with asyncio.timeout(interval):
+                    await self.wake.wait()
+            except TimeoutError:
                 pass
             self.wake.clear()
 
