@@ -93,7 +93,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
     import uvicorn
 
     from .server import create_app, make_webauth, pairing_base_url
-    from .webauth import qr_terminal
+    from .webauth import LAUNCH_TTL_S, TOKEN_ENV, load_server_token, qr_terminal, token_file, token_hash
 
     e = _engine(args)
     e.recover()
@@ -102,18 +102,34 @@ def cmd_serve(args: argparse.Namespace) -> None:
     if getattr(args, "lan", False):
         host = _lan_host(args.host)
     e.config.data.setdefault("server", {})["port"] = port   # sessions' commands may not reach it (profiles)
-    token = args.token or e.config.get("server.token", "")
+    if getattr(args, "token", ""):
+        # H5: a command line is readable by every program on the machine (ps, /proc/<pid>/cmdline)
+        sys.exit("error: `workgang serve --token` is no longer accepted, because other programs (sessions included) "
+                 f"can read a command line. Set {TOKEN_ENV} instead, or put the token, or better its hash, in "
+                 f"{token_file()} (see docs/configuration.md#the-web-server)")
+    from_env = bool(os.environ.get(TOKEN_ENV))
+    try:
+        token = load_server_token(e.repo, e.config)     # also drops WORKGANG_TOKEN from what sessions inherit
+    except ValueError as err:
+        sys.exit(f"error: {err}")
     beyond = host not in ("127.0.0.1", "localhost", "::1")
     if beyond and not token:
         token = secrets.token_urlsafe(16)
-        print("Listening beyond localhost: generated an access token for scripts (X-Workgang-Token).")
-    # T34: without a token, changes need a fresh per-run control key that only this URL carries (never a
-    # session's environment), so a session's `curl` can't approve its own permission requests
-    key = "" if token or e.config.get("server.require_key", True) is False else secrets.token_urlsafe(24)
-    shown = token or key
-    url = f"http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}/" + (f"?token={shown}" if shown else "")
-    print(f"Workgang {__version__} · {e.repo} · {url}")
+        print(f"Listening beyond localhost: generated an access token for scripts (X-Workgang-Token): {token}")
+    elif token and not token.startswith("sha256:") and not from_env:
+        print(f"note: {token_file()} holds the token itself, which programs running as you can read. Put its "
+              f"hash there instead (scripts keep the token): {token_hash(token)}")
+    # T34, H5: changes need a fresh per-run control key that lives only in this process's memory. The URL printed
+    # and opened carries a single-use launch code that a page trades for the key, never the key itself.
+    key = "" if not token and e.config.get("server.require_key", True) is False else secrets.token_urlsafe(24)
     webauth = make_webauth(e)
+    base = f"http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}/"
+
+    def launch_url(ttl_s: float | None = None) -> str:
+        return base + (f"?launch={webauth.new_launch(ttl_s)}" if key else "")
+
+    url = launch_url()
+    print(f"Workgang {__version__} · {e.repo} · {url}")
     if beyond:
         # a phone pairs with a short-lived, single-use code (T107); the token stays off the phone
         p = webauth.new_pairing()
@@ -137,9 +153,12 @@ def cmd_serve(args: argparse.Namespace) -> None:
     if problem := e.auth_problem():
         print(f"warning: {problem}")
     if args.open:
-        webbrowser.open(url)
+        webbrowser.open(launch_url(LAUNCH_TTL_S))
     if key:
-        print("Open this URL: it carries this run's control key. A page opened without it can look but not act.")
+        print("Open this link once: it signs this browser in with this run's control key. A page opened without it "
+              "(or reloaded) can look but not act.\n"
+              f"Scripts and the CLI: X-Workgang-Token / WORKGANG_CONTROL_KEY = {key}")
+        _offer_new_links(launch_url)
     from . import backup
     marker = backup.mark_serving(e.repo, host, port, os.getpid())   # `workgang restore` refuses while this runs
     try:
@@ -147,6 +166,32 @@ def cmd_serve(args: argparse.Namespace) -> None:
                     port=port, log_level="warning")
     finally:
         marker.unlink(missing_ok=True)
+
+
+def _offer_new_links(launch_url) -> None:
+    """Press Enter in the terminal running `workgang serve` for another single-use sign-in link (another browser,
+    or a page that was reloaded and lost the key). Only when the terminal is interactive."""
+    import threading
+
+    try:
+        interactive = sys.stdin is not None and sys.stdin.isatty()
+    except (ValueError, OSError):
+        interactive = False
+    if not interactive:
+        return
+    print("Press Enter here for another sign-in link.")
+
+    def loop() -> None:
+        while True:
+            try:
+                line = sys.stdin.readline()
+            except (ValueError, OSError):
+                return
+            if not line:
+                return
+            print(f"Sign-in link (once, valid until used): {launch_url()}", flush=True)
+
+    threading.Thread(target=loop, name="workgang-links", daemon=True).start()
 
 
 def _lan_host(requested: str) -> str:
@@ -968,7 +1013,7 @@ def main(argv: list[str] | None = None) -> None:
     p = add("serve", cmd_serve, "run the scheduler and the web GUI")
     p.add_argument("--host", default="")
     p.add_argument("--port", type=int, default=0)
-    p.add_argument("--token", default="")
+    p.add_argument("--token", default="", help=argparse.SUPPRESS)    # refused with a message since T121 (H5)
     p.add_argument("--open", action="store_true", help="open the browser")
     p.add_argument("--fake", action="store_true", help="use the fake runner (no Claude)")
     p.add_argument("--lan", action="store_true",

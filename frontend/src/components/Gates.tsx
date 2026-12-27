@@ -1,7 +1,7 @@
 // The four kinds of evidence (T20): task gate, integration gate, reviewer and human acceptance, shown apart rather
 // than folded into one "done". Board badges, the task page panel, and the list of failed integration candidates.
 import { useEffect, useState, type ReactNode } from "react";
-import { api, token } from "../api";
+import { api } from "../api";
 import type { Candidate, GateState, Gates, IntegrationOverview } from "../types";
 import { TaskLink } from "./bits";
 
@@ -29,17 +29,13 @@ function tone(s: GateState): string {
 
 function short(sha?: string): string { return sha ? sha.slice(0, 10) : ""; }
 
-function withToken(url: string): string {
-  const t = token();
-  return t ? `${url}?token=${encodeURIComponent(t)}` : url;
-}
-
 export function candidateFileUrl(opId: string, name: string): string {
-  return withToken(`/api/integration/${encodeURIComponent(opId)}/files/${encodeURIComponent(name)}`);
+  // plain links: the session cookie lets them read, and no key or token goes into the URL (or history)
+  return `/api/integration/${encodeURIComponent(opId)}/files/${encodeURIComponent(name)}`;
 }
 
 function evidenceLogUrl(taskId: string, id: number): string {
-  return withToken(`/api/tasks/${taskId}/evidence/${id}/log`);
+  return `/api/tasks/${taskId}/evidence/${id}/log`;
 }
 
 function detail(key: GateKey, g: Gates): string {
