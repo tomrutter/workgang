@@ -57,11 +57,12 @@ DEFAULTS: dict[str, Any] = {
         "critique_agent": "",
         "critique_model": "",
     },
-    # Resettable caps per mode, counted from the last reset: distinct tasks run, and USD spent.
-    # 0 = no cap. Adjustable (and resettable) live in the GUI's Ledger page.
+    # Resettable caps per mode, counted from the last reset: distinct tasks run, USD spent, and (T45) wall-clock
+    # minutes, model turns and tokens used by sessions. 0 = no cap. Adjustable (and resettable) live in the GUI's
+    # Ledger page (tasks and USD; the others here or through the API).
     "caps": {
-        "attended": {"max_tasks": 0, "max_usd": 0.0},
-        "unattended": {"max_tasks": 0, "max_usd": 0.0},
+        "attended": {"max_tasks": 0, "max_usd": 0.0, "max_minutes": 0.0, "max_turns": 0, "max_tokens": 0},
+        "unattended": {"max_tasks": 0, "max_usd": 0.0, "max_minutes": 0.0, "max_turns": 0, "max_tokens": 0},
     },
     "ledger": {"area_roots": ["packages", "apps", "libs", "services", "modules", "projects"]},
     "scope": {
@@ -75,6 +76,21 @@ DEFAULTS: dict[str, Any] = {
         "task_budget_usd": 0.0,        # 0 = no cap: total across all of a task's sessions
         "session_budget_usd": 0.0,     # 0 = no cap: one Claude session run (a start or a resume)
         "daily_budget_usd": 0.0,
+        # T45: non-dollar budgets, 0 = no cap. Session caps stop one run (it waits in the inbox to be resumed with a
+        # fresh allowance); task caps count all of a task's runs; daily caps count the calendar day (local time).
+        # Minutes are wall-clock time and may be fractional. Turns are model turns: the agent's own count, and at least
+        # one per tool call it makes. Tokens are every token the model processed (cached ones included), where the
+        # agent reports them. See docs/ledger-and-caps.md.
+        "session_max_minutes": 0.0,
+        "session_max_turns": 0,
+        "session_max_tokens": 0,
+        "task_max_minutes": 0.0,
+        "task_max_turns": 0,
+        "task_max_tokens": 0,
+        "daily_max_tasks": 0,          # distinct tasks that may run per day (ones already run today may resume)
+        "daily_max_minutes": 0.0,
+        "daily_max_turns": 0,
+        "daily_max_tokens": 0,
         "usage_limit_backoff_min": 30,  # subscription: wait when a usage limit is hit and reset time unknown
         "reserve_for_unblockers": 0,   # slots kept for short tasks that unblock others (true = 1)
     },
@@ -245,11 +261,25 @@ max_parallel = 2
 session_budget_usd = 0.0 # cap per Claude session run, 0 = none
 task_budget_usd = 0.0    # cap per task across its sessions, 0 = none
 daily_budget_usd = 0.0   # cap per calendar day, 0 = none
+# Non-dollar budgets (0 = none): wall-clock minutes, model turns and tokens per session run, per task and per day
+# session_max_minutes = 0
+# session_max_turns = 0
+# session_max_tokens = 0
+# task_max_minutes = 0
+# task_max_turns = 0
+# task_max_tokens = 0
+# daily_max_tasks = 0
+# daily_max_minutes = 0
+# daily_max_turns = 0
+# daily_max_tokens = 0
 
 # Starting caps per mode, counted from the last reset (the GUI's Ledger page can change and reset them)
 [caps.unattended]
 max_tasks = 0            # distinct tasks; 0 = none
 max_usd = 0.0
+# max_minutes = 0        # wall-clock minutes of sessions
+# max_turns = 0          # model turns
+# max_tokens = 0         # tokens, where the agent reports them
 
 [claude]
 # "api_key": sessions use ANTHROPIC_API_KEY (and won't start without it).
