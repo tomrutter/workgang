@@ -163,6 +163,8 @@ def fake_runtime(monkeypatch, rt=DOCKER):
     monkeypatch.setattr(sandbox, "_platform", lambda: "linux")
     monkeypatch.setattr(sandbox, "detect", lambda *a, **k: (rt, "") if rt else (None, "sandboxed profile "
                                                                                      "unavailable: no runtime"))
+    # the macOS shared-folder probe (T79) would start a real container through the fake runtime
+    monkeypatch.setattr(sandbox, "check_share", lambda *a, **k: sandbox.ShareCheck())
 
 
 # ---- profiles -------------------------------------------------------------------------------------------------
