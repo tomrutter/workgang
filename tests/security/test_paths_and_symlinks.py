@@ -131,15 +131,20 @@ def _linked(tmp_path):
     return main, wt
 
 
+def _replace(path, text):
+    path.unlink()                 # git for Windows marks a worktree's .git file hidden, which refuses a plain write
+    path.write_text(text)
+
+
 def test_a_redirected_dot_git_file_is_refused(tmp_path):
     main, wt = _linked(tmp_path)
     gitdir, common = check_linked_worktree(wt)
     evil = wt / "fake-git"
     (evil / "worktrees" / "x").mkdir(parents=True)
-    (wt / ".git").write_text(f"gitdir: {evil / 'worktrees' / 'x'}\n")
+    _replace(wt / ".git", f"gitdir: {evil / 'worktrees' / 'x'}\n")
     with pytest.raises(ValueError):
         check_linked_worktree(wt, common, gitdir)
-    (wt / ".git").write_text(f"gitdir: {main / '.git'}\n")                 # the main repository itself
+    _replace(wt / ".git", f"gitdir: {main / '.git'}\n")                    # the main repository itself
     with pytest.raises(ValueError):
         check_linked_worktree(wt, common, gitdir)
 
