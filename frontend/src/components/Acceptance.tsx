@@ -1,6 +1,6 @@
 // Acceptance checks (T17): the board badge and the task page panel, from evidence (T15) and waivers (T16).
 import { useState } from "react";
-import { api, token } from "../api";
+import { api } from "../api";
 import type { AcceptanceCheckView, AcceptanceReport, AcceptanceSummary, CheckState } from "../types";
 
 const STATE_LABEL: Record<CheckState, string> = {
@@ -18,9 +18,9 @@ function when(ts: number | null | undefined): string {
   return ts ? new Date(ts * 1000).toLocaleString() : "";
 }
 
+// a plain link: the session cookie lets it read, and no key or token goes into the URL (or history)
 function logUrl(taskId: string, evidenceId: number): string {
-  const t = token();
-  return `/api/tasks/${taskId}/evidence/${evidenceId}/log${t ? `?token=${encodeURIComponent(t)}` : ""}`;
+  return `/api/tasks/${taskId}/evidence/${evidenceId}/log`;
 }
 
 /** Board badge: required checks passing (or waived) out of all required ones, coloured by the overall state. */
