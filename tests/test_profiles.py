@@ -27,7 +27,7 @@ def cfg_at(tmp_path: Path, text: str) -> Config:
 # ---- configuration: names checked at start-up ----------------------------------------------------------
 @pytest.mark.parametrize("text", [
     '[security]\nprofile = "paranoid"\n',
-    '[security]\nprofile = "sandboxed"\n',          # known, but not available until T36
+    '[security]\nprofile = "sandboxed"\n',          # no security.sandbox.image: unavailable (T36)
     '[security]\nprofile = "restricted"\n[security.kinds]\nbuild = "locked"\n',
     '[security]\nprofile = "restricted"\n[security.tasks]\nT3 = "nope"\n',
     '[security]\nenv = "DATABASE_URL"\n',
@@ -416,8 +416,8 @@ def test_trusted_local_lists_every_name_and_no_value(engine, monkeypatch):
 
 @pytest.mark.parametrize("name", ["trusted-local", "restricted", "sandboxed"])
 def test_never_shown_as_sandboxed_while_no_sandbox_enforces(engine, name):
-    """No sandbox exists before T36: whatever the profile is called, even "sandboxed" (which the config loader
-    refuses, so set it behind its back here), the session is reported as not sandboxed."""
+    """Whatever the profile is called, even "sandboxed" (which the config loader refuses without an image, so set it
+    behind its back here), a session no sandbox confines is reported as not sandboxed."""
     engine.config.data["security"] = {"profile": name}
     t = _task(engine)
     sec = _detail(engine, t.id)["security"]
@@ -425,7 +425,7 @@ def test_never_shown_as_sandboxed_while_no_sandbox_enforces(engine, name):
     assert "not sandboxed" in sec["sandbox_note"]
     if name == "sandboxed":
         assert sec["available"] is False and sec["supported_by_agent"] is False
-        assert "T36" in sec["sandbox_note"]
+        assert "sandboxed profile unavailable" in sec["sandbox_note"]
 
 
 def test_cli_agent_profile_says_its_tool_calls_are_not_checked(engine, monkeypatch):

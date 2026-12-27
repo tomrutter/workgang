@@ -25,8 +25,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import evidence, faults, scopes
+from .sandbox import commands as confinement
 from .github import GitHubError
-from .gitops import TAG_PREFIX, GateResult, LandResult
+from .gitops import TAG_PREFIX, GateResult, LandResult, WorktreeTampered
 from .models import InboxType, Status
 from .store import CANCEL_NONE, CANCEL_TAKEOVER, CANCEL_USER
 
@@ -120,6 +121,8 @@ TRANSIENT = re.compile(
 
 
 def is_transient(error: BaseException | str) -> bool:
+    if isinstance(error, WorktreeTampered):   # C1: a refusal, never retried
+        return False
     if isinstance(error, (subprocess.TimeoutExpired, TimeoutError)):
         return True
     if isinstance(error, sqlite3.OperationalError) and "locked" in str(error):
@@ -465,10 +468,12 @@ class MergeOps:
                 tail = ""
                 if cmds or checks:
                     _fault("gate.before")
+                # H1: the session's code runs under the task's own profile (restricted env, or its container)
+                confine = confinement.for_task(self.e.config, g, t) if t is not None else None
                 if cmds:
                     if faults._armed:
                         faults.point("gate.during", argv=cmds[0], cwd=str(g.worktree_path(task_id)))
-                    r = g.run_gate(task_id, cmds, c["timeout"])
+                    r = g.run_gate(task_id, cmds, c["timeout"], confine=confine)
                     if not r.ok:
                         return Outcome(S.FAILED_CHECKS, r.stage, r.output, files)
                     tail = r.output[-2000:]
@@ -476,7 +481,7 @@ class MergeOps:
                 if checks and t is not None:   # acceptance evidence on the candidate (T15); enforcement is T16
                     _fault("checks.before")
                     rows = evidence.run_checks(self.store, self.e.fdir, t, g.worktree_path(task_id), rebased,
-                                               op_id=op["id"], timeout_s=c["timeout"])
+                                               op_id=op["id"], timeout_s=c["timeout"], confine=confine)
                     results = {row["check_id"]: row["status"] for row in rows}
                 validated = g.worktree_head(task_id)
                 _fault("gate.after")

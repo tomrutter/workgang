@@ -15,6 +15,11 @@ Under the ``restricted`` security profile (T34) a profile must give a ``restrict
 ``restricted_resume_command``) that uses the CLI's own limits, e.g. ``codex exec --sandbox workspace-write``;
 without one the agent can't run restricted. The CLI then gets only the minimal environment, the names in
 ``security.env`` and the profile's ``pass_env``, plus the values in its ``env`` table.
+
+Under the ``sandboxed`` profile (T36) the CLI runs in a container (``workgang.sandbox``) built from
+``security.sandbox.image``, which must have the CLI installed. The command is the profile's ``sandboxed_command``
+(and ``sandboxed_resume_command``), else its plain ``command``: the container, not the CLI's own flags, confines it.
+The same environment as under restricted is passed into the container by name.
 """
 from __future__ import annotations
 
@@ -27,8 +32,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from .. import procs, profiles
-from ..gitops import Git
+from .. import procs, profiles, sandbox
+from ..gitops import check_linked_worktree
 from ..models import EFFORTS
 from .host import LegacyRunner
 from .protocol import (USER_QUESTION, Capabilities, Host, SessionRef, SessionSpec, StreamSession, Summary,
@@ -143,7 +148,8 @@ def cli_capabilities(raw: dict[str, Any]) -> Capabilities:
         resume=resume, summarise=False, live_messages="none", live_questions=False, workgang_tools="markers",
         tool_gating="none", transcript="lines", interrupt="kill", usage=frozenset(), budget_enforcement="none",
         reviewer=True, takeover=False, efforts=EFFORTS if prof.get("effort_args") else (),
-        security_profiles=frozenset({"trusted-local", *(("restricted",) if prof.get("restricted_command") else ())}),
+        security_profiles=frozenset({"trusted-local", "sandboxed",
+                                     *(("restricted",) if prof.get("restricted_command") else ())}),
         session_identity="at_exit" if prof.get("session_pattern") else "none",
         model_selection=bool(prof.get("model_args")), worktree=True)
     over = prof.get("capabilities")
@@ -196,13 +202,18 @@ class CliBackend(LegacyRunner):
     def takeover_argv(self, ref: SessionRef | None, spec: SessionSpec) -> list[str] | None:
         return None
 
-    def _argv(self, ctx: Any, prompt: str, restricted: bool = False) -> list[str]:
+    def _argv(self, ctx: Any, prompt: str, restricted: bool = False, sandboxed: bool = False) -> list[str]:
         """The command line; ``ctx`` needs ``session_id``, ``model``, ``effort`` and ``cwd``. ``restricted`` uses
-        the profile's ``restricted_command``/``restricted_resume_command`` (ValueError when it has none)."""
+        the profile's ``restricted_command``/``restricted_resume_command`` (ValueError when it has none);
+        ``sandboxed`` its ``sandboxed_command``/``sandboxed_resume_command`` when set, else the plain command, and
+        leaves the executable unresolved (it is looked up inside the container)."""
         resume = bool(ctx.session_id and self._resume)
         key = ("restricted_resume_command" if resume else "restricted_command") if restricted else \
             ("resume_command" if resume else "command")
-        if not self.profile.get(key):
+        if sandboxed:
+            own = "sandboxed_resume_command" if resume else "sandboxed_command"
+            key = own if self.profile.get(own) else ("resume_command" if resume else "command")
+        elif not self.profile.get(key):
             raise ValueError(f"agent '{self.name}' can't run under the restricted security profile: its profile "
                              f"needs `{key}`, a command line that uses the CLI's own limits")
         template = list(self.profile[key])
@@ -213,12 +224,13 @@ class CliBackend(LegacyRunner):
             argv += _fill(list(self.profile["model_args"]), values)
         if ctx.effort and self.profile.get("effort_args"):
             argv += _fill(list(self.profile["effort_args"]), values)
-        exe = shutil.which(argv[0])   # resolves .cmd / .exe on Windows
-        if exe:
-            argv[0] = exe
+        if not sandboxed:
+            exe = shutil.which(argv[0])   # resolves .cmd / .exe on Windows
+            if exe:
+                argv[0] = exe
         return argv
 
-    def _write_briefing(self, cwd: Path, message: str, role: str) -> Path:
+    def _write_briefing(self, cwd: Path, message: str, role: str, git: dict[str, Any] | None = None) -> Path:
         """Write the briefing into the worktree. The session controls the worktree, so the path may hold a symlink
         (or hard link) planted to make Workgang overwrite a host file (security finding H3): a link there is refused
         with ``UnsafePath``, an old regular file is removed, and the new one is created exclusively, which never
@@ -227,17 +239,14 @@ class CliBackend(LegacyRunner):
         text = message + "\n" + (REVIEW_CONTRACT if role == "reviewer" else CONTRACT)
         write_new_file(path, text)
         try:
-            g = Git(cwd)
-            common = Path(g.out("rev-parse", "--git-common-dir", cwd=cwd))
-            if not common.is_absolute():
-                common = cwd / common
-            # git discovery reads the worktree's own `.git` file, which the session can rewrite: resolve the folder
-            # and refuse links on the two components below it, so the append can't be steered to a host file
-            info = common.resolve() / "info"
-            excl = info / "exclude"
-            if _is_link(info) or _is_link(excl):
+            _wt, common = git_dirs(git, Path(cwd))   # Workgang's record, never git discovery in the worktree (C1)
+            if common is None:
                 return path
-            info.mkdir(exist_ok=True)
+            info = common / "info"
+            excl = info / "exclude"
+            if _is_link(info) or _is_link(excl):      # never steer the append to a host file through a link (H3)
+                return path
+            info.mkdir(parents=True, exist_ok=True)
             have = excl.read_text(encoding="utf-8") if excl.exists() else ""
             if BRIEFING not in have.splitlines():
                 _append_no_follow(excl, ("" if not have or have.endswith("\n") else "\n") + BRIEFING + "\n")
@@ -247,8 +256,9 @@ class CliBackend(LegacyRunner):
 
     async def _produce(self, s: StreamSession, spec: SessionSpec, host: Host, ref: str | None, message: str) -> None:
         cwd = spec.cwd
+        git = (spec.security or {}).get("git")
         try:
-            self._write_briefing(cwd, message, spec.role)
+            self._write_briefing(cwd, message, spec.role, git)
         except OSError as e:   # UnsafePath (a planted link), or the file couldn't be written
             s.fail("backend_error", f"could not write the briefing {BRIEFING}: {e}")
             return
@@ -257,16 +267,26 @@ class CliBackend(LegacyRunner):
                        "End with the report it asks for.")
         prompt = message if mode == "arg" else instruction
         security = profiles.of(spec)
+        boxed = security.name == "sandboxed"
         try:
             argv = self._argv(SimpleNamespace(session_id=ref, model=spec.model, effort=spec.effort, cwd=cwd), prompt,
-                              restricted=security.restricted)
+                              restricted=security.restricted and not boxed, sandboxed=boxed)
         except ValueError as e:
             s.fail("backend_error", str(e))
             return
         passed = [str(x) for x in (self.profile.get("pass_env") or [])]
         env = {**profiles.filtered_env(security, passed),
                **{str(k): str(v) for k, v in (self.profile.get("env") or {}).items()}}
-        shown = [Path(argv[0]).name, *argv[1:]][:40]
+        launch: sandbox.Launch | None = None
+        if boxed:
+            try:
+                launch = await asyncio.to_thread(_sandbox_launch, security, argv, Path(cwd), env, spec.task_id,
+                                                 mode == "stdin", git)
+            except ValueError as e:
+                s.fail("backend_error", str(e))
+                return
+            argv, env = launch.argv, launch.env
+        shown = [Path(argv[0]).name, *argv[1:]][:80]
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv, cwd=str(cwd), env=env,
@@ -297,6 +317,8 @@ class CliBackend(LegacyRunner):
             await proc.wait()
         except asyncio.CancelledError:   # interrupted (the engine's watchdog, take-over, cancel)
             _kill(proc)
+            if launch is not None:       # killing the runtime client leaves the container running
+                sandbox.kill(launch)
             raise
         if chunk:
             s.progress("output", "\n".join(chunk)[-6000:])
@@ -388,6 +410,46 @@ def _append_no_follow(path: Path, text: str) -> None:
     fd = os.open(path, _flags(os.O_WRONLY, os.O_APPEND, os.O_CREAT), 0o644)
     with os.fdopen(fd, "ab") as f:
         f.write(text.encode("utf-8"))
+
+
+def git_dirs(git: dict[str, Any] | None, cwd: Path) -> tuple[Path, Path | None]:
+    """The worktree and the git common dir of a run, for the sandbox's mounts and the briefing's exclude entry
+    (security finding C1). ``git`` is the engine's record (``SessionSpec.security["git"]``: ``worktree``, ``gitdir``,
+    ``common_dir``, or ``refused``); it is checked again against the worktree's ``.git`` file, and ValueError says
+    why when that file was changed. Never asks git inside the worktree, whose ``.git`` file and the git directory it
+    names are the session's to write. Without a record (a run outside the engine): ``cwd``'s own ``.git`` directory,
+    or the common dir of a linked worktree whose git directories pass ``check_linked_worktree``'s structural check;
+    anything else gets no git directory at all."""
+    if git:
+        if git.get("refused"):
+            raise ValueError(f"refused to start: {git['refused']}")
+        worktree, common, gitdir = Path(git["worktree"]), Path(git["common_dir"]), Path(git["gitdir"])
+        try:
+            check_linked_worktree(worktree, common, gitdir)
+        except (ValueError, OSError) as e:
+            raise ValueError(f"refused to start: the worktree's .git file was changed ({e})") from None
+        return worktree, common
+    dotgit = Path(cwd) / ".git"
+    if dotgit.is_dir() and not dotgit.is_symlink():
+        return Path(cwd), dotgit.resolve()
+    try:
+        return Path(cwd), check_linked_worktree(Path(cwd))[1]
+    except (ValueError, OSError):
+        return Path(cwd), None
+
+
+def _sandbox_launch(security: Any, argv: list[str], cwd: Path, env: dict[str, str], task_id: str,
+                    interactive: bool, git: dict[str, Any] | None = None) -> sandbox.Launch:
+    """The container command for a sandboxed run; ValueError (with "sandboxed profile unavailable") when the
+    sandbox can't run here, or when the worktree's .git file no longer names the git directory Workgang created.
+    The mounts come from Workgang's record (``git_dirs``), never from git discovery in the worktree (C1)."""
+    settings = sandbox.settings_of(security)
+    st = sandbox.status(settings)
+    if not st.available or st.runtime is None:
+        raise ValueError(st.reason)
+    worktree, git_dir = git_dirs(git, cwd)
+    return sandbox.build(st.runtime, settings, argv, worktree=worktree, cwd=cwd, env=env, common_dir=git_dir,
+                         task_id=task_id, interactive=interactive)
 
 
 def _fail_exit(s: StreamSession, code: int, text: str) -> None:

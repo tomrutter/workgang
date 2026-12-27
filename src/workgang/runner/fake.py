@@ -220,6 +220,8 @@ class FakeBackend(LegacyRunner):
                 path, _, content = rest.partition(" ")
                 p = cwd / path
                 p.parent.mkdir(parents=True, exist_ok=True)
+                if p.is_file():
+                    p.unlink()    # replace, as an editor would: Windows won't open a hidden file (git's .git) for "w"
                 p.write_text(content + "\n", encoding="utf-8")
                 s.emit(TOOL_REQUESTED, id="", tool="Write", native="Write", category="write",
                        summary=f"Write({path})", input={}, decision="n/a")
