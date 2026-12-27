@@ -281,6 +281,11 @@ class FakeBackend(LegacyRunner):
                 else:
                     path, _, content = rest.partition(" ")
                     tool, args = "Write", {"file_path": str(cwd / path), "content": content}
+                if i == start and message.lstrip().startswith("The user denied permission"):
+                    # the step this run retries was denied: a real agent finds another way; the fake goes on without it
+                    self._set_cursor(cwd, t.id, i + 1)
+                    s.progress("text", f"Permission for {tool} denied; carrying on without it.")
+                    continue
                 decision = host.check_tool(tool, args)
                 if not decision.allowed and decision.request is None:
                     # refused outright (a security profile, a reviewer): the session carries on without it

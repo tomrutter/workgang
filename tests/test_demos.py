@@ -15,7 +15,8 @@ def test_scenario_seeds_a_clean_project(tmp_path, name):
     e = Engine(repo)
     try:
         tasks = e.store.tasks()
-        assert tasks and all(t.body.count("fake:") for t in tasks if str(t.kind) == "build")
+        # every build task drives the fake runner, unless it names a CLI agent (the sandboxed demonstration)
+        assert tasks and all(t.body.count("fake:") for t in tasks if str(t.kind) == "build" and not t.agent)
     finally:
         e.store.db.close()
     # the sample project's own tests pass before any work
