@@ -10,12 +10,14 @@ own worktree on branch ``workgang/<task-id>``.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -33,6 +35,15 @@ INTEGRATION_BRANCH_PREFIX = "workgang/int/"
 STALE_LOCK_S = 2.0                                  # a live git holds a lock for moments, not seconds
 _LOCK_HELD = re.compile(r"Unable to create '([^']+\.lock)': File exists")
 KILLED_EXIT = (137, 143)                            # 128 + SIGKILL / SIGTERM, as a shell reports a killed git
+# H2 (T118): <common>/workgang-sandbox holds each sandboxed session's own git directory and Workgang's record of refs
+# that moved outside Workgang while one ran (REFS_MOVED). Containers see the common dir read-only.
+SANDBOX_DIR = "workgang-sandbox"
+REFS_MOVED = "refs-moved.json"
+# git commands that never move a ref: the ref watch skips its before/after snapshot around them
+_KEEPS_REFS = frozenset({"rev-parse", "for-each-ref", "log", "show", "diff", "diff-tree", "merge-base", "status",
+                         "ls-files", "ls-remote", "cat-file", "rev-list", "show-ref", "patch-id", "describe",
+                         "name-rev", "check-ignore", "var", "version", "count-objects", "config", "hash-object",
+                         "pack-objects", "index-pack"})
 # T128: the core.hooksPath Workgang's own git calls get when the configured one can't be trusted. git treats a leading
 # "/" as absolute on Windows too, and finds no hooks under it there or anywhere else.
 NO_HOOKS = "/dev/null"
@@ -123,6 +134,47 @@ class LandResult(GateResult):
     checkout_synced: bool = False
 
 
+class _RefWatch:
+    """The refs a sandboxed session must not move, as Workgang last knew them (security finding H2, T118): one
+    record per open session (``open[task_id]``: its own branch, the expected value of every other protected ref and
+    the file the record is kept in, for a restart). Shared by every ``Git`` of the same repository in this process,
+    so the engine's own ref moves update the record whichever ``Git`` made them."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.open: dict[str, dict[str, Any]] = {}
+
+    def saw(self, before: dict[str, str], after: dict[str, str]) -> None:
+        """Workgang itself moved refs (one git command, ``before`` and ``after`` it): fold that into every record."""
+        changed = {r for r in set(before) | set(after) if before.get(r) != after.get(r)}
+        if not changed:
+            return
+        with self.lock:
+            for rec in self.open.values():
+                for ref in changed - {rec["own"]}:
+                    if ref in after:
+                        rec["expected"][ref] = after[ref]
+                    else:
+                        rec["expected"].pop(ref, None)
+                _save_watch(rec)
+
+
+_watches: dict[str, _RefWatch] = {}
+_watches_lock = threading.Lock()
+
+
+def _save_watch(rec: dict[str, Any]) -> None:
+    meta = rec.get("meta")
+    if not meta:
+        return
+    try:
+        data = json.loads(Path(meta).read_text(encoding="utf-8")) if Path(meta).exists() else {}
+        data["expected"] = rec["expected"]
+        Path(meta).write_text(json.dumps(data, indent=1, sort_keys=True), encoding="utf-8", newline="\n")
+    except (OSError, ValueError):
+        pass
+
+
 def _rm_readonly(func, path, _exc):  # Windows: git objects are read-only
     os.chmod(path, stat.S_IWRITE)
     func(path)
@@ -149,11 +201,19 @@ class Git:
         # T128: a relative core.hooksPath (husky's ".husky/_") resolves in whichever checkout git runs in, so in a task
         # worktree it names hooks the session wrote. Every call gets an absolute hooks path instead (``hooks_path``).
         argv = ["git", *args] if args[:1] == ("config",) else ["git", "-c", f"core.hooksPath={self.hooks_path()}", *args]
-        p = subprocess.run(argv, cwd=str(cwd or self.repo), capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", env=full_env, timeout=timeout)
-        if p.returncode != 0 and self._clear_stale_lock(p.stderr):   # once: a killed git's lock in a task worktree
+        # H2: while a sandboxed session runs, every ref Workgang itself moves is noted, so that a ref that moved
+        # without Workgang is told apart when the session ends
+        watch = self._ref_watch() if args and args[0] not in _KEEPS_REFS else None
+        before = self.protected_refs() if watch is not None else None
+        try:
             p = subprocess.run(argv, cwd=str(cwd or self.repo), capture_output=True, text=True,
                                encoding="utf-8", errors="replace", env=full_env, timeout=timeout)
+            if p.returncode != 0 and self._clear_stale_lock(p.stderr):   # once: a killed git's lock in a worktree
+                p = subprocess.run(argv, cwd=str(cwd or self.repo), capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace", env=full_env, timeout=timeout)
+        finally:
+            if watch is not None and before is not None:
+                watch.saw(before, self.protected_refs())
         if check and p.returncode != 0:
             raise GitError(f"git {' '.join(args)} failed ({p.returncode}): {p.stderr.strip() or p.stdout.strip()}")
         return p
@@ -274,7 +334,186 @@ class Git:
         if env is None:
             return None
         common = self.common_dir()
-        return {"worktree": env["GIT_WORK_TREE"], "gitdir": env["GIT_DIR"], "common_dir": str(common)}
+        return {"worktree": env["GIT_WORK_TREE"], "gitdir": env["GIT_DIR"], "common_dir": str(common),
+                # H2: what a sandboxed run needs to give the container a git directory of its own
+                "repo": str(self.repo), "main": self.main, "worktree_root": str(self.worktree_root),
+                "name": self.worktree_name(cwd) or ""}
+
+    # ---- refs a sandboxed session must not move (security finding H2, T118) ----------------------
+    def protected_refs(self) -> dict[str, str]:
+        """``{ref: sha}`` for main, every ``workgang/`` branch and every ``workgang/pre-*`` rollback tag."""
+        p = self.run("for-each-ref", "--format=%(objectname) %(refname)", f"refs/heads/{self.main}",
+                     f"refs/heads/{BRANCH_PREFIX.rstrip('/')}", f"refs/tags/{TAG_PREFIX}*", check=False)
+        out: dict[str, str] = {}
+        for line in p.stdout.splitlines():
+            sha, _, ref = line.partition(" ")
+            if ref:
+                out[ref] = sha
+        return out
+
+    def _watch_key(self) -> str:
+        common = self.common_dir()
+        return os.path.normcase(str(common)) if common is not None else ""
+
+    def _ref_watch(self) -> _RefWatch | None:
+        with _watches_lock:
+            w = _watches.get(self._watch_key())
+        return w if w is not None and w.open else None
+
+    def watch_refs(self, task_id: str, own_ref: str, meta: Path | None = None,
+                   expected: dict[str, str] | None = None) -> dict[str, str]:
+        """Start the record for a sandboxed session of ``task_id``: every protected ref but ``own_ref`` (the task's
+        branch, which the session moves through Workgang), as it is now, or ``expected`` (a record kept in ``meta``
+        before a restart). Workgang's own ref moves update it until :meth:`unwatch_refs`."""
+        snap = dict(expected) if expected is not None else self.protected_refs()
+        snap.pop(own_ref, None)
+        rec = {"own": own_ref, "expected": snap, "meta": str(meta) if meta else ""}
+        with _watches_lock:
+            w = _watches.setdefault(self._watch_key(), _RefWatch())
+        with w.lock:
+            w.open[task_id] = rec
+            _save_watch(rec)
+        return dict(snap)
+
+    def unwatch_refs(self, task_id: str) -> list[dict[str, str]]:
+        """End the record of ``task_id``'s session and return the protected refs that moved without Workgang while
+        it ran (``ref``, ``expected``, ``found``; "" for a ref that is missing). Branches of other tasks that are
+        checked out in a worktree of their own are left out unless that task runs sandboxed too: their own
+        (unsandboxed) session moves them. What moved is also recorded in ``REFS_MOVED``, which landing checks."""
+        with _watches_lock:
+            w = _watches.get(self._watch_key())
+        if w is None:
+            return []
+        with w.lock:
+            rec = w.open.pop(task_id, None)
+            boxed = set(w.open)
+        if rec is None:
+            return []
+        now = self.protected_refs()
+        now.pop(rec["own"], None)
+        expected: dict[str, str] = rec["expected"]
+        in_use = self._branches_in_worktrees()
+        prefix = f"refs/heads/{BRANCH_PREFIX}"
+        moved = []
+        for ref in sorted(set(expected) | set(now)):
+            if expected.get(ref, "") == now.get(ref, ""):
+                continue
+            if ref.startswith(prefix) and ref in in_use and ref[len(prefix):] not in boxed:
+                continue
+            moved.append({"ref": ref, "expected": expected.get(ref, ""), "found": now.get(ref, ""),
+                          "task_id": task_id})
+        if moved:
+            self._record_moved(moved)
+        return moved
+
+    def _branches_in_worktrees(self) -> set[str]:
+        out = self.run("worktree", "list", "--porcelain", check=False).stdout
+        return {ln[len("branch "):].strip() for ln in out.splitlines() if ln.startswith("branch ")}
+
+    def _moved_file(self) -> Path | None:
+        common = self.common_dir()
+        return common / SANDBOX_DIR / REFS_MOVED if common is not None else None
+
+    def _record_moved(self, moved: list[dict[str, str]]) -> None:
+        path = self._moved_file()
+        if path is None:
+            return
+        try:
+            have = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+        except (OSError, ValueError):
+            have = []
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps([*(have if isinstance(have, list) else []),
+                                    *({**m, "at": stamp} for m in moved)], indent=1),
+                        encoding="utf-8", newline="\n")
+
+    def refs_moved(self, candidate: str = "") -> list[dict[str, str]]:
+        """Protected refs that moved without Workgang while a sandboxed session ran (``unwatch_refs``) and are still
+        not back: landing and rollback refuse while there are any. An entry stops counting once its ref again
+        holds what Workgang expected and no longer carries what was found, unless ``candidate`` (the commit about to
+        land) carries it: a branch rebased onto a planted main would bring it back. Deleting ``REFS_MOVED`` clears
+        them all. A file that can't be read counts as one entry, so a broken record never lets a landing through."""
+        path = self._moved_file()
+        if path is None or not path.exists():
+            return []
+        try:
+            entries = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(entries, list):
+                raise ValueError("not a list")
+        except (OSError, ValueError) as e:
+            return [{"ref": "?", "expected": "", "found": "", "task_id": "", "error": f"{path} can't be read: {e}"}]
+        live = []
+        for m in entries:
+            if not isinstance(m, dict) or not isinstance(m.get("ref"), str):
+                continue
+            cur = self.run("rev-parse", "--verify", "--quiet", f"{m['ref']}^{{commit}}", check=False).stdout.strip()
+            exp, found = str(m.get("expected") or ""), str(m.get("found") or "")
+            if not self._back(exp, found, cur) or (
+                    candidate and found and self.is_ancestor(found, candidate)
+                    and not (exp and self.is_ancestor(found, exp))):
+                live.append(m)
+        return live
+
+    def _back(self, expected: str, found: str, cur: str) -> bool:
+        if not expected:                   # a ref that appeared: back once it is gone or no longer holds it
+            return not cur or not self.is_ancestor(found, cur)
+        if not cur or not self.is_ancestor(expected, cur):
+            return False
+        return not found or not self.is_ancestor(found, cur) or self.is_ancestor(found, expected)
+
+    def refs_moved_text(self, moved: list[dict[str, str]]) -> str:
+        """What to tell a person about ``refs_moved``."""
+        lines = []
+        for m in moved:
+            if m.get("error"):
+                lines.append(f"- {m['error']}")
+                continue
+            lines.append(f"- {m['ref']}: Workgang expected {m['expected'][:12] or '(no ref)'}, found "
+                         f"{m['found'][:12] or '(deleted)'}" + (f" (while {m['task_id']} ran sandboxed)"
+                                                                if m.get("task_id") else ""))
+        return ("These refs moved without Workgang while a sandboxed session ran, so Workgang won't land or roll "
+                "back until they are checked (security finding H2):\n" + "\n".join(lines) +
+                f"\n\nIf you moved them yourself, delete {self._moved_file()}. Otherwise put each ref back to what "
+                "Workgang expected (for example `git update-ref <ref> <expected sha>`), look at the commits that "
+                "were found, then retry.")
+
+    def import_objects(self, tip: str, have: list[str], store: Path) -> None:
+        """Copy the objects reachable from ``tip`` (and not from ``have``) out of a session's own object directory
+        ``store`` into the repository. ``index-pack`` hashes every object again, so an object only ever lands under
+        its real name; afterwards ``tip`` must be complete without ``store``. GitError otherwise."""
+        def complete() -> bool:
+            p = self.run("rev-list", "--objects", "--quiet", tip, *(["--not", *have] if have else []), check=False)
+            return p.returncode == 0
+        if self.run("cat-file", "-e", f"{tip}^{{commit}}", check=False).returncode == 0 and complete():
+            return
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(store)}
+        safe = ["-c", "core.commitGraph=false", "-c", "core.multiPackIndex=false", "-c", "pack.useBitmaps=false",
+                "-c", "pack.readReverseIndex=false"]
+        revs = "\n".join([tip, *(["--not", *have] if have else [])]) + "\n"
+        pack = subprocess.Popen(["git", *safe, "pack-objects", "--revs", "--stdout", "-q"], cwd=str(self.repo),
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        try:
+            assert pack.stdin is not None and pack.stdout is not None
+            pack.stdin.write(revs.encode())
+            pack.stdin.close()
+            idx = subprocess.run(["git", "index-pack", "--stdin"], cwd=str(self.repo), stdin=pack.stdout,
+                                 capture_output=True, env={k: v for k, v in env.items()
+                                                           if k != "GIT_ALTERNATE_OBJECT_DIRECTORIES"},
+                                 timeout=600)
+            pack.stdout.close()
+            err = pack.stderr.read() if pack.stderr else b""
+            code = pack.wait(timeout=600)
+        finally:
+            if pack.poll() is None:
+                pack.kill()
+        if code != 0 or idx.returncode != 0:
+            why = (err or idx.stderr or b"").decode("utf-8", "replace").strip()
+            raise GitError(f"could not take the session's commits: {why[-2000:] or 'pack failed'}")
+        if not complete():
+            raise GitError(f"the session's commit {tip[:12]} refers to objects that are missing or don't match "
+                           "their names")
+
 
     def worktree_intact(self, name: str) -> bool:
         """Whether worktree ``name``'s ``.git`` file still names the gitdir Workgang created (no refusal raised)."""

@@ -4,8 +4,10 @@ Docker or rootless Podman on Linux and macOS. Native Windows reports "sandboxed 
 ``restricted`` and ``trusted-local`` work there as usual. What the container gets:
 
 * the task worktree, read-write, at the same path as on the host (so paths in output and git's own files match);
-* the repository's shared git directory, read-write so the session can commit, with its ``config`` and ``hooks``
-  mounted read-only over it (both name programs that Workgang itself runs on the host);
+* the repository's shared git directory, **read-only** (security finding H2, T118), and, for a session in a task
+  worktree, a git directory of its own (``sandbox.gitdir``) mounted over the worktree's entry in it: the session
+  commits there, and Workgang takes its branch from it afterwards, so it can't move ``main``, other tasks' branches
+  or rollback tags, or change objects, ``config`` or hooks in the repository;
 * the paths in ``security.sandbox.read_paths`` (read-only) and ``security.sandbox.write_paths`` (read-write);
 * a private ``/tmp`` (tmpfs), also used as ``HOME``;
 * no network (``--network none``) when ``security.network = false``; the runtime's default network otherwise;
@@ -249,27 +251,27 @@ def user_args(rt: Runtime, ids: tuple[int, int] | None = None) -> list[str]:
     return ["--user", f"{ids[0]}:{ids[1]}"] if ids else []
 
 
-def git_mounts(worktree: Path, common_dir: Path | None) -> list[Mount]:
-    """The shared git directory a linked worktree points at: read-write (commits write objects and refs there),
-    with ``config`` and ``hooks`` read-only over it, because both name programs Workgang runs on the host."""
+def git_mounts(worktree: Path, common_dir: Path | None, own: Iterable[Mount] = ()) -> list[Mount]:
+    """The shared git directory a worktree points at, read-only (security finding H2): nothing in the container can
+    move a ref, write an object or change ``config`` or hooks there. That holds when it lies inside the worktree
+    (the primary checkout) too: the read-only mount goes over the worktree's. ``own`` are the mounts of the
+    session's own git directory (``gitdir.Shadow.mounts``), which go over it in turn."""
     if common_dir is None:
         return []
     common = str(common_dir)
-    if Path(common_dir).is_relative_to(Path(worktree)):
-        mounts: list[Mount] = []          # inside the worktree mount already
-    else:
-        mounts = [Mount(common, common)]
-    for name in ("config", "hooks"):
-        p = common_dir / name
-        if p.exists():
-            mounts.append(Mount(str(p), str(p), read_only=True))
-    return mounts
+    return [Mount(common, common, read_only=True), *own]
 
 
-def mounts_for(settings: Settings, worktree: Path, common_dir: Path | None) -> list[Mount]:
+def _inside(path: str, folder: Path) -> bool:
+    p = Path(os.path.realpath(path))
+    f = Path(os.path.realpath(folder))
+    return p == f or f in p.parents
+
+
+def mounts_for(settings: Settings, worktree: Path, common_dir: Path | None, own: Iterable[Mount] = ()) -> list[Mount]:
     worktree = Path(worktree)
     out = [Mount(str(worktree), str(worktree))]
-    out += git_mounts(worktree, common_dir)
+    out += git_mounts(worktree, common_dir, own)
     for p in settings.read_paths:
         mount_problem(p)
         q = os.path.expanduser(p)
@@ -277,6 +279,9 @@ def mounts_for(settings: Settings, worktree: Path, common_dir: Path | None) -> l
     for p in settings.write_paths:
         mount_problem(p)
         q = os.path.expanduser(p)
+        if common_dir is not None and _inside(q, Path(common_dir)):
+            raise ValueError(f"security.sandbox.write_paths can't include the repository's git directory or a "
+                             f"folder in it ({p}): the session could move main and other tasks' branches (H2)")
         out.append(Mount(q, q))
     for m in out:
         mount_problem(m.source)
@@ -297,6 +302,7 @@ class Launch:
     env: dict[str, str]
     name: str
     runtime: Runtime
+    shadow: Any = None      # the session's own git directory (``gitdir.Shadow``), which Workgang finishes afterwards
 
     def kill_argv(self) -> list[str]:
         return [self.runtime.path, "rm", "--force", self.name]
@@ -305,12 +311,14 @@ class Launch:
 def build(rt: Runtime, settings: Settings, command: list[str], *, worktree: Path, cwd: Path | None = None,
           env: Mapping[str, str] | None = None, common_dir: Path | None = None, task_id: str = "",
           interactive: bool = False, ids: tuple[int, int] | None = None,
-          host_env: Mapping[str, str] | None = None, name: str = "") -> Launch:
+          host_env: Mapping[str, str] | None = None, name: str = "", shadow: Any = None) -> Launch:
     """The ``docker run`` / ``podman run`` command that runs ``command`` confined to the worktree.
 
     ``env`` is the environment the session may see (already filtered by the profile); its names are passed with
     ``--env NAME`` and its values reach the runtime client through the process environment, never on the command
-    line. ``host_env`` (default: Workgang's) supplies what the client itself needs (``RUNTIME_ENV``)."""
+    line. ``host_env`` (default: Workgang's) supplies what the client itself needs (``RUNTIME_ENV``). ``shadow``
+    (``gitdir.Shadow``) gives a session in a task worktree its own git directory; without it the container can read
+    the repository's git directory but not write to it (gate commands, runs outside the engine)."""
     if not command:
         raise ValueError("no command to run in the sandbox")
     worktree = Path(worktree)
@@ -326,7 +334,8 @@ def build(rt: Runtime, settings: Settings, command: list[str], *, worktree: Path
     argv += ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "4096"]
     argv += user_args(rt, ids)
     argv += ["--tmpfs", f"{HOME_IN_CONTAINER}:rw,exec,mode=1777"]
-    for m in mounts_for(settings, worktree, common_dir):
+    own = shadow.mounts() if shadow is not None else ()
+    for m in mounts_for(settings, worktree, common_dir, own):
         argv += ["--mount", m.arg()]
     argv += ["--workdir", str(cwd)]
     names = container_env_names(env)
@@ -338,7 +347,7 @@ def build(rt: Runtime, settings: Settings, command: list[str], *, worktree: Path
     argv += [check_image(settings.image), *command]   # T120: an image name is never read as an option
     proc_env = {k: v for k, v in host_env.items() if k in RUNTIME_ENV}
     proc_env.update({n: env[n] for n in names})
-    return Launch(argv, proc_env, name, rt)
+    return Launch(argv, proc_env, name, rt, shadow)
 
 
 def kill(launch: Launch, run: Callable[..., Any] = subprocess.run) -> None:

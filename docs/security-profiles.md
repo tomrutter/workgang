@@ -20,7 +20,7 @@ can do that thing, even if Workgang would refuse a tool call that asks for it di
 | Platforms | All | All | Linux and macOS. On native Windows it is reported as "sandboxed profile unavailable" |
 | Agents | All | Claude; agent CLIs with a `restricted_command` | Agent CLIs (`type = "cli"`). Not the Claude backend yet |
 | Reading files | Anything you can read | Anything you can read | Only what is mounted, plus the image's own files |
-| Writing files | Anything you can write | File tools and visible shell writes stay in the worktree. Programs those commands start can write anywhere | Only the worktree, the shared git directory and `write_paths`. Anything else is written inside the container and discarded |
+| Writing files | Anything you can write | File tools and visible shell writes stay in the worktree. Programs those commands start can write anywhere | Only the worktree, the session's own git directory and `write_paths`. The repository's git directory is read-only. Anything else is written inside the container and discarded |
 | Environment variables | All of yours | A minimal set, plus the agent's credentials and `security.env` | The same set as restricted, without host-specific paths |
 | Network | On | On. With `security.network = false`, the network tools are off, but commands can still reach the network | With `security.network = false`, there is no network at all (`--network none`) |
 | Gate commands and command checks | On your machine, with your whole environment | On your machine, with the restricted environment | In the task's container, like the agent |
@@ -44,7 +44,7 @@ same confinement the session had (security finding H1):
   credentials and Workgang's own variables (its control key, tokens) are not passed. If your gate needs a variable
   such as `VIRTUAL_ENV` or `DATABASE_URL`, add it to `security.env`.
 - **sandboxed**: inside a container started the same way as the agent's: the worktree and the shared git directory
-  mounted at the same paths (taken from Workgang's record of the worktree, never from its `.git` file),
+  (read-only) mounted at the same paths (taken from Workgang's record of the worktree, never from its `.git` file),
   `read_paths` and `write_paths`, the `security.network` setting and the restricted environment passed by name.
   The command runs as `sh -c "<command>"`, so **the image must contain the tools your gate uses** (your test
   runner, `npm`, `make`). If the sandbox can't run (no runtime, no image, a changed `.git` file), the command does
@@ -99,9 +99,10 @@ program it starts**:
 
 - **Files it can see.** Only these host paths are mounted:
     - the task worktree, read-write, at the same path as on the host;
-    - the repository's shared git directory (`git rev-parse --git-common-dir`), read-write so the agent can commit;
-      its `config` file and `hooks` folder are mounted **read-only** over it, because both name programs Workgang
-      runs on your machine;
+    - the repository's shared git directory (`git rev-parse --git-common-dir`), **read-only**: nothing in the
+      container can move `main`, other tasks' branches or `workgang/pre-*` rollback tags, or change objects,
+      `config` or hooks there (security finding H2);
+    - the session's own git directory, read-write (see [Commits in the sandbox](#commits-in-the-sandbox));
     - `security.sandbox.read_paths` (read-only) and `security.sandbox.write_paths` (read-write);
     - a private `/tmp`, also used as `HOME`, which disappears when the container stops.
 
@@ -118,8 +119,8 @@ program it starts**:
   dropped, `no-new-privileges`, and at most 4096 processes.
 - **Clean-up.** Containers run with `--rm` and a `workgang.task=<id>` label. When a run is cancelled (timeout,
   take-over, cancel), Workgang removes the container as well as stopping the client.
-- **Gate commands and acceptance checks.** They run in a container of their own, with the same mounts, network
-  setting and environment as the agent's (see [Gate commands and acceptance checks](#gate-commands-and-acceptance-checks)).
+- **Gate commands and acceptance checks.** They run in a container of their own, with the same mounts (except the
+  session's own git directory: git is read-only for them), network setting and environment as the agent's (see [Gate commands and acceptance checks](#gate-commands-and-acceptance-checks)).
 - **No silent fallback.** If the profile is asked for (as `security.profile`, or under `kinds` or `tasks`) and
   the sandbox can't run, Workgang stops at start-up with "sandboxed profile unavailable" and the reason. The task
   page and the API show a session as sandboxed only while a sandbox is actually confining it.
@@ -130,9 +131,11 @@ program it starts**:
   runtime's default bridge network and can reach the internet and anything your machine can route to. On Docker
   Desktop (macOS) that includes services on your Mac through `host.docker.internal`, so Workgang's API may be
   reachable. Set `security.network = false` to cut the container off.
-- **The shared git directory.** The agent can write objects and refs in it, so it can move other branches,
-  including `main`, in the repository's refs. The merge gate still decides what Workgang lands, but a broken ref
-  is possible. It cannot change the repository's `config` or `hooks`.
+- **Staged changes.** What the agent staged but didn't commit is unstaged when the session ends (the files stay
+  as they are, and the merge gate commits them).
+- **A ref moved in the instant Workgang moves one itself.** The ref record takes a ref move Workgang makes as its
+  own; a move by something else in the same instant would be taken with it. With the read-only mount, a container
+  can't move refs at all.
 - **What you mount.** Anything in `read_paths` or `write_paths` is fully visible to the agent. Never mount your
   home folder, credentials or a runtime socket.
 - **The image.** Workgang runs the image you name and does not check it. Its own files, and anything it has
@@ -145,6 +148,41 @@ program it starts**:
   refused with an "unsupported" error (and `workgang doctor` warns). Use an agent CLI profile for sandboxed tasks,
   or set those task kinds to `restricted`.
 - **Native Windows.** There is no sandbox on native Windows in this version. Use `restricted` there.
+
+### Commits in the sandbox
+
+Because the repository's git directory is read-only in the container (security finding H2), Workgang gives each
+sandboxed session in a task worktree a git directory of its own, `<git dir>/workgang-sandbox/<task>`, and mounts it
+over the worktree's entry in the repository (`<git dir>/worktrees/<task>`, the folder the worktree's `.git` file
+names). It holds copies of the worktree's `HEAD`, index and `info`, the repository's `config`, `info`, hooks and refs
+as they were when the session started, and an empty object store that reads the repository's objects through
+`alternates`. The agent uses git as usual: `git log main`, `git commit`, `git rebase`. Whatever it does to refs,
+including `main`, happens only there.
+
+When the session ends (or is stopped), Workgang reads the commit the session's `HEAD` names from those files, without
+running git on them, copies the objects that commit needs into the repository with `git pack-objects | git
+index-pack` (every object is hashed again, so a file whose content doesn't match its name never gets in), checks that
+the commit is complete, and moves `workgang/<task>` to it with a compare-and-swap. Nothing else is taken, and the
+folder is deleted. If the commits can't be taken, the session fails, its files stay in the worktree, and the branch
+doesn't move. If Workgang stopped while a session ran, the next run of the task takes what that session left first.
+
+Gate commands and acceptance checks get no git directory of their own: git is read-only for them.
+`security.sandbox.write_paths` can't name the repository's git directory or a folder in it (Workgang refuses to
+start the container); a folder that holds the whole repository is allowed, because the read-only mount goes over it.
+
+**Landing checks Workgang's record of refs.** As a second line of defence, in case a mount is ever too broad,
+Workgang keeps a record of `main`, the `workgang/` branches and the `workgang/pre-*` tags while a sandboxed session
+runs, and every ref move Workgang makes itself (landings, rollback tags, other tasks' commits it takes) updates it.
+When the session ends, a ref that differs from the record moved without Workgang: the session fails, and the ref is
+written to `<git dir>/workgang-sandbox/refs-moved.json`. While an entry there is not back (the ref again holds what
+Workgang expected and no longer carries what was found), Workgang won't rebase onto main, land, or roll back main or
+that task's rollback tag, and it never lands a candidate that carries a commit that was found. The refusal says
+which refs moved and what Workgang expected. Branches of other tasks that are checked out in their own worktree and
+not running sandboxed are left out of the record, because their own (unsandboxed) sessions move them.
+
+If you moved one of those refs yourself while a sandboxed session ran (a commit on `main` by hand, say), delete
+`refs-moved.json` after checking. Otherwise put each ref back (`git update-ref <ref> <expected sha>`) and look at
+the commits that were found.
 
 ### Setting it up
 
