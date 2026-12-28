@@ -33,11 +33,13 @@ inbox answers come from the user, and `task_action` rejects, cancels and reopens
 waits and merge lock live in that process. Check before you change anything:
 
 ```bash
-curl -s http://127.0.0.1:8765/api/state | head -c 300
+curl -s http://127.0.0.1:8765/api/v1/ping
 ```
 
 The host and port come from `[server]` in `.workgang/config.toml` (default `127.0.0.1:8765`). If it
-has a `token`, send it as the `X-Workgang-Token` header.
+has a `token`, send it as the `X-Workgang-Token` header. Every change through the API (anything but
+`GET`) needs the **control key** `workgang serve` printed at start, in that same header: ask the user
+for it (or for `WORKGANG_CONTROL_KEY` to be set for the CLI), and never go looking for it.
 
 - **Serving:** read with either the CLI or the API, but make every change through the HTTP API (see
   [http-api.md](http-api.md)). A CLI command opens its own engine on the same database, and that
@@ -53,14 +55,14 @@ All CLI commands take `--repo PATH` (default: the current directory).
 
 | Question | CLI | API |
 |---|---|---|
-| Everything at a glance | `workgang status` | `GET /api/state` |
-| Full detail as JSON | `workgang status --json` | `GET /api/state` |
-| What waits on the user | `workgang inbox` | `GET /api/inbox` |
-| One task, with events and sessions | (read its spec file) | `GET /api/tasks/T3`, `/api/tasks/T3/events` |
-| A build task's diff | `git diff main...workgang/T3` | `GET /api/tasks/T3/diff` |
-| Notes between sessions | | `GET /api/notes?plan=P1` |
-| Spend | | `GET /api/ledger/costs`, `GET /api/caps` |
-| Is the setup healthy | `workgang doctor` | `GET /api/doctor` |
+| Everything at a glance | `workgang status` | `GET /api/v1/status` |
+| Full detail as JSON | `workgang status --json` | `GET /api/v1/status` |
+| What waits on the user | `workgang inbox` | `GET /api/v1/inbox` |
+| One task, with events and sessions | (read its spec file) | `GET /api/v1/tasks/T3`, `/api/v1/tasks/T3/events` |
+| A build task's diff | `git diff main...workgang/T3` | `GET /api/v1/tasks/T3/diff` |
+| Notes between sessions | | `GET /api/v1/notes?plan=P1` |
+| Spend | | `GET /api/v1/ledger/costs`, `GET /api/v1/caps` |
+| Is the setup healthy | `workgang doctor` | `GET /api/v1/doctor` |
 
 `.workgang/STATUS.md` is a generated readable snapshot. A task's finished outcome is under
 `## Outcome` in `.workgang/plans/P*/tasks/T*.md`, and the reasoning behind past answers is in
@@ -75,7 +77,8 @@ Questions, reviews and permission requests are the user's decisions. Show them t
 options, then respond with **their** answer. Don't answer, approve or grant on your own judgment,
 and don't pick an option because it looks safe. You may draft a suggested answer for them to accept.
 
-Respond with `workgang respond <item> '<json>'` or `POST /api/inbox/<item>/respond` with the JSON body:
+Respond with `workgang respond <item> '<json>'` or `POST /api/v1/inbox/<item>/respond` with
+`{"response": <json>}`, where `<json>` is:
 
 | Item type | Response |
 |---|---|
@@ -91,7 +94,7 @@ that session, which only works through the server's API.
 
 ## Act on a task
 
-`POST /api/tasks/<id>/action` with `{"action": "...", "text": "..."}`:
+`POST /api/v1/tasks/<id>/<action>` with `{"text": "..."}`:
 
 | Action | Effect |
 |---|---|
@@ -105,21 +108,22 @@ that session, which only works through the server's API.
 
 Reject, cancel and reopen throw work away or redo it, so confirm with the user first. To steer every
 running session at once (say, "main changed, rebase before you finish"), use
-`POST /api/broadcast` with `{"text": "..."}`.
+`POST /api/v1/broadcast` with `{"text": "..."}`.
 
 ## Mode, concurrency and money
 
-- Mode: `workgang mode attended|unattended|paused`, or `PUT /api/settings` with `{"mode": "..."}`.
-- Concurrency: `PUT /api/settings` with `{"max_parallel": 3}`.
-- Caps: `PUT /api/caps` with `{"mode": "unattended", "max_tasks": 10, "max_usd": 5}`; reset with
-  `POST /api/caps/reset` and `{"mode": "unattended"}`. Session budget:
+- Mode: `workgang mode attended|unattended|paused`, or `PUT /api/v1/mode` with `{"mode": "..."}`
+  (`POST /api/v1/pause` and `POST /api/v1/resume` for short).
+- Concurrency: `PUT /api/v1/parallel` with `{"max_parallel": 3}`.
+- Caps: `PUT /api/v1/caps` with `{"mode": "unattended", "max_tasks": 10, "max_usd": 5}`; reset with
+  `POST /api/v1/caps/reset` and `{"mode": "unattended"}`. Session budget:
   `{"session_budget_usd": 1.5}`.
 
 Raising caps, budgets or concurrency spends the user's money, so only do it when they ask.
 
 ## Roll back
 
-`GET /api/rollback` lists rollback points; `POST /api/rollback` with `{"task_id": "T3"}` resets main to
+`GET /api/v1/rollback` lists rollback points; `POST /api/v1/rollback` with `{"task_id": "T3"}` resets main to
 before T3's merge and reopens T3 and every task merged after it. This rewrites the local main branch:
 only on the user's explicit request, and never in pull-request mode (`git.land = "pr"`), where the
 user reverts the pull request on GitHub instead.
@@ -130,6 +134,6 @@ user reverts the pull request on GitHub instead.
   when a task merges. Don't commit to main or rebase it while tasks are `merging`; if you must change
   main, pause Workgang first (`paused` mode), and tell running sessions with a broadcast afterwards.
 - Edits to `.workgang/` spec files are only read on the next start of Workgang. While it is serving,
-  change specs with `PATCH /api/tasks/<id>` or `PATCH /api/plans/<id>` instead.
+  change specs with `PATCH /api/v1/tasks/<id>` or `PATCH /api/v1/plans/<id>` instead.
 - `.workgang/context/standing.md` is the user's standing guidance for every session; edit it only
   when they ask.

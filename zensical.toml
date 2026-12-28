@@ -31,6 +31,7 @@ nav = [
     "security-review.md",
     "ledger-and-caps.md",
     "metrics.md",
+    "api.md",
     "models-and-agents.md",
     "review-and-pull-requests.md",
     "messages-and-notes.md",
