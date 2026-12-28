@@ -107,6 +107,24 @@ Some allowed tools can run any program or write any file through an option, and 
 
 The write-scope check is a separate policy and applies under every profile: at merge time, the branch's diff must stay inside the task's write scope.
 
+### Changes to control files need your approval
+
+Some files change what later sessions, the merge gate or git may do once they reach main. A session could otherwise widen its own powers through them: a `SessionStart` hook in `.claude/settings.json` runs in every later session (and in your own Claude Code), and `.workgang/config.toml` sets the profile, the allowlists, `server.require_key` and the sandbox image. These are the **control files** (the list is `scopes.CONTROL_FILES`; case never counts):
+
+| Path | Why |
+|---|---|
+| `.claude/` (at any depth) | Claude Code settings: hooks, `env`, `apiKeyHelper`, MCP switches; commands and agents |
+| `.mcp.json` | MCP servers that Claude Code starts as processes |
+| `.workgang/`, except `.workgang/reviews/` | `config.toml`, and the context, plans and goals every briefing is built from |
+| `.gitattributes` (at any depth), `.gitmodules`, `.githooks/`, `.husky/` | git filters and merge drivers, submodule URLs, shared hooks |
+| `.github/workflows/` | CI that runs with the repository's secrets |
+
+When a task's branch changes any of them, the merge gate runs as usual and then waits. The task stays `merging`, and the inbox gets an **Approve changes to control files** item that lists the files and shows their diff. **Approve and land** lands the candidate you looked at. **Refuse** sends the task back to its session for a fix, with your note. There is nothing to waive, and only a person can answer: an agent relaying through MCP is refused, and a session can't reach the API. The approval covers exactly the content you saw. If the session changes those files again, or touches another control file, you are asked again. Your answer is recorded as evidence and as a `control_files` event in the task's history.
+
+A change that touches a control file is never treated as docs-only, so `gate.skip_for_docs_only` doesn't skip the gate commands for it, even though `.workgang/` changes otherwise count as documentation. `.workgang/reviews/` is left out because review, plan and grill sessions write their documents there.
+
+`security.sandbox.image` (for the coming `sandboxed` profile) must be an image name: it must start with a letter or digit and use only letters, digits and `. _ / : @ + -`. A name that starts with `-` (which a container runtime would read as an option such as `--privileged`), or that has whitespace or control characters, stops Workgang at start-up. The name is checked again wherever the image is used.
+
 ### Git hooks in task worktrees
 
 Workgang runs git itself in each task worktree: it commits what a session left uncommitted, rebases the branch at the merge gate and updates refs. Git runs hooks for those calls, as your user and with Workgang's whole environment. A relative `core.hooksPath` (husky's `.husky/_` is the common case) is resolved inside whichever checkout git runs in, so in a task worktree it would name hooks the session itself can write.
