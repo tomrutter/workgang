@@ -23,9 +23,12 @@
   ``security.sandbox.image``, a reachable runtime and Linux or macOS: without them a config that asks for it fails
   at start-up ("sandboxed profile unavailable"). Agent CLIs support it; the Claude backend doesn't yet.
 
-Under every profile, a session's shell commands and web fetches may not reach Workgang's own API (the server's
-port) or run the ``workgang`` CLI, so a session can't approve its own permission requests or waive its checks.
-These refusals, like the restricted profile's, come before the allowlist: no grant can lift them.
+Under every profile, a session's tool calls may not name Workgang's own API (the server's port, in a shell command
+or in any argument of a web, MCP or unknown tool, T124), run a network client that reads its URLs from a file
+(``curl -K``), or run the ``workgang`` CLI; under restricted, browser-automation MCP tools may not open a loopback
+address at all. These refusals, like the restricted profile's, come before the allowlist: no grant can lift them.
+They read text, so they are a speed bump, not a boundary: the per-run control key (T121) is what stops a session
+from approving its own permission requests or waiving its checks.
 
 The write-scope check against the real diff at merge time is a separate policy (``scopes``/the merge gate) and
 applies under every profile.
@@ -38,6 +41,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Mapping
 
 from . import permissions
+from .sandbox import DEFAULT_CPUS, DEFAULT_MEMORY, DEFAULT_READ_ONLY, limits_of
 
 PROFILES = ("trusted-local", "restricted", "sandboxed")
 AVAILABLE = ("trusted-local", "restricted")
@@ -72,6 +76,9 @@ class SecurityProfile:
     sandbox_runtime: str = "auto"
     sandbox_read: tuple[str, ...] = ()
     sandbox_write: tuple[str, ...] = ()
+    sandbox_memory: str = DEFAULT_MEMORY         # sandboxed: [security.sandbox] memory, cpus, read_only (L3, T127)
+    sandbox_cpus: float = DEFAULT_CPUS
+    sandbox_read_only: bool = DEFAULT_READ_ONLY
 
     @property
     def restricted(self) -> bool:
@@ -93,7 +100,16 @@ class SecurityProfile:
                    sandbox_image=str(raw.get("sandbox_image") or ""),
                    sandbox_runtime=str(raw.get("sandbox_runtime") or "auto"),
                    sandbox_read=tuple(str(x) for x in raw.get("sandbox_read") or ()),
-                   sandbox_write=tuple(str(x) for x in raw.get("sandbox_write") or ()))
+                   sandbox_write=tuple(str(x) for x in raw.get("sandbox_write") or ()),
+                   **_limits({"memory": raw.get("sandbox_memory", cls.sandbox_memory),
+                              "cpus": raw.get("sandbox_cpus", cls.sandbox_cpus),
+                              "read_only": raw.get("sandbox_read_only", cls.sandbox_read_only)}))
+
+
+def _limits(box: Mapping[str, Any]) -> dict[str, Any]:
+    """The sandbox limits of a ``[security.sandbox]``-shaped table as ``SecurityProfile`` fields."""
+    memory, cpus, read_only = limits_of(box)
+    return {"sandbox_memory": memory, "sandbox_cpus": cpus, "sandbox_read_only": read_only}
 
 
 def _check_name(where: str, name: Any) -> str:
@@ -136,6 +152,14 @@ def validate(data: Mapping[str, Any], user: Mapping[str, Any]) -> list[str]:
         warnings.append("security.profile isn't set, so sessions run as trusted-local: with your whole environment "
                         "and Claude Code's own read-only tools unchecked. Set security.profile = \"restricted\" (or "
                         "\"trusted-local\" to keep this and silence the warning) in .workgang/config.toml.")
+    # I3 (T127): a planning session picks the kind of every task it proposes, so a kind with a weaker profile is a
+    # route a planner could send work down. Proposals are drafts until a person approves them; say what to look for.
+    project = str(sec.get("profile", DEFAULT))
+    weaker = sorted(k for k, v in (sec.get("kinds") or {}).items() if PROFILES.index(v) < PROFILES.index(project))
+    if weaker:
+        warnings.append(f"security.kinds gives {', '.join(weaker)} task(s) a weaker profile than security.profile "
+                        f"({project}). Planning sessions choose the kind of each task they propose, so check the kind "
+                        "of every draft before you approve a plan, or set those kinds per task in [security.tasks].")
     return warnings
 
 
@@ -158,6 +182,9 @@ def check_image(image: Any, where: str = "security.sandbox.image") -> str:
     if not IMAGE_RE.fullmatch(image):
         raise ValueError(f"{where} = {image!r} is not an image name: use letters, digits and . _ / : @ + -, "
                          "starting with a letter or digit (at most 255 characters)")
+    from .sandbox import image_problem   # T125: and the reference grammar the runtimes use
+    if why := image_problem(image):
+        raise ValueError(f"{where} = {image!r} {why}")
     return image
 
 
@@ -188,7 +215,8 @@ def for_task(config: Any, task: Any = None) -> SecurityProfile:
                            sandbox_image=str(box.get("image") or ""),
                            sandbox_runtime=str(box.get("runtime") or "auto"),
                            sandbox_read=tuple(str(x) for x in box.get("read_paths") or ()),
-                           sandbox_write=tuple(str(x) for x in box.get("write_paths") or ()))
+                           sandbox_write=tuple(str(x) for x in box.get("write_paths") or ()),
+                           **_limits(box))
 
 
 def of(spec: Any) -> SecurityProfile:
@@ -237,34 +265,113 @@ def claude_env_names(config: Any) -> tuple[str, ...]:
 
 
 # ---- tool refusals no grant can lift ----------------------------------------------------------------------
-_LOOPBACK = r"(?:localhost|127(?:\.\d{1,3}){3}|\[?::1\]?|0\.0\.0\.0|\[?::\]?)"
+# Loopback names (and Docker's name for the host), as a word in a command line or a tool's arguments: localhost and
+# its subdomains, 127.x in any short form, ::1, IPv4-mapped 127.x, 0.0.0.0, 0x7f..., 2130706433 (T124).
+_LOOPBACK = (r"localhost|[\w-]+\.localhost|127(?:\.\d{1,3}){1,3}|0x7f[0-9a-f.x]*|2130706433|::1|"
+             r"::ffff:(?:127(?:\.\d{1,3}){3}|7f[0-9a-f]{2}:[0-9a-f]{1,4})|0\.0\.0\.0|host\.docker\.internal|"
+             r"ip6-localhost|ip6-loopback")
+# browser-automation MCP servers (their tool names): a browser carries your cookies for loopback hosts, whatever
+# the port, so these may not open a loopback address at all under restricted
+_BROWSER_SERVER = re.compile(r"browser|playwright|puppeteer|chrome|chromium|firefox|webdriver|selenium|devtools|webkit|"
+                             r"safari", re.I)
 
 
-def _api_pattern(profile: SecurityProfile) -> re.Pattern[str]:
-    host = re.escape(profile.api_host.strip("[]").lower()) if profile.api_host else "localhost"
-    port = int(profile.api_port)
-    # any host:port with the API's port ("http://box:8765", "localhost:8765"), or a loopback/bind host
-    # followed by the port as in ("127.0.0.1", 8765)
-    return re.compile(rf":{port}(?!\d)|(?:{_LOOPBACK}|{host})['\"]?\s*,\s*{port}(?!\d)", re.I)
+def _browser_tool(tool: str) -> bool:
+    """An MCP tool of a browser-automation server (by the server's name), or any MCP tool named ``browser_*``."""
+    parts = tool.split("__")
+    return len(parts) >= 3 and parts[0] == "mcp" and (bool(_BROWSER_SERVER.search(parts[1]))
+                                                      or parts[2].lower().startswith("browser_"))
+
+
+# tools whose arguments never reach the network: file tools, searches of the worktree, coordination, sub-agents
+# (their own tool calls are checked one by one) and Workgang's own MCP tools
+_NO_NETWORK_ARGS = (permissions.NO_PROMPT_TOOLS - {"ReadMcpResourceTool", "ListMcpResourcesTool"}) \
+    | permissions.WRITE_TOOLS | COORDINATION_TOOLS
+
+
+def _hosts(profile: SecurityProfile) -> str:
+    bind = profile.api_host.strip("[]").lower() if profile.api_host else ""
+    return rf"(?:{_LOOPBACK}{'|' + re.escape(bind) if bind else ''})"
+
+
+def _api_patterns(profile: SecurityProfile) -> list[re.Pattern[str]]:
+    port, hosts = int(profile.api_port), _hosts(profile)
+    host = rf"(?<![\w.-]){hosts}\.?\]?(?![\w-])"
+    return [
+        re.compile(rf":0*{port}(?!\d)"),                                    # any host:8765 (also :08765)
+        # a loopback or bind host and the port as a separate word anywhere: "nc localhost 8765", "--port 8765",
+        # ("127.0.0.1", 8765), {"host": "127.0.0.1", "port": 8765}, "P=8765; curl localhost:$P"
+        re.compile(rf"{host}[\s\S]*(?<![\w.]){'0*'}{port}(?![\w.])|(?<![\w.])0*{port}(?![\w.])[\s\S]*{host}", re.I),
+        # a loopback or bind host with a port the check can't read: localhost:$P, localhost:%P%, ("localhost", port)
+        re.compile(rf"{host}(?::['\"]?(?:\$|%[A-Za-z_])|['\"]\s*,\s*[A-Za-z_][\w.]*\s*[)\]])", re.I),
+    ]
+
+
+def _variable_port(cmd: str, profile: SecurityProfile) -> str:
+    """A network client (launched ones included) given a loopback or bind host and a port in a variable
+    (``nc 127.0.0.1 $P``, ``telnet localhost %P%``), or ""."""
+    host = re.compile(rf"{_hosts(profile)}\.?", re.I)
+    for ws in permissions._command_words(cmd):
+        name, args = permissions.command_name(ws)
+        if name in permissions.NETWORK_COMMANDS | {"socat"} and any(host.fullmatch(a.strip("[]")) for a in args) \
+                and any(a.startswith(("$", "%")) for a in args):
+            return " ".join(ws)
+    return ""
+
+
+def api_text(tool: str, args: Mapping[str, Any]) -> str:
+    """The text of a tool call the API check reads: a shell command, or every argument (nested ones too) of any
+    other tool that could reach the network (web tools, other MCP servers, tools Workgang doesn't know)."""
+    if tool == "Bash":
+        return str(args.get("command", ""))
+    if tool in _NO_NETWORK_ARGS or tool.startswith("mcp__workgang__"):
+        return ""
+    import json
+    return json.dumps(dict(args), ensure_ascii=False, default=str)
 
 
 def targets_api(text: str, profile: SecurityProfile) -> bool:
-    """Does a command line or URL name Workgang's API (the server's port)?"""
-    return bool(text) and bool(_api_pattern(profile).search(text))
+    """Does a command line or a tool's arguments name Workgang's API: the server's port on any host, a loopback or
+    bind host with that port anywhere, or with a port it can't read? A heuristic over text, not a boundary: the
+    control key is what guards the API (T121)."""
+    return bool(text) and any(p.search(text) for p in _api_patterns(profile))
+
+
+def names_loopback(text: str, profile: SecurityProfile) -> bool:
+    """Does ``text`` name a loopback (or the server's bind) host at all, on any port?"""
+    return bool(text) and bool(re.search(rf"(?<![\w.-]){_hosts(profile)}\.?\]?(?![\w-])", text, re.I))
+
+
+def shell_tool(tool: str, args: Mapping[str, Any] | None) -> bool:
+    """A tool that runs a command line: ``Bash``, and any other tool that takes a ``command`` string (Claude Code's
+    ``PowerShell`` tool, an MCP server's shell tool). Security finding I4 (T127): the command checks below key on
+    what a call does, not on the tool being called ``Bash``. Workgang's own MCP tools are not shells."""
+    if tool == "Bash":
+        return True
+    return (not tool.startswith("mcp__workgang__") and isinstance((args or {}).get("command"), str)
+            and tool not in permissions.FILE_TOOLS)
 
 
 def refusal(profile: SecurityProfile, tool: str, args: Mapping[str, Any], cwd: Any) -> str:
     """Why the profile refuses this call outright (no permission request, no grant can lift it), or ""."""
+    if tool != "Bash" and shell_tool(tool, args):   # I4 (T127): another shell gets the same command checks as Bash
+        return refusal(profile, "Bash", args, cwd)
     args = dict(args or {})
     cmd = str(args.get("command", "")) if tool == "Bash" else ""
-    url = str(args.get("url") or "") if tool == "WebFetch" else ""
-    if targets_api(cmd or url, profile):
+    text = api_text(tool, args)
+    if targets_api(text, profile) or (cmd and _variable_port(cmd, profile)):
         return (f"sessions can't call Workgang's own API (port {profile.api_port}); use the Workgang tools, and "
                 "leave approvals to the user")
+    if cmd and (part := permissions.hidden_target(cmd)):
+        return (f"sessions can't run a network client that reads where to connect from a file ({part}): Workgang "
+                "can't check it isn't its own API; put the URL on the command line")
     if cmd and (part := permissions.runs_workgang(cmd)):
         return f"sessions can't run the workgang CLI ({part}); use the Workgang tools"
     if not profile.restricted:
         return ""
+    if _browser_tool(tool) and names_loopback(text, profile):
+        return (f"under the {profile.name} profile a browser tool may not open a loopback address ({tool}): your "
+                "browser's cookies for it would come along, whatever the port")
     if cmd and (why := permissions.risky_command(cmd)):
         return (f"the {profile.name} profile refuses forms of commands that can run any program or write any file: "
                 f"{why}")
@@ -279,7 +386,8 @@ def refusal(profile: SecurityProfile, tool: str, args: Mapping[str, Any], cwd: A
         target = next((args[k] for k in ("file_path", "notebook_path", "path") if isinstance(args.get(k), str)), None)
         if target is not None and not permissions.inside(target, cwd):
             return f"the {profile.name} profile writes only inside the task worktree: {target}"
-    if cmd and cwd is not None and (outside := permissions.outside_writes(cmd, cwd)):
+    # variables in a write target are expanded as the session would see them: its own (restricted) environment
+    if cmd and cwd is not None and (outside := permissions.outside_writes(cmd, cwd, filtered_env(profile))):
         return (f"the {profile.name} profile writes only inside the task worktree; this command writes or moves to "
                 f"{outside[0]}")
     return ""
@@ -482,5 +590,7 @@ def effective(engine: Any, task: Any, base_env: Mapping[str, str] | None = None)
                   "checked": per_call},
         "env": _env_view(engine, task, profile, backend, base_env),
         "grants": grants,
-        "always_refused": [f"Workgang's own API (port {profile.api_port})", "the workgang CLI"] if per_call else [],
+        "always_refused": [f"Workgang's own API (port {profile.api_port}) named in any tool call",
+                           "network clients that read their URLs from a file (curl -K, wget -i)",
+                           "the workgang CLI"] if per_call else [],
     }
