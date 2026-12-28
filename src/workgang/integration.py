@@ -449,7 +449,7 @@ class Integrator:
                 continue
             if faults._armed:
                 faults.point("integration.gate.during", argv=cmd, cwd=str(cwd))
-            r = evidence.run_command(cmd, cwd, self.timeout(), confine)
+            r = evidence.redacted(self.store, evidence.run_command(cmd, cwd, self.timeout(), confine))
             rel = ""
             try:
                 folder = self.log_dir(op_id)

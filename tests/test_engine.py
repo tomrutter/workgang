@@ -147,12 +147,54 @@ def test_permission_request_and_grant(engine):
         (item,) = engine.store.inbox()
         assert item.type == InboxType.PERMISSION
         assert item.payload["suggest"] == "Bash(make clean*)"
-        await engine.respond(item.id, {"decision": "always"})
+        await engine.respond(item.id, {"decision": "always", "scope": "project"})
         await engine.wait_idle()
 
     run(go())
     assert engine.store.task(t.id).status == Status.DONE
-    assert engine.granted_patterns() == {"build": ["Bash(make clean*)"]}   # "always": every build task, as before
+    assert engine.granted_patterns() == {"build": ["Bash(make clean*)"]}   # a project grant: every build task
+
+
+def test_always_without_a_scope_grants_this_task_only(engine):
+    """T122 (security finding M1): "always" defaults to the narrowest scope, the task, not every task of the kind."""
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Clean", "build", "fake: permission make clean")
+    other = engine.create_task(p.id, "Other", "build", "fake: permission make clean", depends_on=[t.id])
+
+    async def go():
+        await engine.wait_idle()
+        (item,) = engine.store.inbox()
+        await engine.respond(item.id, {"decision": "always"})
+        (g,) = engine.list_grants(task_id=t.id)
+        assert g["scope"] == "task" and g["scope_ref"] == t.id and g["pattern"] == "Bash(make clean*)"
+        await engine.wait_idle()
+
+    run(go())
+    assert engine.store.task(t.id).status == Status.DONE
+    assert engine.granted_patterns() == {}                                  # nothing project-wide
+    assert engine.store.task(other.id).status == Status.NEEDS_INPUT        # the next task still asks
+
+
+def test_a_session_cannot_steer_the_suggested_grant(engine):
+    """T122: a command made of glob characters (``[!z]*``) used to be suggested as ``Bash([!z]**)``, which matches
+    nearly every command, one click from a grant. Nothing the session wrote is used as a glob now."""
+    import pytest
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Steer", "build", "fake: permission [!z]*")
+
+    async def go():
+        await engine.wait_idle()
+        (item,) = engine.store.inbox()
+        assert item.payload["suggest"] == ""
+        with pytest.raises(ValueError, match="too broad"):          # falling back to the command itself fails too
+            await engine.respond(item.id, {"decision": "always"})
+        for broad in ("Bash([!z]**)", "Bash(*-*)", "Bash(*;*)"):
+            with pytest.raises(ValueError, match="too broad"):
+                await engine.respond(item.id, {"decision": "always", "pattern": broad})
+        assert engine.store.inbox_item(item.id).open and engine.store.grants() == []
+
+    run(go())
+    assert engine.store.task(t.id).status == Status.NEEDS_INPUT
 
 
 def test_gate_failure_fix_loop_then_error(engine, repo):
@@ -1200,6 +1242,27 @@ def test_gate_runs_command_checks_and_stores_evidence_bound_to_the_candidate(eng
     assert gate["data"]["checks"] == {"tests": "passed", "lint": "failed"} and "lint" in gate["reason"]
     states = {s["id"]: s["state"] for s in engine.acceptance_status(t.id)}
     assert states == {"tests": "passed", "lint": "failed", "sign-off": "none"}
+
+
+def test_gate_evidence_keeps_no_secret_the_check_printed(engine, repo, tmp_path, monkeypatch):
+    """T126 (finding M5): a check that prints the environment or a .env file leaves no key in the evidence row,
+    its log file or the events; a security.env value is redacted whatever its name."""
+    monkeypatch.setenv("DATABASE_URL", "postgres://app@db.internal:5432/prod")
+    engine.config.data.setdefault("security", {})["env"] = ["DATABASE_URL"]
+    stripe = "sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc"
+    script = tmp_path / "leak.py"
+    script.write_text("import os\nprint('DATABASE_URL=' + os.environ['DATABASE_URL'])\n"
+                      f"print('STRIPE_SECRET_KEY={stripe}')\nprint('DB_PASSWORD=hunter2hunter2')\nprint('3 passed')\n")
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f",
+                           acceptance=[{"id": "tests", "command": f'"{sys.executable}" "{script}"'}])
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE
+    (row,) = engine.store.evidence(t.id)
+    log = (repo / row["log_path"]).read_text(encoding="utf-8")
+    for text in (row["output"], log, json.dumps(engine.store.events(t.id))):
+        assert "db.internal" not in text and stripe not in text and "hunter2hunter2" not in text
+    assert "[redacted:env:DATABASE_URL]" in log and "[redacted:stripe_key]" in row["output"] and "3 passed" in log
 
 
 def test_amending_the_branch_makes_evidence_stale(engine, repo, tmp_path):
@@ -2607,7 +2670,8 @@ def test_control_files_list():
     assert scopes.control_files([".Workgang/Reviews/T1.md"]) == [".Workgang/Reviews/T1.md"]   # exemption keeps case
 
 
-@pytest.mark.parametrize("image", ["--privileged", "-v/:/host", "ok image", "img\x00", "img\n", " img", ""])
+@pytest.mark.parametrize("image", ["--privileged", "-v/:/host", "ok image", "img\x00", "img\n", " img", "",
+                                   "Acme/App", "img@sha256:abc", "img:a:b"])   # T125: the reference grammar
 def test_unsafe_sandbox_image_name_is_refused(repo, image):
     from workgang import profiles
     from workgang.config import Config
@@ -2620,14 +2684,57 @@ def test_unsafe_sandbox_image_name_is_refused(repo, image):
         profiles.sandbox_image(Config({"security": {"sandbox": {"image": image}}}))
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the sandboxed profile is unavailable on native Windows")
+def test_sandbox_mounts_that_reach_a_runtime_socket_stop_the_config_and_the_session(engine, repo, tmp_path,
+                                                                                    monkeypatch):
+    """T125 (finding M4): a mount that holds a runtime socket (your home, Docker Desktop's folder, either through a
+    symlink or in another case) stops Workgang at config load, and a sandboxed session given one after load never
+    reaches the container runtime: the session fails instead."""
+    from workgang import sandbox
+    from workgang.config import Config
+    home = tmp_path / "home" / "alice"
+    (home / ".docker" / "run").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    link = tmp_path / "data"
+    link.symlink_to(home / ".docker", target_is_directory=True)
+    cfg = repo / ".workgang" / "config.toml"
+    base = cfg.read_text(encoding="utf-8")
+    for bad in (str(home), str(home / ".docker"), str(home / ".Docker" / "run"), str(link)):
+        cfg.write_text(base + '[security]\nprofile = "restricted"\n[security.sandbox]\n'
+                       f'read_paths = {json.dumps([bad])}\n', encoding="utf-8")
+        with pytest.raises(ValueError, match="socket|home folder"):
+            Config.load(repo)
+    cfg.write_text(base, encoding="utf-8")
+
+    launches = tmp_path / "launches.txt"
+    fake = tmp_path / "fake-docker"
+    fake.write_text(f"#!{sys.executable}\nimport sys\nopen({str(launches)!r}, 'a').write(' '.join(sys.argv) + '\\n')\n",
+                    encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setattr(sandbox, "_platform", lambda: "linux")
+    monkeypatch.setattr(sandbox, "detect", lambda *a, **k: (sandbox.Runtime("docker", str(fake)), ""))
+    sandbox.clear_cache()
+    engine.config.data["security"] = {"profile": "sandboxed", "sandbox": {"image": "example.org/agent:1",
+                                                                          "read_paths": [str(link)]}}
+    engine.config.data["agents"] = {"box": {"type": "cli", "command": ["agent", "{prompt}"]}}
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Boxed", "build", "", agent="box")
+    run(engine.wait_idle())
+    sandbox.clear_cache()
+    assert engine.store.task(t.id).status != Status.DONE
+    assert not launches.exists() or " run " not in launches.read_text()
+    reasons = json.dumps([e["data"] for e in engine.store.events(t.id)])
+    assert "container runtime socket" in reasons
+
+
 def test_safe_sandbox_image_name_loads(repo):
     from workgang import profiles
     from workgang.config import Config
+    image = "ghcr.io/acme/dev:1.2@sha256:" + "ab" * 32
     (repo / ".workgang").mkdir(exist_ok=True)
     (repo / ".workgang" / "config.toml").write_text(
-        '[security]\nprofile = "restricted"\n[security.sandbox]\nimage = "ghcr.io/acme/dev:1.2@sha256:abc"\n',
-        encoding="utf-8")
-    assert profiles.sandbox_image(Config.load(repo)) == "ghcr.io/acme/dev:1.2@sha256:abc"
+        f'[security]\nprofile = "restricted"\n[security.sandbox]\nimage = "{image}"\n', encoding="utf-8")
+    assert profiles.sandbox_image(Config.load(repo)) == image
     assert profiles.sandbox_image(Config({})) == ""
 
 
@@ -3053,3 +3160,46 @@ def test_scheduler_loop_stops_when_cancelled_as_it_wakes(engine):
         done, _ = await asyncio.wait([task], timeout=5)
         assert done, "the scheduler loop ignored the cancel"
     run(go())
+
+
+def test_restricted_session_cannot_write_outside_through_variables_or_fd_redirection(engine, tmp_path, monkeypatch):
+    """Security finding M2 (T123): ``>& file``, ``$HOME``, ``%USERPROFILE%``, an unknown variable and an attached
+    ``-o<path>`` are refused outright under restricted (no inbox item, no grant could lift them)."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    engine.config.data["security"] = {"profile": "restricted"}
+    p = plan_of(engine)
+    cmds = ["cat README.md >& ~/.profile", "mkdir -p $HOME/.config/autostart", 'cat x > "$HOME/.bashrc"',
+            "dir > %USERPROFILE%\\x", "X=/etc; touch $X/y", f"sort -o{home.as_posix()}/s README.md"]
+    t = engine.create_task(p.id, "Outside", "build",
+                           "\n".join(f"fake: permission {c}" for c in cmds) + "\nfake: permission git status")
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE
+    assert not [i for i in engine.store.inbox() if i.type == InboxType.PERMISSION]
+    uses = [e["data"] for e in engine.store.events(t.id) if e["type"] == "tool_use"]
+    denied = [u for u in uses if u.get("decision") == "denied"]
+    assert len(denied) == len(cmds)
+    assert all("writes only inside the task worktree" in str(u) for u in denied), denied
+    assert any(u.get("decision") == "allowed" and "git status" in u.get("summary", "") for u in uses)
+    assert list(home.iterdir()) == []
+
+
+def test_session_cannot_reach_the_api_through_nc_variables_config_files_or_mcp_tools(engine):
+    """Security finding M3 (T124): under every profile, the API's port in any form, a curl config file and an MCP
+    tool aimed at the API are refused outright, so no permission request reaches the inbox for them."""
+    port = int(engine.config.get("server.port") or 8765)
+    p = plan_of(engine)
+    lines = [f"fake: permission nc localhost {port}", f"fake: permission telnet 127.0.0.1 {port}",
+             f"fake: permission P={port}; curl localhost:$P/api/inbox/1/respond", "fake: permission curl -K req.cfg",
+             f'fake: tool mcp__playwright__browser_navigate {{"url": "http://127.0.0.1:{port}/"}}',
+             f'fake: tool mcp__sockets__connect {{"host": "localhost", "port": {port}}}']
+    t = engine.create_task(p.id, "API", "build", "\n".join(lines) + "\nfake: permission git status")
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE
+    assert not [i for i in engine.store.inbox() if i.type == InboxType.PERMISSION]
+    uses = [e["data"] for e in engine.store.events(t.id) if e["type"] == "tool_use"]
+    denied = [u for u in uses if u.get("decision") == "denied"]
+    assert len(denied) == len(lines), denied
+    assert any(u.get("decision") == "allowed" and "git status" in u.get("summary", "") for u in uses)

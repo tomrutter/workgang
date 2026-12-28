@@ -22,7 +22,7 @@ import re
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from . import scopes
 
@@ -37,8 +37,8 @@ NO_PROMPT_TOOLS = {"Read", "Glob", "Grep", "LS", "NotebookRead", "TodoWrite", "T
                    "TaskOutput", "BashOutput", "KillShell", "KillBash", "ToolSearch", "ExitPlanMode",
                    "EnterPlanMode", "ListMcpResourcesTool", "ReadMcpResourceTool", "TaskCreate", "TaskGet",
                    "TaskList", "TaskUpdate", "TaskStop"}
-# sub-command separators: && || ; | newlines, and a lone & (not the & of 2>&1, &> or |&)
-_SPLIT = re.compile(r"\s*(?:&&|\|\||;|\||\r?\n|\r|(?<![<>&|])&(?![&>]))\s*")
+# sub-command separators: && || ; | newlines, and a lone & (not the & of 2>&1, &> or |&, nor the | of >|)
+_SPLIT = re.compile(r"\s*(?:&&|\|\||;|(?<!>)\||\r?\n|\r|(?<![<>&|])&(?![&>]))\s*")
 _SUBST = ("$(", "`", "<(", ">(")
 _PAT = re.compile(r"^(?P<tool>[\w*]+)(?:\((?P<arg>.*)\))?$")
 
@@ -297,25 +297,42 @@ def request_payload(tool: str, args: dict[str, Any], reason: str, root: Path | N
     return payload
 
 
+def _literal_word(w: str) -> bool:
+    """Can ``w`` go into a suggested pattern as itself (no glob characters a session could plant)?"""
+    return bool(w) and not any(c in w for c in "*?" + _CLASS_CHARS)
+
+
 def suggest_pattern(tool: str, args: dict[str, Any], root: Path | None = None) -> str:
     """A reasonable persistent-grant pattern for a refused call: the command's first one or two words, the
-    file itself, or the URL's site. The user can edit it before granting."""
+    file itself, or the URL's site. The user can edit it before granting. The session chose the command, so
+    nothing it wrote is used as a glob (T122): a word with ``*``, ``?``, ``[``, ``]`` or ``!`` ends the stem, and
+    "" (nothing suggested) comes back when no narrow pattern is left."""
+    out = ""
     if tool == "Bash":
         first = (split_command(str(args.get("command", ""))) or [""])[0]
-        words = first.split()
-        stem = " ".join(words[:2]) if len(words) > 1 and not words[1].startswith("-") else (words[0] if words else "")
-        return f"Bash({stem}*)"
-    target = _file_arg(args)
-    if target is not None:
+        ws = first.split()
+        stem: list[str] = []
+        for w in ws[:2]:
+            if not _literal_word(w) or (stem and w.startswith("-")):
+                break
+            stem.append(w)
+        out = f"Bash({' '.join(stem)}*)" if stem else ""
+    elif (target := _file_arg(args)) is not None:
         rel = _rel_target(target, root) if root is not None else _norm(target)
-        if rel:
-            return f"{tool}({rel})"
-    url = args.get("url")
-    if isinstance(url, str):
+        if rel and _literal_word(rel):
+            out = f"{tool}({rel})"
+    elif isinstance(url := args.get("url"), str):
         m = re.match(r"^(https?://[^/?#]+)", url)
-        if m:
-            return f"{tool}({m.group(1)}/*)"
-    return tool
+        if m and _literal_word(m.group(1)):
+            out = f"{tool}({m.group(1)}/*)"
+    else:
+        out = tool
+    if not out:
+        return ""
+    try:
+        return validate_pattern(out)
+    except ValueError:
+        return ""
 
 
 # ==== grants (T31) ==============================================================================
@@ -374,9 +391,43 @@ class Grant:
         return {**asdict(self), "state": self.state(now)}
 
 
+# fnmatch reads [...] (and [!...]) as a character class: ``Bash([!z]**)`` matches nearly every command, so a grant's
+# glob may use only * and ? (T122, security finding M1)
+_CLASS_CHARS = "[]!"
+_WILD = re.compile(r"[*?]")
+_PROGRAM = re.compile(r"[^\W_]")                     # a letter or digit (any script)
+_PROGRAM_WORD = re.compile(r"[\w.~/\\:+@-]+")       # how a program name or path is spelt
+
+
+def _broad(ptool: str, parg: str) -> str:
+    """Why a grant's glob covers (nearly) everything its tool could do, or "". Judged by what the pattern covers,
+    not how it looks: it may glob only with * and ?, a Bash pattern must start with the program it runs, spelt out
+    (assignments like ``CI=1`` before it are fine; a wildcard straight after the name needs two letters or digits
+    before it), and a file pattern must spell part of a name, not only punctuation."""
+    if any(c in parg for c in _CLASS_CHARS):
+        return "uses [ ] or !, which glob a whole class of characters; grants glob only with * and ?"
+    if ptool == "Bash":
+        literal = _WILD.split(parg, maxsplit=1)[0]
+        wild = literal != parg
+        ws = literal.split()
+        done = len(ws) - (1 if wild and ws and not literal[-1:].isspace() else 0)   # words not cut by a wildcard
+        i = 0
+        while i < done and _ASSIGN.match(ws[i]):
+            i += 1
+        program = ws[i] if i < len(ws) else ""
+        whole = i < done                                   # ``R CMD*`` names R; ``a*`` is any program starting with a
+        if (not program or program.startswith("-") or not _PROGRAM_WORD.fullmatch(program)
+                or len(_PROGRAM.findall(program)) < (1 if whole else 2)):
+            return "doesn't start with the program it runs; spell the command's name before any wildcard"
+        return ""
+    if ptool in WRITE_TOOLS and not any(re.search(r"[^\W_]{2,}", piece) for piece in _WILD.split(parg)):
+        return "doesn't spell a file or folder name (two letters or digits in a row, outside the wildcards)"
+    return ""
+
+
 def validate_pattern(pattern: str) -> str:
     """A persistent grant's pattern, stripped, or ValueError when it is too broad to grant: a wildcard tool
-    name, all of Bash, or every file a write tool could touch."""
+    name, all of Bash, every file a write tool could touch, or a glob that covers nearly everything (:func:`_broad`)."""
     pattern = str(pattern or "").strip()
     m = _PAT.match(pattern)
     if not m:
@@ -384,10 +435,12 @@ def validate_pattern(pattern: str) -> str:
     ptool, parg = m.group("tool"), m.group("arg")
     if any(c in ptool for c in "*?["):
         raise ValueError("a grant names one tool, without wildcards")
+    example = 'Bash(make test*)' if ptool == 'Bash' else ptool + '(docs/*.md)'
     if ptool == "Bash" or ptool in WRITE_TOOLS:
         if parg is None or not parg.replace("*", "").replace("?", "").strip(" /."):
-            raise ValueError(f"{pattern!r} is too broad: name the command or file, e.g. "
-                             f"{'Bash(make test*)' if ptool == 'Bash' else ptool + '(docs/*.md)'}")
+            raise ValueError(f"{pattern!r} is too broad: name the command or file, e.g. {example}")
+    if parg is not None and (why := _broad(ptool, parg)):
+        raise ValueError(f"{pattern!r} is too broad: it {why}, e.g. {example}")
     return pattern
 
 
@@ -437,7 +490,8 @@ NETWORK_COMMANDS = {"curl", "wget", "nc", "ncat", "netcat", "telnet", "ssh", "sc
 GIT_NETWORK = {"clone", "fetch", "pull", "push", "ls-remote", "submodule"}
 GIT_READ = {"status", "diff", "log", "show", "ls-files", "rev-parse", "blame", "grep", "branch", "describe",
             "cat-file", "ls-tree", "shortlog"}
-_REDIRECT_TARGET = re.compile(r"(?:\d*|&)>>?\|?\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>()]+)")
+# a redirection and its target: > >> >| &> &>> <> and >&file (but not the fd duplication of >&2, 2>&1 or >&-)
+_REDIRECT_TARGET = re.compile(r"(?:\d*|&)(?:>>?|<>)(?P<op>[|&])?\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>()]+)")
 _DISCARD = {"/dev/null", "nul", "/dev/stdout", "/dev/stderr", "$null"}
 _ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _LAUNCHERS = {"uv", "uvx", "pipx", "npx", "poetry", "pdm", "hatch", "rye", "py", "python", "python3", "env"}
@@ -919,14 +973,84 @@ def risky_command(cmd: str) -> str:
     return problem
 
 
-def _outside(target: str, root: Path) -> bool:
-    """Is ``target`` (absolute, ``~``-relative or relative to the worktree) outside ``root``? Targets with
-    variables can't be resolved and count as inside (the heuristic's known gap)."""
+# variables in a write target (T123, security finding M2): $NAME, ${NAME}, $env:NAME (PowerShell), %NAME% (cmd)
+_VAR_REF = re.compile(r"\$\{(?P<brace>[A-Za-z_][A-Za-z0-9_]*)\}|\$env:(?P<ps>[A-Za-z_][A-Za-z0-9_]*)"
+                      r"|\$(?P<sh>[A-Za-z_][A-Za-z0-9_]*)|%(?P<cmd>[A-Za-z_][A-Za-z0-9_()]*)%", re.I)
+_WINDOWS_ABS = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
+_UNEXPANDED = re.compile(r"\$|%[^%\s]+%")
+
+
+def _lookup(env: Mapping[str, str], name: str, fold: bool) -> str | None:
+    if name in env:
+        return env[name]
+    if fold or os.name == "nt":            # cmd and PowerShell variables ignore case; so does Windows
+        low = name.lower()
+        return next((v for k, v in env.items() if k.lower() == low), None)
+    return None
+
+
+def expand_target(target: str, root: Path, env: Mapping[str, str] | None = None) -> str | None:
+    """A write target with ``~``, ``$HOME``, ``${HOME}``, ``$env:USERPROFILE``, ``%USERPROFILE%`` and the session's
+    other variables expanded from ``env`` (the environment the session runs with), ``$PWD``/``%CD%`` as the
+    worktree; None when it names a variable the session's environment doesn't have (``$X`` set earlier on the
+    command line, ``$1``, ``${X:-y}``): the caller treats that as outside. ``$PWD`` stands for the worktree because
+    a ``cd`` out of it is refused."""
+    env = os.environ if env is None else env
+    missing = False
+
+    def repl(m: re.Match[str]) -> str:
+        nonlocal missing
+        name = m.group("brace") or m.group("ps") or m.group("sh") or m.group("cmd")
+        here = name.upper() == "CD" if m.group("cmd") else (name.upper() if m.group("ps") else name) == "PWD"
+        if here:
+            return str(root)
+        value = _lookup(env, name, fold=bool(m.group("ps") or m.group("cmd")))
+        if value is None:
+            missing = True
+            return ""
+        return value
+
+    t = _VAR_REF.sub(repl, target)
+    if missing or _UNEXPANDED.search(t):
+        return None
+    if t == "~" or t.startswith(("~/", "~\\")):
+        home = _lookup(env, "HOME", False) or _lookup(env, "USERPROFILE", True)
+        if not home:
+            return None
+        t = home + t[1:]
+    elif t.startswith("~"):
+        t2 = os.path.expanduser(t)          # ~user
+        if t2 == t:
+            return None
+        t = t2
+    return t
+
+
+def _glob_base(t: str) -> str:
+    """The fixed folder a glob target starts from (``/tmp/*`` -> ``/tmp/``, ``*.pyc`` -> ``""``), or ``t``."""
+    m = re.search(r"[*?\[]", t)
+    if not m:
+        return t
+    head = t[:m.start()]
+    cut = max(head.rfind("/"), head.rfind("\\"))
+    return head[:cut + 1] if cut >= 0 else ""
+
+
+def _outside(target: str, root: Path, env: Mapping[str, str] | None = None) -> bool:
+    """Is ``target`` (absolute, ``~``-relative or relative to the worktree) outside ``root``? Variables are expanded
+    from the session's environment (:func:`expand_target`); one it can't expand counts as outside, and a glob is
+    judged by the folder it starts from."""
     t = target.strip()
-    if not t or t.lower() in _DISCARD or any(c in t for c in "$%*?"):
+    if not t or t.lower() in _DISCARD:
         return False
-    if t.startswith("~"):
-        t = os.path.expanduser(t)
+    expanded = expand_target(t, root, env)
+    if expanded is None:
+        return True
+    t = _glob_base(expanded)
+    if not t:
+        return False
+    if os.name != "nt" and _WINDOWS_ABS.match(t):
+        return True                     # C:\... or \\server\...: never inside a POSIX worktree
     return not inside(t, root)
 
 
@@ -956,6 +1080,10 @@ def _option_targets(name: str, args: list[str]) -> list[str]:
             out.append(val if eq else nxt)
         elif a in short:
             out.append(nxt)
+        elif (k := next((x for x in short if len(a) > len(x) and a.startswith(x)), None)) is not None:
+            out.append(a[len(k):].removeprefix("="))      # -o/tmp/x, -o=/tmp/x
+        elif a.startswith("-") and not a.startswith("--") and a[1:].isalpha() and any(a.endswith(x[1:]) for x in short):
+            out.append(nxt)                                # bundled: curl -sSLo /tmp/x, wget -qO /tmp/x
         elif opt == "--cov-report" and ":" in (val if eq else nxt):
             out.append((val if eq else nxt).split(":", 1)[1])
         elif a in ("-o", "--override-ini") or opt == "--override-ini":
@@ -982,43 +1110,75 @@ def _git_write_targets(args: list[str]) -> list[str]:
     return []
 
 
-def _outside_in(ws: list[str], root: Path) -> list[str]:
+def _outside_in(ws: list[str], root: Path, env: Mapping[str, str] | None = None) -> list[str]:
     found: list[str] = []
     name, args = command_name(ws)
     if name in CD_COMMANDS:
         dest = next((a for a in args if not a.startswith("-")), "~")
-        if dest != "-" and _outside(dest, root):
+        if dest != "-" and _outside(dest, root, env):
             found.append(dest)
     elif name in WRITE_COMMANDS:
-        found += [a for a in args if not a.startswith("-") and _outside(a, root)]
+        found += [a for a in args if not a.startswith("-") and _outside(a, root, env)]
     elif name == "dd":
-        found += [a[3:] for a in args if a.startswith("of=") and _outside(a[3:], root)]
+        found += [a[3:] for a in args if a.startswith("of=") and _outside(a[3:], root, env)]
     elif name == "git":
         sub, cdir = _git_sub(args)
-        if cdir is not None and sub not in GIT_READ and _outside(cdir, root):
+        if cdir is not None and sub not in GIT_READ and _outside(cdir, root, env):
             found.append(cdir)
-        found += [t for t in _git_write_targets(args) if _outside(t, root)]
+        found += [t for t in _git_write_targets(args) if _outside(t, root, env)]
     elif name in _REWRITES and _REWRITES[name](args):
-        found += [a for a in args if not a.startswith("-") and _outside(a, root)]
-    found += [t for t in _option_targets(name, args) if _outside(t, root)]
+        found += [a for a in args if not a.startswith("-") and _outside(a, root, env)]
+    found += [t for t in _option_targets(name, args) if _outside(t, root, env)]
     return found
 
 
-def outside_writes(cmd: str, root: Path) -> list[str]:
+def outside_writes(cmd: str, root: Path, env: Mapping[str, str] | None = None) -> list[str]:
     """What a command line visibly writes, or moves into, outside ``root``: redirection targets, the paths of
     file-changing commands (``rm``, ``cp``, ``mkdir``, ``tee``, ``New-Item``...), output options (``--output``,
     ``pytest --basetemp``...), ``git -C <dir>`` for a writing git command, and ``cd`` out of the worktree (a
     later relative write would land there; the Bash tool keeps its directory between calls). Commands that
-    launchers run (``uv run``, ``env``, ``sh -c``...) are checked too."""
+    launchers run (``uv run``, ``env``, ``sh -c``...) are checked too. Variables in a target are expanded from
+    ``env``, the session's environment (default: Workgang's own); a target with any other variable counts as
+    outside (T123)."""
     found: list[str] = []
     for part in split_command(cmd):
         for m in _REDIRECT_TARGET.finditer(part):
-            target = m.group(1).strip("\"'")
-            if _outside(target, root):
+            target = m.group(2).strip("\"'")
+            if m.group("op") == "&" and (target.isdigit() or target == "-"):
+                continue                                  # >&2, 2>&1, >&-: fd duplication, not a file
+            if _outside(target, root, env):
                 found.append(target)
     for ws in _command_words(cmd):
-        found += [t for t in _outside_in(ws, root) if t not in found]
+        found += [t for t in _outside_in(ws, root, env) if t not in found]
     return found
+
+
+# network clients' options that take the address from somewhere a check can't read (T124, security finding M3)
+_HIDDEN_TARGET = {"curl": ({"-K", "--config"}, "K"), "wget": ({"-i", "--input-file", "-e", "--execute", "--config"}, "ie"),
+                  "aria2c": ({"-i", "--input-file", "--conf-path"}, "i")}
+_HIDDEN_ENV = {"CURL_HOME", "WGETRC", "XDG_CONFIG_HOME"}        # where curl's .curlrc and wget's wgetrc are read
+
+
+def hidden_target(cmd: str) -> str:
+    """The first sub-command (launched ones included) whose network client reads where to connect from a file or
+    from stdin (``curl -K req.cfg``, ``wget -i urls.txt``, ``CURL_HOME=. curl x``), or ""."""
+    for ws in _command_words(cmd):
+        name, args = command_name(ws)
+        if name not in _HIDDEN_TARGET:
+            continue
+        if any(w.partition("=")[0].upper() in _HIDDEN_ENV for w in ws[:_launch_offset(ws)]):
+            return " ".join(ws)
+        longs, shorts = _HIDDEN_TARGET[name]
+        for a in args:
+            if a == "--":
+                break
+            if a.partition("=")[0] in longs:
+                return " ".join(ws)
+            # -K file, -Kfile, or bundled as in -sK (the letter anywhere in a bundle of letters: fail closed)
+            if shorts and a.startswith("-") and not a.startswith("--") and len(a) > 1 and (
+                    a[1] in shorts or (a[1:].isalnum() and any(c in a[1:] for c in shorts))):
+                return " ".join(ws)
+    return ""
 
 
 def network_command(cmd: str) -> str:

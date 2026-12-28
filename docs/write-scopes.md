@@ -24,7 +24,7 @@ The merge gate looks at the branch's diff, after the session has run. It decides
 - **Undo external side effects.** Anything a session did beyond its branch (deleted files elsewhere, pushed to a remote, called an API, spent money on a service) has already happened by the time the gate runs.
 - **See ignored files.** The gate checks what git commits. Files matched by `.gitignore` inside the worktree are not part of the diff.
 
-Sessions run as your user, on your machine, with the tools you allowed for their kind of task. What limits them today is the per-kind [allowlist](concepts.md#tools-and-permissions) and your answers to permission requests, not the write scope. Security profiles that restrict reads, network access and environment variables, up to running sessions in a container, are planned. Until then, see the threat model in [SECURITY.md](https://github.com/tomrutter/workgang/blob/main/SECURITY.md#threat-model).
+Sessions run as your user, on your machine, with the tools you allowed for their kind of task. What limits them today is the per-kind [allowlist](concepts.md#tools-and-permissions) and your answers to permission requests, not the write scope. [Security profiles](security-profiles.md) add more: `restricted` checks every tool call and passes a minimal environment, and `sandboxed` runs agent CLIs in a container. See also the threat model in [SECURITY.md](https://github.com/tomrutter/workgang/blob/main/SECURITY.md#threat-model).
 
 ## Per-package gate checks
 

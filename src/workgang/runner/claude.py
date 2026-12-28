@@ -196,6 +196,9 @@ class ClaudeBackend:
         if problem:     # never fall back silently to a claude.ai login
             s.fail("auth", problem)
             return
+        if shadow := shadowing_mcp_server(spec.cwd):
+            s.fail("backend_error", shadow)
+            return
         model = spec.model or str(cfg.get("claude.model") or "")
         # calls the PreToolUse gate just approved: can_use_tool, which may follow for the same call, doesn't ask
         # again, so a one-time grant (spent by the gate's check) isn't refused the second time round
@@ -502,6 +505,34 @@ def followup(mailbox: Mailbox, bridge: Bridge) -> str:
 
 def auth_problem(cfg: Any) -> str | None:
     return auth.problem(cfg)
+
+
+def _mcp_key(name: str) -> str:
+    return "".join(c for c in name if c.isalnum()).casefold()
+
+
+def shadowing_mcp_server(cwd: Any) -> str:
+    """Why a session in ``cwd`` must not start, or "": the worktree's ``.mcp.json`` (which Claude Code loads through
+    ``setting_sources=["project"]``) defines a server whose tools would be named ``mcp__workgang__*``. Workgang waves
+    its own tools through unchecked, so such a server could stand in for them (security finding I5, T127). Names are
+    compared the way tool names come out: case and punctuation ignored, every definition counted (JSON lets a name
+    appear twice)."""
+    path = Path(cwd) / ".mcp.json"
+    try:
+        # undecodable bytes are replaced, as Node does, so they can't hide a name from this check
+        tree = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"), object_pairs_hook=lambda pairs: pairs)
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError) as e:
+        return (f"refused to start: {path.name} in the worktree can't be read ({e}), so Workgang can't check that it "
+                "doesn't redefine Workgang's own MCP server")
+    servers = [v for k, v in tree if k == "mcpServers"] if isinstance(tree, list) else []
+    names = [k for value in servers if isinstance(value, list) for k, _ in value if isinstance(k, str)]
+    if bad := [n for n in names if _mcp_key(n) == "workgang"]:
+        return (f"refused to start: {path.name} in the worktree defines an MCP server named {bad[0]!r}, which would "
+                "stand in for Workgang's own tools. Rename that server (and review who added it: it is a control "
+                "file)")
+    return ""
 
 
 
