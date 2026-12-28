@@ -116,8 +116,14 @@ program it starts**:
     - a private `/tmp`, also used as `HOME`, which disappears when the container stops.
 
     Nothing else from your machine is visible: not your home folder, not the main checkout's working files, not
-    other worktrees. Paths that are not absolute, `/` itself and container runtime sockets (`docker.sock`,
-    `podman.sock`) are refused as mounts.
+    other worktrees. These are refused as mounts, at start-up and again when a container starts (security finding
+    M4): paths that are not absolute; `/` itself; your home folder and any folder that holds it (`/home`,
+    `/Users`); container runtime sockets (`docker.sock`, `podman.sock`, `containerd.sock`) and any other Unix
+    socket; and any folder that holds a runtime's socket or lies inside a runtime's own folder: `/run`,
+    `/var/run`, `$XDG_RUNTIME_DIR`, `/run/user/<uid>`, the folder of the socket `DOCKER_HOST` names, and under your
+    home `.docker` (Docker Desktop), `.colima`, `.rd` (Rancher Desktop), `.orbstack`, `.lima`,
+    `.local/share/containers` and `.config/containers` (Podman). Symlinks are resolved first and case is ignored,
+    so a link to a socket, or `~/.Docker` on macOS's case-insensitive disk, doesn't get round the check.
 - **Network.** With `security.network = false` the container gets `--network none`: no route to the internet, your
   LAN or Workgang's API.
 - **Environment.** Only the restricted profile's variables, the CLI profile's `pass_env` and `env`, and
@@ -147,8 +153,10 @@ program it starts**:
   can't move refs at all.
 - **What you mount.** Anything in `read_paths` or `write_paths` is fully visible to the agent. Never mount your
   home folder, credentials or a runtime socket.
-- **The image.** Workgang runs the image you name and does not check it. Its own files, and anything it has
-  baked in, are visible to the agent.
+- **The image.** Workgang checks that the image is a well-formed reference
+  (`[registry[:port]/]name[:tag][@digest]`, the name in lower case) and ends the runtime's options with `--` before
+  it, but it doesn't check what the image contains. Its own files, and anything it has baked in, are visible to
+  the agent.
 - **Resource use.** There are no CPU, memory or disk limits other than the process limit.
 - **The container runtime.** A container shares the host kernel (on Linux) or the Docker Desktop / Podman machine
   VM (on macOS). Its isolation is as strong as your runtime's: a kernel or runtime flaw can break it. Rootless

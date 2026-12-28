@@ -2670,7 +2670,8 @@ def test_control_files_list():
     assert scopes.control_files([".Workgang/Reviews/T1.md"]) == [".Workgang/Reviews/T1.md"]   # exemption keeps case
 
 
-@pytest.mark.parametrize("image", ["--privileged", "-v/:/host", "ok image", "img\x00", "img\n", " img", ""])
+@pytest.mark.parametrize("image", ["--privileged", "-v/:/host", "ok image", "img\x00", "img\n", " img", "",
+                                   "Acme/App", "img@sha256:abc", "img:a:b"])   # T125: the reference grammar
 def test_unsafe_sandbox_image_name_is_refused(repo, image):
     from workgang import profiles
     from workgang.config import Config
@@ -2683,14 +2684,57 @@ def test_unsafe_sandbox_image_name_is_refused(repo, image):
         profiles.sandbox_image(Config({"security": {"sandbox": {"image": image}}}))
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the sandboxed profile is unavailable on native Windows")
+def test_sandbox_mounts_that_reach_a_runtime_socket_stop_the_config_and_the_session(engine, repo, tmp_path,
+                                                                                    monkeypatch):
+    """T125 (finding M4): a mount that holds a runtime socket (your home, Docker Desktop's folder, either through a
+    symlink or in another case) stops Workgang at config load, and a sandboxed session given one after load never
+    reaches the container runtime: the session fails instead."""
+    from workgang import sandbox
+    from workgang.config import Config
+    home = tmp_path / "home" / "alice"
+    (home / ".docker" / "run").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    link = tmp_path / "data"
+    link.symlink_to(home / ".docker", target_is_directory=True)
+    cfg = repo / ".workgang" / "config.toml"
+    base = cfg.read_text(encoding="utf-8")
+    for bad in (str(home), str(home / ".docker"), str(home / ".Docker" / "run"), str(link)):
+        cfg.write_text(base + '[security]\nprofile = "restricted"\n[security.sandbox]\n'
+                       f'read_paths = {json.dumps([bad])}\n', encoding="utf-8")
+        with pytest.raises(ValueError, match="socket|home folder"):
+            Config.load(repo)
+    cfg.write_text(base, encoding="utf-8")
+
+    launches = tmp_path / "launches.txt"
+    fake = tmp_path / "fake-docker"
+    fake.write_text(f"#!{sys.executable}\nimport sys\nopen({str(launches)!r}, 'a').write(' '.join(sys.argv) + '\\n')\n",
+                    encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setattr(sandbox, "_platform", lambda: "linux")
+    monkeypatch.setattr(sandbox, "detect", lambda *a, **k: (sandbox.Runtime("docker", str(fake)), ""))
+    sandbox.clear_cache()
+    engine.config.data["security"] = {"profile": "sandboxed", "sandbox": {"image": "example.org/agent:1",
+                                                                          "read_paths": [str(link)]}}
+    engine.config.data["agents"] = {"box": {"type": "cli", "command": ["agent", "{prompt}"]}}
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Boxed", "build", "", agent="box")
+    run(engine.wait_idle())
+    sandbox.clear_cache()
+    assert engine.store.task(t.id).status != Status.DONE
+    assert not launches.exists() or " run " not in launches.read_text()
+    reasons = json.dumps([e["data"] for e in engine.store.events(t.id)])
+    assert "container runtime socket" in reasons
+
+
 def test_safe_sandbox_image_name_loads(repo):
     from workgang import profiles
     from workgang.config import Config
+    image = "ghcr.io/acme/dev:1.2@sha256:" + "ab" * 32
     (repo / ".workgang").mkdir(exist_ok=True)
     (repo / ".workgang" / "config.toml").write_text(
-        '[security]\nprofile = "restricted"\n[security.sandbox]\nimage = "ghcr.io/acme/dev:1.2@sha256:abc"\n',
-        encoding="utf-8")
-    assert profiles.sandbox_image(Config.load(repo)) == "ghcr.io/acme/dev:1.2@sha256:abc"
+        f'[security]\nprofile = "restricted"\n[security.sandbox]\nimage = "{image}"\n', encoding="utf-8")
+    assert profiles.sandbox_image(Config.load(repo)) == image
     assert profiles.sandbox_image(Config({})) == ""
 
 

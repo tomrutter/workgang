@@ -161,6 +161,9 @@ def check_image(image: Any, where: str = "security.sandbox.image") -> str:
     if not IMAGE_RE.fullmatch(image):
         raise ValueError(f"{where} = {image!r} is not an image name: use letters, digits and . _ / : @ + -, "
                          "starting with a letter or digit (at most 255 characters)")
+    from .sandbox import image_problem   # T125: and the reference grammar the runtimes use
+    if why := image_problem(image):
+        raise ValueError(f"{where} = {image!r} {why}")
     return image
 
 

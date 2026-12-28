@@ -8,7 +8,9 @@ Docker or rootless Podman on Linux and macOS. Native Windows reports "sandboxed 
   worktree, a git directory of its own (``sandbox.gitdir``) mounted over the worktree's entry in it: the session
   commits there, and Workgang takes its branch from it afterwards, so it can't move ``main``, other tasks' branches
   or rollback tags, or change objects, ``config`` or hooks in the repository;
-* the paths in ``security.sandbox.read_paths`` (read-only) and ``security.sandbox.write_paths`` (read-write);
+* the paths in ``security.sandbox.read_paths`` (read-only) and ``security.sandbox.write_paths`` (read-write), never
+  a runtime's socket or a folder that holds one, your home folder or one of its parents (symlinks resolved, case
+  ignored: :func:`mount_problem`, finding M4);
 * a private ``/tmp`` (tmpfs), also used as ``HOME``;
 * no network (``--network none``) when ``security.network = false``; the runtime's default network otherwise;
 * only the environment variables the restricted profile passes (minus the host-specific ones such as ``PATH`` and
@@ -23,7 +25,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -122,18 +126,108 @@ def validate(sandbox: Any) -> None:
             mount_problem(p)
 
 
-def mount_problem(path: str) -> None:
-    """Raise ValueError for a path that can't be mounted safely."""
+# A container image reference by the grammar Docker and Podman share (distribution/reference): an optional registry
+# (host, optional port), lower-case path components, an optional tag and an optional digest (T125, finding M4).
+_DOMAIN = r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*(?::[0-9]+)?/)"
+_COMPONENT = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+REFERENCE_RE = re.compile(rf"(?P<name>{_DOMAIN}?{_COMPONENT}(?:/{_COMPONENT})*)"
+                          r"(?::(?P<tag>[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}))?"
+                          r"(?:@(?P<digest>[A-Za-z][A-Za-z0-9]*(?:[-_+.][A-Za-z][A-Za-z0-9]*)*:[0-9a-fA-F]{32,}))?")
+
+
+def image_problem(image: str) -> str:
+    """Why ``image`` isn't a container image reference ("" when it is): checked by ``profiles.check_image`` after its
+    own checks, so a value the runtime would read differently (an option, two words, a bad digest) never reaches
+    it."""
+    m = REFERENCE_RE.fullmatch(image)
+    if m is None:
+        return ("is not an image reference such as \"ghcr.io/acme/dev:1.2\": [registry[:port]/]name[:tag][@digest], "
+                "the name in lower case")
+    if len(m.group("name")) > 255:
+        return "has a name longer than 255 characters"
+    return ""
+
+
+def _norm(path: str) -> str:
+    """A path as the mount checks compare it: forward slashes, no trailing slash, case-folded. Case-folded
+    everywhere, not only on macOS's case-insensitive APFS (``Docker.SOCK`` is ``docker.sock`` there): refusing
+    a path that differs only in case on Linux too costs nothing (finding M4)."""
+    p = path.replace("\\", "/").rstrip("/") or "/"
+    return p.casefold()
+
+
+def _forms(path: str) -> set[str]:
+    """The path as written and with every symlink resolved (a symlink to a socket, or ``/var`` that is
+    ``/private/var`` on macOS)."""
+    out = {_norm(path)}
+    try:
+        out.add(_norm(os.path.realpath(path)))
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def _within(path: str, folder: str) -> bool:
+    return path == folder or folder == "/" or path.startswith(folder + "/")
+
+
+def runtime_paths(environ: Mapping[str, str] | None = None) -> list[str]:
+    """Where container runtimes keep their control sockets (finding M4): the system run directories, your runtime
+    directory, Docker Desktop's, Colima's, Rancher Desktop's, OrbStack's and Lima's folders under your home,
+    Podman's storage and machine folders, and the socket ``DOCKER_HOST``/``CONTAINER_HOST`` name. A mount may not
+    be one of these, lie inside one or contain one."""
+    env = os.environ if environ is None else environ
+    home = os.path.expanduser("~")
+    uid = getattr(os, "getuid", lambda: None)()
+    out = ["/var/run", "/run", "/private/var/run"]
+    if uid is not None:
+        out += [f"/run/user/{uid}", f"/tmp/podman-run-{uid}", f"/tmp/storage-run-{uid}"]
+    if env.get("XDG_RUNTIME_DIR"):
+        out.append(env["XDG_RUNTIME_DIR"])
+    if home and home not in ("~", "/"):
+        out += [os.path.join(home, *sub.split("/")) for sub in (
+            ".docker", ".colima", ".rd", ".orbstack", ".lima", ".local/share/containers", ".config/containers",
+            "Library/Containers/com.docker.docker", "Library/Group Containers/group.com.docker")]
+    for var in ("DOCKER_HOST", "CONTAINER_HOST"):
+        value = env.get(var) or ""
+        if value.startswith("unix://"):
+            out.append(value[len("unix://"):])
+    return out
+
+
+def mount_problem(path: str, environ: Mapping[str, str] | None = None) -> None:
+    """Raise ValueError for a path that can't be mounted safely (findings M4 and H2): not absolute; the whole
+    filesystem; your home folder or a folder that holds it; a container runtime's socket, a folder that holds one
+    or a folder inside a runtime's own; a Unix socket of any name. Symlinks are resolved and case is ignored."""
     expanded = os.path.expanduser(path)
     if not (expanded.startswith("/") or Path(expanded).is_absolute()):
         raise ValueError(f"sandbox mounts need absolute paths: {path!r}")
     if any(c in expanded for c in ",\n\r\0"):
         raise ValueError(f"sandbox mount paths can't contain commas or line breaks: {path!r}")
-    norm = expanded.rstrip("/") or "/"
-    if norm == "/":
+    forms = _forms(expanded)
+    if "/" in forms:
         raise ValueError("the sandbox can't mount the whole filesystem (/)")
-    if norm.endswith(FORBIDDEN_SUFFIXES):
-        raise ValueError(f"mounting a container runtime socket ({path}) would let the session leave the sandbox")
+    socket_err = f"mounting a container runtime socket ({path}) would let the session leave the sandbox"
+    if any(f.endswith(FORBIDDEN_SUFFIXES) for f in forms):
+        raise ValueError(socket_err)
+    try:
+        mode = os.stat(expanded).st_mode          # follows symlinks
+    except (OSError, ValueError):
+        mode = 0
+    if stat.S_ISSOCK(mode):                       # a socket by any name: a read-only mount still connects
+        raise ValueError(f"the sandbox can't mount a Unix socket ({path}): a read-only mount still connects")
+    home = os.path.expanduser("~")
+    if home and home != "~":
+        hforms = _forms(home)
+        if any(_within(h, f) for f in forms for h in hforms):
+            raise ValueError(f"the sandbox can't mount your home folder or a folder that holds it ({path}): it holds "
+                             "your credentials and, with Docker Desktop, the runtime's socket; mount the folders "
+                             "you need inside it instead")
+    for root in runtime_paths(environ):
+        rforms = _forms(root)
+        if any(_within(f, r) or _within(r, f) for f in forms for r in rforms):
+            raise ValueError(f"{socket_err}: {path} is, holds or lies inside {root}, where a container runtime "
+                             "keeps its socket")
 
 
 # ---- runtime detection --------------------------------------------------------------------------------------
@@ -344,7 +438,9 @@ def build(rt: Runtime, settings: Settings, command: list[str], *, worktree: Path
         argv += ["--env", n]
     argv += list(settings.extra_args)
     from ..profiles import check_image
-    argv += [check_image(settings.image), *command]   # T120: an image name is never read as an option
+    # T120/T125: the image is checked again here, and ``--`` ends the runtime's options, so nothing after it (the
+    # image, the command) is read as one
+    argv += ["--", check_image(settings.image), *command]
     proc_env = {k: v for k, v in host_env.items() if k in RUNTIME_ENV}
     proc_env.update({n: env[n] for n in names})
     return Launch(argv, proc_env, name, rt, shadow)
