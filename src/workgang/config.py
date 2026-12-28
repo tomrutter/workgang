@@ -27,7 +27,7 @@ DEFAULTS: dict[str, Any] = {
     },
     "gate": {
         "commands": ["pytest -q"],
-        "skip_for_docs_only": True,    # only .md / .workgang changes -> no gate commands
+        "skip_for_docs_only": True,    # only .md / .workgang changes -> no gate commands (never for control files)
         "timeout_s": 1800,
         "max_fix_attempts": 2,
         # A read-only reviewer session checks the diff before the gate; "changes" sends the task back
