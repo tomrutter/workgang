@@ -3203,3 +3203,28 @@ def test_session_cannot_reach_the_api_through_nc_variables_config_files_or_mcp_t
     denied = [u for u in uses if u.get("decision") == "denied"]
     assert len(denied) == len(lines), denied
     assert any(u.get("decision") == "allowed" and "git status" in u.get("summary", "") for u in uses)
+
+
+# ==== T59: the scope check sees both sides of a rename =============================================================
+def test_moving_a_file_into_the_scope_from_outside_fails_the_scope_check(engine, repo):
+    """T59: ``git diff --name-only`` reports a rename by its new name only, so moving README.md (outside the scope)
+    into ``packages/api/`` passed the scope check and deleted README.md on main. Both sides count now."""
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Move", "build",
+                           "fake: write packages/api/app.py x\nfake: sh git mv README.md packages/api/README.md\n"
+                           "fake: commit", scope=["packages/api/**"])
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.ERROR
+    (item,) = [i for i in engine.store.inbox() if i.type == InboxType.ERROR]
+    assert item.payload["stage"] == "scope" and item.payload["files"] == ["README.md"]
+    assert (repo / "README.md").exists() and not (repo / "packages").exists()
+
+
+def test_a_non_ascii_file_name_inside_the_scope_merges(engine, repo):
+    """T59: the scope check reads unquoted names (``-z``), so ``café.py`` isn't taken for ``"caf\\303\\251.py"``."""
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Accents", "build", "fake: write packages/api/café.py x\nfake: commit",
+                           scope=["packages/api/**"])
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE, engine.store.task(t.id).error
+    assert git(repo, "ls-tree", "-r", "--name-only", "-z", "main", "packages").rstrip("\0") == "packages/api/café.py"
