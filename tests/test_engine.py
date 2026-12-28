@@ -2993,6 +2993,50 @@ def test_integration_commands_follow_the_strictest_profile_in_the_candidate(engi
     assert "WORKGANG_HOST_SECRET" not in json.loads(out.read_text())
 
 
+def test_refs_moved_while_a_sandboxed_session_ran_stop_landing_until_they_are_back(engine, repo):
+    """Security finding H2 (T118): Workgang keeps a record of main, the workgang/ branches and the rollback tags
+    while a sandboxed session runs, updated by every ref move Workgang makes itself. Its own landings in that window
+    don't count; main moved behind its back does, and the merge gate then refuses to land (main untouched) until main
+    is back where Workgang expected it."""
+    g = engine.git
+    p = plan_of(engine)
+    g.watch_refs("TX", "refs/heads/workgang/TX")              # a sandboxed session of TX starts
+    a = engine.create_task(p.id, "Landed meanwhile", "build", "fake: write src/a.txt alpha\nfake: commit add a")
+    run(engine.wait_idle())
+    assert engine.store.task(a.id).status == Status.DONE
+    assert g.unwatch_refs("TX") == []                          # Workgang's own landing and tag: nothing to report
+
+    expected = git(repo, "rev-parse", "main")
+    g.watch_refs("TX", "refs/heads/workgang/TX")
+    tree = git(repo, "rev-parse", "main^{tree}")
+    planted = git(repo, "commit-tree", tree, "-p", "main", "-m", "planted")
+    git(repo, "update-ref", "refs/heads/main", planted)       # not through Workgang
+    moved = g.unwatch_refs("TX")
+    assert [(m["ref"], m["expected"], m["found"]) for m in moved] == [("refs/heads/main", expected, planted)]
+
+    b = engine.create_task(p.id, "Blocked", "build", "fake: write src/b.txt beta\nfake: commit add b")
+    run(engine.wait_idle())
+    assert engine.store.task(b.id).status != Status.DONE
+    failed = [e["data"] for e in engine.store.events(b.id) if e["type"] == "gate_failed"]
+    assert failed and failed[-1]["stage"] == "refs_moved" and "refs/heads/main" in failed[-1]["output"]
+    now = git(repo, "rev-parse", "main")                       # (Workgang's own record commits may follow it)
+    assert not (repo / "src" / "b.txt").exists() and "add b" not in git(repo, "log", "--format=%s", "main")
+    with pytest.raises(ValueError, match="moved without Workgang"):
+        run(engine.merger.rollback(a.id))
+
+    git(repo, "update-ref", "refs/heads/main", expected)      # a person puts main back
+    git(repo, "read-tree", "-m", "-u", now, expected)
+    assert g.refs_moved() == []
+    run(engine.task_action(b.id, "retry"))         # its branch started from the planted main: still refused
+    run(engine.wait_idle())
+    assert engine.store.task(b.id).status != Status.DONE
+    assert "planted" not in git(repo, "log", "--format=%s", "main")
+    c = engine.create_task(p.id, "After", "build", "fake: write src/c.txt gamma\nfake: commit add c")
+    run(engine.wait_idle())
+    assert engine.store.task(c.id).status == Status.DONE
+    assert (repo / "src" / "c.txt").exists() and "planted" not in git(repo, "log", "--format=%s", "main")
+
+
 def test_scheduler_loop_stops_when_cancelled_as_it_wakes(engine):
     """A cancel that arrives in the same step as the wake event must stop ``Engine.loop``. On Python 3.11
     ``asyncio.wait_for`` swallowed it, so the loop kept running and whoever awaited it hung (a CI hang)."""

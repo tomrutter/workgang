@@ -74,7 +74,7 @@ What is missing: the retry and fallback path and the orphan pruning have no test
 What is missing: sessions inherit the rest of Workgang's environment, so any secret in it is visible to them (see the [threat model](https://github.com/tomrutter/workgang/blob/main/SECURITY.md#threat-model)). Transcripts, events and gate output are stored and shown without redaction. No test checks that keys stay out of the database, logs or ledger. A `server.token` set in `config.toml` is committed with that file.
 
 - Tests: `test_endpoint_env_uses_the_named_key_and_clears_workgangs_own` and `test_endpoint_needs_url_and_a_set_key_variable` in `tests/test_auth.py`; `test_api_key_mode_refuses_without_a_key` and `test_endpoint_mode_passes_env_and_keeps_cost` in `tests/test_claude_runner.py`; `test_token_required` in `tests/test_server.py`.
-- Docs: [Configuration](configuration.md#authentication), [Remote access](remote-access.md), [SECURITY.md](https://github.com/tomrutter/workgang/blob/main/SECURITY.md).
+- Docs: [Configuration](configuration.md#authentication), [Remote access](remote-access.md), [SECURITY.md](https://github.com/tomrutter/workgang/blob/main/SECURITY.md), the [security review](security-review.md).
 - Changed by: T12 (redaction in the task timeline and export), T34 (restricted profile that denies environment variables by default), T59 (release tests for security).
 
 ## Sandbox support
@@ -82,7 +82,7 @@ What is missing: sessions inherit the rest of Workgang's environment, so any sec
 **Not started.** Sessions are not sandboxed. They run as your user, with your environment and network access. The per-kind allowlist decides which tools and commands run, not what they do, and write scopes govern what lands on main rather than isolating the session. Other agent CLIs run with whatever their own flags allow.
 
 - Tests: none for isolation. The allowlist and write-scope checks are tested (`test_permissions` in `tests/test_units.py`; `test_edit_outside_scope_asks_and_widen_persists` and `test_allow_once_grants_only_that_file` in `tests/test_scopes.py`; `test_permission_request_and_grant` in `tests/test_engine.py`), but they are not a sandbox.
-- Docs: [What a write scope doesn't do](write-scopes.md#what-a-write-scope-doesnt-do), the [threat model](https://github.com/tomrutter/workgang/blob/main/SECURITY.md#threat-model).
+- Docs: [What a write scope doesn't do](write-scopes.md#what-a-write-scope-doesnt-do), the [threat model](https://github.com/tomrutter/workgang/blob/main/SECURITY.md#threat-model), the [security review](security-review.md) (what each profile enforces, with tests).
 - Changed by: T33 (decide the security profiles and sandbox technology), T34 (restricted profile, deny by default), T36 (sandboxed profile that runs sessions in a container), T37 (independent security review).
 
 ## Network restrictions

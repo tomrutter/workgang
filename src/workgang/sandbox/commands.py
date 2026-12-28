@@ -8,8 +8,9 @@ environment, they would undo the confinement the session had. So they run like t
 * ``restricted``: on the host, with only the environment a restricted session gets (``profiles.filtered_env``: the
   minimal set plus ``security.env``; never the agent's credentials, Workgang's control key or anything else).
 * ``sandboxed``: inside the container, through the same run command a session gets (``sandbox.build``: the
-  worktree and the shared git directory as mounts, ``security.sandbox`` paths, the network setting, the environment
-  allowlist). When the sandbox can't run, the command doesn't run either (:class:`Unavailable`, an ``OSError``).
+  worktree and the shared git directory (read-only, H2) as mounts, ``security.sandbox`` paths, the network
+  setting, the environment allowlist). When the sandbox can't run, the command doesn't run either
+  (:class:`Unavailable`, an ``OSError``).
 
 Under restricted and sandboxed, the worktree's ``.git`` file is checked against Workgang's record (T115's guard)
 before every command (the gate checks it under every profile), and the sandbox's git mounts come from that record,
