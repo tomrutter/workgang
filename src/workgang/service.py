@@ -20,6 +20,7 @@ import contextlib
 import json
 import logging
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,6 +35,7 @@ from .integration import INTEGRATION_ID, VERIFIED
 from .models import ACCEPTANCE_SCHEMA, EFFORTS, InboxType, Kind, Mode, Status, TransitionError
 from .models import SIZING_OBJECT_SCHEMA as SIZING_OBJ
 from .profiles import effective as effective_security
+from .redact import redact_export
 
 if TYPE_CHECKING:
     from .engine import Engine
@@ -278,6 +280,11 @@ OPERATIONS: list[Op] = [
     _op("integration.get", "GET", "/integration", summary="The integration stage: queue, open and failed "
         "candidates", read_only=True),
     _op("grants.list", "GET", "/grants", {"all": BOOL, "task": STR}, summary="Permission grants", read_only=True),
+    _op("project.export", "GET", "/export", {"task": {**STR, "description": "one task only"},
+                                              "transcripts": {**BOOL, "description": "include what sessions said "
+                                                              "and ran (default: left out)"}},
+        summary="Run status, events and evidence as one JSON document, secrets redacted and prompt bodies replaced "
+        "by a size and hash", read_only=True),
     _op("api.schema", "GET", "/openapi.json", summary="This API's OpenAPI document", read_only=True),
     # ---- writes ----
     _op("goals.create", "POST", "/goals", {"title": STR, "body": STR, "auto_plan": BOOL}, ("title",),
@@ -479,6 +486,14 @@ RESULTS: dict[str, dict[str, Any]] = {
     "project.set_mode": _MODE_VIEW, "project.pause": _MODE_VIEW, "project.resume": _MODE_VIEW,
     "project.clear_pause": _MODE_VIEW, "project.set_parallel": _MODE_VIEW,
     "rollback.run": {"type": "object", "properties": {"reopened": STRS}},
+    "project.export": {"type": "object", "required": ["format", "api_version", "status", "tasks"], "properties": {
+        "format": {"type": "string", "const": "workgang-export"}, "api_version": INT, "workgang_version": STR,
+        "exported_at": STR, "task": {"type": ["string", "null"]}, "redacted": BOOL, "prompts": STR,
+        "transcripts": STR, "status": OBJ, "inbox": {"type": "array", "items": _ref("InboxItem")},
+        "project_events": {"type": "array", "items": OBJ},
+        "tasks": {"type": "array", "items": {"type": "object", "properties": {
+            "task": _ref("Task"), "events": {"type": "array", "items": OBJ}, "runs": {"type": "array", "items": OBJ},
+            "merge_ops": {"type": "array", "items": OBJ}, "evidence": {"type": "array", "items": OBJ}}}}}},
     "prs.poll": _OK, "grants.revoke": _OK, "checks.waive": _OK,
     "api.schema": {"type": "object", "description": "An OpenAPI 3.1 document"},
 }
@@ -937,6 +952,48 @@ class Service:
 
     async def api_schema(self) -> dict[str, Any]:
         return openapi()
+
+    async def project_export(self, task: str = "", transcripts: bool = False) -> dict[str, Any]:
+        """The export (T54; shape fixed by .workgang/reviews/T51.md section 3): the board, open inbox items and, per
+        task, its events, runs, merge operations and evidence. Secrets are always redacted (the store's redactor,
+        which knows the config's and the environment's secrets, then the generic rules) and prompt bodies replaced
+        by their size and a hash; transcripts only on request."""
+        engine = self.engine
+        if task:
+            self._task(task)
+        status = self.snapshot()
+        status["config"] = redact(status.get("config") or {})
+        current = getattr(engine.store.redactor, "redactor", None)
+        red = current() if current else None
+
+        def build() -> dict[str, Any]:
+            store = engine.store
+            doc = timeline.export(store, task or None, prompts=False, redactor=red)
+            by_task: dict[str, list[dict[str, Any]]] = {}
+            project_events = []
+            for e in doc["events"]:
+                if not transcripts and e.get("type") in timeline.TRANSCRIPT_TYPES:
+                    continue
+                if e.get("task_id"):
+                    by_task.setdefault(str(e["task_id"]), []).append(e)
+                else:
+                    project_events.append(e)
+            boards = {d["id"]: d for d in status.get("tasks", [])}
+            rows = []
+            for t in store.tasks():
+                if task and t.id != task:
+                    continue
+                rows.append({"task": boards.get(t.id) or t.to_dict(), "events": by_task.get(t.id, []),
+                             "runs": store.runs(limit=10_000, task_id=t.id), "merge_ops": store.merge_ops(t.id),
+                             "evidence": store.evidence(t.id)})
+            return {"project_events": [] if task else project_events, "tasks": rows}
+
+        body = await asyncio.to_thread(build)
+        out = {"format": "workgang-export", "api_version": API_VERSION, "workgang_version": __version__,
+               "exported_at": timeline.rfc3339(time.time()), "task": task or None,
+               "redacted": True, "prompts": "redacted", "transcripts": "included" if transcripts else "left out",
+               "status": status, "inbox": self.inbox_rows(engine.store.inbox(open_only=True)), **body}
+        return redact_export(out, prompts=False, redactor=red)
 
     async def tasks_list(self, status: list[str] | None = None, plan: str = "", kind: str = "") -> dict[str, Any]:
         self._refresh()

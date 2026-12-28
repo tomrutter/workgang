@@ -3053,3 +3053,41 @@ def test_scheduler_loop_stops_when_cancelled_as_it_wakes(engine):
         done, _ = await asyncio.wait([task], timeout=5)
         assert done, "the scheduler loop ignored the cancel"
     run(go())
+
+
+def test_automation_hooks_post_selected_events_redacted_and_signed(engine, repo, monkeypatch):
+    """T54: [hooks] sends the selected events of a real run (transitions, landing) as versioned JSON, in order,
+    with config secrets redacted and an HMAC signature; unselected events (inbox) don't go out."""
+    import hashlib
+    import hmac
+    secret_url = "https://hooks.example.test/notify-abcdefghijklmnop"
+    engine.config.data["extra"] = {"api_key": secret_url}            # a config secret the redactor knows
+    engine.config.data["hooks"] = {"webhook_url": "https://ci.example.test/workgang", "events": ["transition", "landed"],
+                                   "secret_env": "WG_TEST_HOOK_SECRET"}
+    monkeypatch.setenv("WG_TEST_HOOK_SECRET", "s1gn-me")
+    posted = []
+    engine.hooks.synchronous = True
+    engine.hooks.post = lambda url, raw, headers: posted.append((url, raw, headers)) or 204
+    p = plan_of(engine)
+    t = engine.create_task(p.id, f"Report to {secret_url}", "build", "fake: write src/h.txt hi\nfake: commit add h")
+    engine.create_task(p.id, "Outside data", "external")
+
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE
+    bodies = [json.loads(raw) for _u, raw, _h in posted]
+    assert {b["hook"] for b in bodies} == {"transition", "landed"}
+    mine = [b for b in bodies if b["event"]["task_id"] == t.id]
+    path = [b["event"]["payload"]["to"] for b in mine if b["hook"] == "transition"]
+    assert path[0] == "ready" and path[-1] == "done" and "running" in path and "merging" in path
+    landed = [b for b in mine if b["hook"] == "landed"]
+    assert len(landed) == 1 and landed[0]["event"]["type"] == "merged"
+    ids = [b["event"]["id"] for b in bodies]
+    assert ids == sorted(ids)                                          # in the order they happened
+    for url, raw, headers in posted:
+        assert url == "https://ci.example.test/workgang"
+        assert secret_url.encode() not in raw and b"abcdefghijklmnop" not in raw
+        assert headers["X-Workgang-Signature"] == "sha256=" + hmac.new(b"s1gn-me", raw, hashlib.sha256).hexdigest()
+        body = json.loads(raw)
+        assert body["format"] == "workgang-hook" and body["api_version"] == 1 and body["project"] == repo.name
+        assert headers["X-Workgang-Event"] == body["hook"] and headers["X-Workgang-Delivery"] == str(body["event"]["id"])
+    assert not any(b["event"]["type"] == "inbox" for b in bodies)     # the external task's inbox item: not selected

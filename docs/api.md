@@ -133,6 +133,7 @@ Generated from the operation registry in `src/workgang/service.py`; a test keeps
 | `GET /api/v1/agents` | `agents.list` |  | Configured agents and their capabilities. | `GET /api/agents` |
 | `GET /api/v1/integration` | `integration.get` |  | The integration stage: queue, open and failed candidates. | `GET /api/integration` |
 | `GET /api/v1/grants` | `grants.list` | `all`?, `task`? | Permission grants. | `GET /api/grants` |
+| `GET /api/v1/export` | `project.export` | `task`?, `transcripts`? | Run status, events and evidence as one JSON document, secrets redacted and prompt bodies replaced by a size and hash. |  |
 | `GET /api/v1/openapi.json` | `api.schema` |  | This API's OpenAPI document. |  |
 | `POST /api/v1/goals` | `goals.create` | `title`, `body`?, `auto_plan`? | Create a goal (with auto_plan, also a plan and a planning task). | `POST /api/goals` |
 | `POST /api/v1/plans` | `plans.create` | `goal_id`, `title`, `body`?, `with_planner`?, `scope`? | Create a plan under a goal. | `POST /api/plans` |

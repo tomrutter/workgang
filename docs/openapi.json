@@ -498,6 +498,150 @@
         ]
       }
     },
+    "/api/v1/export": {
+      "get": {
+        "operationId": "project.export",
+        "summary": "Run status, events and evidence as one JSON document, secrets redacted and prompt bodies replaced by a size and hash",
+        "tags": [
+          "project"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "format",
+                    "api_version",
+                    "status",
+                    "tasks"
+                  ],
+                  "properties": {
+                    "format": {
+                      "type": "string",
+                      "const": "workgang-export"
+                    },
+                    "api_version": {
+                      "type": "integer"
+                    },
+                    "workgang_version": {
+                      "type": "string"
+                    },
+                    "exported_at": {
+                      "type": "string"
+                    },
+                    "task": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "redacted": {
+                      "type": "boolean"
+                    },
+                    "prompts": {
+                      "type": "string"
+                    },
+                    "transcripts": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "object"
+                    },
+                    "inbox": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/InboxItem"
+                      }
+                    },
+                    "project_events": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "tasks": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "task": {
+                            "$ref": "#/components/schemas/Task"
+                          },
+                          "events": {
+                            "type": "array",
+                            "items": {
+                              "type": "object"
+                            }
+                          },
+                          "runs": {
+                            "type": "array",
+                            "items": {
+                              "type": "object"
+                            }
+                          },
+                          "merge_ops": {
+                            "type": "array",
+                            "items": {
+                              "type": "object"
+                            }
+                          },
+                          "evidence": {
+                            "type": "array",
+                            "items": {
+                              "type": "object"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/E400"
+          },
+          "401": {
+            "$ref": "#/components/responses/E401"
+          },
+          "403": {
+            "$ref": "#/components/responses/E403"
+          },
+          "500": {
+            "$ref": "#/components/responses/E500"
+          }
+        },
+        "x-workgang": {
+          "read_only": true,
+          "destructive": false,
+          "needs_control_key": false
+        },
+        "parameters": [
+          {
+            "name": "task",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "one task only"
+            }
+          },
+          {
+            "name": "transcripts",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "include what sessions said and ran (default: left out)"
+            }
+          }
+        ]
+      }
+    },
     "/api/v1/goals": {
       "post": {
         "operationId": "goals.create",
