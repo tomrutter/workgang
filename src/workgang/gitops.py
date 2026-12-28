@@ -771,7 +771,10 @@ class Git:
         base = self.run("merge-base", self.main, br, check=False).stdout.strip()
         if not base:
             return []
-        return [f for f in self.out("diff", "--name-only", base, br).splitlines() if f]
+        # both sides of a rename (a file moved into the scope from outside it changed a path outside it too), and
+        # names as they are (-z: no quoting of unusual characters), so the scope check sees every path touched
+        p = self.run("diff", "--name-only", "--no-renames", "-z", base, br)
+        return [f for f in p.stdout.split("\0") if f]
 
     def diff(self, task_id: str, max_bytes: int = 400_000) -> str:
         br = self.branch(task_id)
