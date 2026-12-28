@@ -195,6 +195,11 @@ def runtime_paths(environ: Mapping[str, str] | None = None) -> list[str]:
     return out
 
 
+# T125: folders a sandbox never mounts, nor anything inside them (compared lower-case, as _forms gives them)
+SYSTEM_DIRS = ("/etc", "/proc", "/sys", "/dev", "/boot", "/private/etc")
+HOMES_DIRS = ("/home", "/users")
+
+
 def mount_problem(path: str, environ: Mapping[str, str] | None = None) -> None:
     """Raise ValueError for a path that can't be mounted safely (findings M4 and H2): not absolute; the whole
     filesystem; your home folder or a folder that holds it; a container runtime's socket, a folder that holds one
@@ -216,6 +221,11 @@ def mount_problem(path: str, environ: Mapping[str, str] | None = None) -> None:
         mode = 0
     if stat.S_ISSOCK(mode):                       # a socket by any name: a read-only mount still connects
         raise ValueError(f"the sandbox can't mount a Unix socket ({path}): a read-only mount still connects")
+    for sysdir in SYSTEM_DIRS:                    # the host's own configuration, kernel and devices
+        if any(_within(f, sysdir) for f in forms):
+            raise ValueError(f"the sandbox can't mount the host's system folder {sysdir} ({path})")
+    if any(f in HOMES_DIRS for f in forms):       # every user's home folder at once
+        raise ValueError(f"the sandbox can't mount the folder that holds every home folder ({path})")
     home = os.path.expanduser("~")
     if home and home != "~":
         hforms = _forms(home)
