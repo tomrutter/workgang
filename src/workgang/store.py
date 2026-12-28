@@ -399,8 +399,11 @@ def backup_db(con: sqlite3.Connection, db_path: Path, version: int) -> Path:
 BUSY_TIMEOUT_S = 2.0
 # Some busy errors come back at once, without SQLite's busy handler waiting (a WAL snapshot or recovery race, seen on
 # Windows with several writers), so the retries are more and shorter, and jittered: processes that collided and slept
-# for the same time would only collide again. At most ~25 s in all before the error.
+# for the same time would only collide again.
 BUSY_RETRY_DELAYS: tuple[float, ...] = (0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 2.0)
+# Those immediate errors would use up the schedule in a few seconds, so a statement keeps retrying (with the last
+# delay) until it has been busy for at least this long; seen on Windows CI with three processes writing at once.
+BUSY_RETRY_MIN_S = 20.0
 busy_retries = 0          # statements that needed a retry since start-up (diagnostics, tests)
 
 
@@ -413,12 +416,20 @@ def is_busy(error: BaseException) -> bool:
 
 def _retrying(fn: Callable[[], Any]) -> Any:
     global busy_retries
-    for delay in (*BUSY_RETRY_DELAYS, None):
+    started: float | None = None
+    attempt = 0
+    while True:
         try:
             return fn()
         except sqlite3.OperationalError as e:
-            if delay is None or not is_busy(e):
+            if not is_busy(e):
                 raise
+            now = time.monotonic()
+            started = now if started is None else started
+            if attempt >= len(BUSY_RETRY_DELAYS) and now - started >= BUSY_RETRY_MIN_S:
+                raise
+            delay = BUSY_RETRY_DELAYS[min(attempt, len(BUSY_RETRY_DELAYS) - 1)] if BUSY_RETRY_DELAYS else 0.05
+            attempt += 1
             busy_retries += 1
             time.sleep(delay * random.uniform(0.5, 1.5))
 

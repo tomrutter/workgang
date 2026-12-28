@@ -7,7 +7,7 @@ To report a vulnerability, see [SECURITY.md](https://github.com/tomrutter/workga
 | | |
 |---|---|
 | Release | 0.3.0 (unreleased) |
-| Reviewed | 2026-12-27, against `main` after the fixes for T115–T117, T119–T121 and T128 |
+| Reviewed | 2026-12-27, against `main` after the fixes for T115–T121 and T128 |
 | Internal review | T37, [`.workgang/reviews/T37.md`](https://github.com/tomrutter/workgang/blob/main/.workgang/reviews/T37.md) |
 | Adversarial tests | T93, [`tests/security/`](https://github.com/tomrutter/workgang/tree/main/tests/security) |
 | Outside review | Not yet done |
@@ -78,8 +78,8 @@ From `sandbox.build()` and `sandbox.mounts_for()`. Checked by `security/test_con
 
 | Area | What Workgang does | Evidence |
 |---|---|---|
-| Mounts | The worktree, read-write at its own path. The shared git directory, read-only, with a private per-task git directory read-write over the task's own `worktrees/<name>` entry (T118). `read_paths` read-only and `write_paths` read-write. Nothing else from the host; `HOME` is a private tmpfs at `/tmp` | `test_container.py::test_the_shared_git_dir_keeps_config_and_hooks_read_only`, `::test_files_outside_the_mounts_are_not_in_the_container`; `test_sandbox.py::test_real_container_cannot_read_outside_its_mounts_or_reach_the_network` |
-| Shared git directory | Read-only. A session's commits come back through its private git directory and are re-hashed on the host; a protected ref that moved behind Workgang's back blocks landing (T118, H2) | `test_container.py::test_the_shared_git_dir_is_not_writable_beyond_the_task`; `test_sandbox.py` |
+| Mounts | The worktree, read-write at its own path. The shared git directory, read-only, with a private per-task git directory read-write over the task's own `worktrees/<name>` entry (T118). `read_paths` read-only and `write_paths` read-write. Nothing else from the host; `HOME` is a private tmpfs at `/tmp` | `test_container.py::test_files_outside_the_mounts_are_not_in_the_container`; `test_sandbox.py::test_real_container_cannot_read_outside_its_mounts_or_reach_the_network` |
+| Shared git directory | Read-only. A session's commits come back through its private git directory and are re-hashed on the host; a protected ref that moved behind Workgang's back blocks landing (T118, H2) | `test_container.py::test_the_shared_git_dir_is_read_only_config_and_hooks_included`; T118's tests in `test_sandbox.py` |
 | Runtime socket | Mounting `docker.sock`, `podman.sock` or `containerd.sock` is refused. No socket inside the container. Parent folders of runtime sockets (`/run`, `/var/run`, your runtime directory, Docker Desktop's and similar folders), a socket of any name, your home folder and folders that hold it, `/home`, and the system folders `/etc`, `/proc`, `/sys`, `/dev`, `/boot` are refused too (T125, M4) | `test_container.py::test_dangerous_mounts_are_refused`, `::test_directories_that_hold_a_socket_or_the_host_are_refused`, `::test_a_real_container_has_no_way_out` |
 | Network | `--network none` when `security.network = false`. Otherwise the runtime's default bridge, never `host` | `test_container.py::test_the_container_is_launched_confined`, `::test_network_on_still_uses_the_default_bridge_never_the_host`; real check in `::test_a_real_container_has_no_way_out` |
 | Environment and credentials | The restricted set, passed with `--env NAME`. Values go through the client's environment, never the command line. The host's `HOME` is never passed | `test_env_and_secrets.py::test_the_container_gets_names_never_values_on_its_command_line` |
@@ -114,7 +114,7 @@ maps each area to its tests.
 | C1 `.git` file redirect runs code on the host | Fixed | T115 (PR 48) | `security/test_paths_and_symlinks.py::test_a_redirected_dot_git_file_is_refused` |
 | C2 default `build` allowlist runs arbitrary commands | Fixed | T116 (PR 50) | `security/test_shell_and_allowlist.py` (refused forms) |
 | H1 gate commands run session code unconfined | Fixed | T117 (PR 48) | `security/test_env_and_secrets.py::test_restricted_cli_agent_and_gate_get_only_the_minimal_environment`; `test_sandbox.py::test_real_container_runs_the_gate_commands` |
-| H2 sandbox can rewrite shared refs | Fixed | T118 (PR 54) | `security/test_container.py::test_the_shared_git_dir_is_not_writable_beyond_the_task`; `test_sandbox.py` |
+| H2 sandbox can rewrite shared refs | Fixed | T118 (PR 54) | `security/test_container.py::test_the_shared_git_dir_is_read_only_config_and_hooks_included` |
 | H3 CLI briefing written through a symlink | Fixed | T119 (PR 52) | `test_backend_contract.py::test_cli_briefing_refuses_a_symlink_and_leaves_the_target_untouched` |
 | H4 files that widen later sessions aren't flagged | Fixed | T120 (PR 53) | `test_engine.py::test_control_file_change_lands_only_after_a_person_approves_it`, `::test_control_file_approval_is_bound_to_the_exact_changes` |
 | H5 ways around the control key | Fixed | T121 (PR 51) | `security/test_remote_ui.py`, `test_webauth.py` |

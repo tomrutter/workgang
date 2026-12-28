@@ -387,6 +387,8 @@ def fake_runtime(monkeypatch, rt=DOCKER):
     monkeypatch.setattr(sandbox, "_platform", lambda: "linux")
     monkeypatch.setattr(sandbox, "detect", lambda *a, **k: (rt, "") if rt else (None, "sandboxed profile "
                                                                                      "unavailable: no runtime"))
+    # the macOS shared-folder probe (T79) would start a real container through the fake runtime
+    monkeypatch.setattr(sandbox, "check_share", lambda *a, **k: sandbox.ShareCheck())
 
 
 # ---- profiles -------------------------------------------------------------------------------------------------
@@ -1012,3 +1014,141 @@ def test_real_container_cannot_move_shared_refs(engine, repo, tmp_path):
     assert "boxed work" in git(repo, "log", "--format=%s", "main").splitlines()
     assert git(repo, "rev-parse", "workgang/OTHER") == main_before
     assert not (common / "refs" / "heads" / "planted").exists()
+
+
+# ---- macOS: the VM the containers run in (T79) -----------------------------------------------------------------
+@pytest.mark.parametrize("name,info,vm", [
+    ("docker", {"OperatingSystem": "Docker Desktop", "Name": "docker-desktop"}, "Docker Desktop"),
+    ("docker", {"OperatingSystem": "OrbStack", "Name": "orbstack"}, "OrbStack"),
+    ("docker", {"OperatingSystem": "Ubuntu 24.04 LTS", "Name": "colima"}, "colima"),
+    ("docker", {"OperatingSystem": "Alpine Linux", "Name": "lima-rancher-desktop"}, "Rancher Desktop"),
+    ("docker", {"OperatingSystem": "Fedora", "Name": "somebox"}, "a Linux VM"),
+    ("podman", {"host": {"serviceIsRemote": True}}, "Podman machine"),
+])
+def test_the_macos_vm_is_named(monkeypatch, name, info, vm):
+    monkeypatch.setattr(sandbox, "_platform", lambda: "darwin")
+    assert sandbox.vm_of(name, info) == vm
+    monkeypatch.setattr(sandbox, "_platform", lambda: "linux")
+    assert sandbox.vm_of(name, info) == ""
+
+
+def test_detect_reports_the_vm_on_macos(monkeypatch):
+    monkeypatch.setattr(sandbox, "_platform", lambda: "darwin")
+    run = FakeRun({"docker info": (0, json.dumps({"ServerVersion": "28.3", "OperatingSystem": "Docker Desktop"}), "")})
+    rt, _ = sandbox.detect(which={"docker": "/usr/local/bin/docker"}.get, run=run, use_cache=False)
+    assert rt.vm == "Docker Desktop" and rt.describe() == "docker 28.3 in the Docker Desktop VM"
+
+
+class FakeVM:
+    """A probe container in a VM: ``shared`` folders are visible, the rest look empty (colima) or are refused
+    (Docker Desktop's "mounts denied"); ``owner`` is who files written in the container belong to on the host."""
+
+    def __init__(self, shared=True, denied=False, read_only=False, owner=None, ifaces="lo"):
+        self.shared, self.denied, self.read_only, self.owner, self.ifaces = shared, denied, read_only, owner, ifaces
+        self.argv = None
+
+    def __call__(self, argv, **kw):
+        self.argv = argv
+        if self.denied:
+            return SimpleNamespace(returncode=125, stdout="", stderr="docker: Error response from daemon: Mounts "
+                                   "denied: The path /opt/wt is not shared from the host")
+        script = argv[-1]
+        marker = Path(script.split('"')[1])
+        back = Path(script.split('"')[3])
+        out = (marker.read_text() if self.shared else "") + "\n"
+        if self.shared and not self.read_only:
+            back.write_text("")
+            if self.owner is not None:
+                os.chown(back, self.owner, -1)
+            out += "wrote=yes\n"
+        else:
+            out += "wrote=no\n"
+        out += f"ifaces={self.ifaces}\n"
+        return SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+
+MAC_DOCKER = sandbox.Runtime("docker", "/usr/local/bin/docker", vm="Docker Desktop")
+COLIMA = sandbox.Runtime("docker", "/opt/homebrew/bin/docker", vm="colima")
+
+
+def test_a_shared_folder_passes_and_leaves_nothing_behind(tmp_path):
+    vm = FakeVM()
+    res = sandbox.check_share(MAC_DOCKER, IMAGE, tmp_path, run=vm, use_cache=False)
+    assert res.problem == "" and res.isolated is True
+    assert "--network" in vm.argv and "none" in vm.argv and f"type=bind,source={tmp_path}" in " ".join(vm.argv)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_folder_the_vm_does_not_share_says_how_to_fix_it(tmp_path):
+    res = sandbox.check_share(COLIMA, IMAGE, tmp_path, run=FakeVM(shared=False), use_cache=False)
+    assert "looks empty" in res.problem and "colima.yaml" in res.problem
+    res = sandbox.check_share(MAC_DOCKER, IMAGE, tmp_path, run=FakeVM(denied=True), use_cache=False)
+    assert "Mounts denied" in res.problem and "File sharing" in res.problem
+    res = sandbox.check_share(COLIMA, IMAGE, tmp_path, run=FakeVM(read_only=True), use_cache=False)
+    assert "read-only" in res.problem and "writable: true" in res.problem
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(not hasattr(os, "getuid") or os.getuid() != 0, reason="changing a file's owner needs root")
+def test_files_coming_back_owned_by_someone_else_are_reported(tmp_path):
+    res = sandbox.check_share(MAC_DOCKER, IMAGE, tmp_path, run=FakeVM(owner=4242), ids=(0, 0), use_cache=False)
+    assert "owned by uid 4242" in res.problem
+
+
+def test_a_network_left_by_network_none_is_reported(tmp_path):
+    res = sandbox.check_share(MAC_DOCKER, IMAGE, tmp_path, run=FakeVM(ifaces="lo eth0"), use_cache=False)
+    assert res.problem == "" and res.isolated is False
+
+
+def test_successes_are_remembered_failures_are_not(tmp_path):
+    sandbox.clear_cache()
+    bad, good = FakeVM(shared=False), FakeVM()
+    assert sandbox.check_share(COLIMA, IMAGE, tmp_path, run=bad).problem
+    assert not sandbox.check_share(COLIMA, IMAGE, tmp_path, run=good).problem
+    good.argv = None
+    assert not sandbox.check_share(COLIMA, IMAGE, tmp_path, run=good).problem and good.argv is None
+    sandbox.clear_cache()
+
+
+def test_doctor_names_the_vm_and_checks_the_shared_folder(tmp_path, monkeypatch):
+    cfg = Config({"security": {"profile": "sandboxed", "sandbox": {"image": IMAGE}}})
+    monkeypatch.setattr(sandbox, "_platform", lambda: "darwin")
+    info = json.dumps({"ServerVersion": "28", "Name": "colima"})
+
+    def run(argv, **kw):
+        if argv[1] == "info":
+            return SimpleNamespace(returncode=0, stdout=info, stderr="")
+        if argv[1] == "image":
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return vm(argv, **kw)
+
+    vm = FakeVM(shared=False)
+    checks = {c.name: c for c in doctor.sandbox_checks(cfg, platform="darwin", which={"docker": "/d"}.get, run=run,
+                                                       share=[tmp_path / "wt"])}
+    assert "colima VM" in checks["Sandbox runtime"].detail
+    assert checks["Sandbox shared folder"].status == "fail" and "colima.yaml" in checks["Sandbox shared folder"].detail
+    vm = FakeVM()
+    checks = {c.name: c for c in doctor.sandbox_checks(cfg, platform="darwin", which={"docker": "/d"}.get, run=run,
+                                                       share=[tmp_path / "wt"])}
+    assert checks["Sandbox shared folder"].status == "ok" and checks["Sandbox network"].status == "ok"
+    assert "colima VM" in checks["Sandbox network"].detail
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the sandboxed profile is unavailable on native Windows")
+def test_a_sandboxed_session_on_macos_refuses_a_worktree_the_vm_cannot_see(tmp_path, monkeypatch):
+    from workgang.runner import cli as cli_runner
+    fake_runtime(monkeypatch, COLIMA)
+    monkeypatch.setattr(cli_runner.sys, "platform", "darwin")
+    monkeypatch.setattr(sandbox, "check_share", lambda rt, image, folder, **kw: sandbox.ShareCheck(
+        f"{folder} looks empty inside the container: colima doesn't share it"))
+    wt = tmp_path / "wt" / "T1"
+    wt.mkdir(parents=True)
+    sec = profiles.SecurityProfile.from_dict({"name": "sandboxed", "sandbox_image": IMAGE})
+    with pytest.raises(ValueError, match="sandboxed profile unavailable: .* colima doesn't share it"):
+        cli_runner._sandbox_launch(sec, ["agent"], wt, {}, "T1", False, None)
+
+
+def test_real_container_sees_a_shared_folder_and_has_no_network(real_sandbox, tmp_path):
+    rt, image = real_sandbox
+    res = sandbox.check_share(rt, image, tmp_path / "wt", use_cache=False)
+    assert res.problem == "" and res.isolated is True, res

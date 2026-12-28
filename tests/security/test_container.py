@@ -58,22 +58,14 @@ def test_resource_limits_and_a_read_only_root(tmp_path):
     assert "--tmpfs /tmp:" in a and "--tmpfs /var/tmp:" in a
 
 
-def test_the_shared_git_dir_keeps_config_and_hooks_read_only(tmp_path):
+def test_the_shared_git_dir_is_read_only_config_and_hooks_included(tmp_path):
+    """H2 (fixed by T118): nothing in the container can move a ref, write an object or change config or hooks in
+    the shared git directory; a session's commits go to a git directory of its own."""
     common = tmp_path / "repo.git"
-    for name in ("config", "hooks"):
-        (common / name).mkdir(parents=True) if name == "hooks" else None
+    (common / "hooks").mkdir(parents=True)
     (common / "config").write_text("[core]\n")
-    mounts = {m.target: m.read_only for m in sandbox.git_mounts(tmp_path / "wt", common)}
-    # since T118 the whole shared git directory, config and hooks included, is one read-only mount
-    assert mounts[str(common)]
-    assert all(ro for target, ro in mounts.items() if target in (str(common / "config"), str(common / "hooks")))
-
-
-def test_the_shared_git_dir_is_not_writable_beyond_the_task(tmp_path):
-    common = tmp_path / "repo.git"
-    common.mkdir()
-    mounts = {m.target: m.read_only for m in sandbox.git_mounts(tmp_path / "wt", common)}
-    assert mounts.get(str(common), True)
+    mounts = sandbox.git_mounts(tmp_path / "wt", common)
+    assert [(m.target, m.read_only) for m in mounts] == [(str(common), True)]
 
 
 # ---- a real container ---------------------------------------------------------------------------------------
