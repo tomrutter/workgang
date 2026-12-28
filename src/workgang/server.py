@@ -521,7 +521,7 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         item = engine.store.inbox_item(iid)
         if item is None or not isinstance(b, dict):
             return
-        if str(item.type) == "permission" and b.get("decision") == "always" and b.get("scope") != "task":
+        if str(item.type) == "permission" and b.get("decision") == "always" and (b.get("scope") or "task") != "task":
             check_desktop(r, "A grant beyond this task")
         stamp(r, b, f"answered {item.type} #{iid}", task_id=item.task_id, item=iid)
 

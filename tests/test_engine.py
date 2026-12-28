@@ -147,12 +147,54 @@ def test_permission_request_and_grant(engine):
         (item,) = engine.store.inbox()
         assert item.type == InboxType.PERMISSION
         assert item.payload["suggest"] == "Bash(make clean*)"
-        await engine.respond(item.id, {"decision": "always"})
+        await engine.respond(item.id, {"decision": "always", "scope": "project"})
         await engine.wait_idle()
 
     run(go())
     assert engine.store.task(t.id).status == Status.DONE
-    assert engine.granted_patterns() == {"build": ["Bash(make clean*)"]}   # "always": every build task, as before
+    assert engine.granted_patterns() == {"build": ["Bash(make clean*)"]}   # a project grant: every build task
+
+
+def test_always_without_a_scope_grants_this_task_only(engine):
+    """T122 (security finding M1): "always" defaults to the narrowest scope, the task, not every task of the kind."""
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Clean", "build", "fake: permission make clean")
+    other = engine.create_task(p.id, "Other", "build", "fake: permission make clean", depends_on=[t.id])
+
+    async def go():
+        await engine.wait_idle()
+        (item,) = engine.store.inbox()
+        await engine.respond(item.id, {"decision": "always"})
+        (g,) = engine.list_grants(task_id=t.id)
+        assert g["scope"] == "task" and g["scope_ref"] == t.id and g["pattern"] == "Bash(make clean*)"
+        await engine.wait_idle()
+
+    run(go())
+    assert engine.store.task(t.id).status == Status.DONE
+    assert engine.granted_patterns() == {}                                  # nothing project-wide
+    assert engine.store.task(other.id).status == Status.NEEDS_INPUT        # the next task still asks
+
+
+def test_a_session_cannot_steer_the_suggested_grant(engine):
+    """T122: a command made of glob characters (``[!z]*``) used to be suggested as ``Bash([!z]**)``, which matches
+    nearly every command, one click from a grant. Nothing the session wrote is used as a glob now."""
+    import pytest
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Steer", "build", "fake: permission [!z]*")
+
+    async def go():
+        await engine.wait_idle()
+        (item,) = engine.store.inbox()
+        assert item.payload["suggest"] == ""
+        with pytest.raises(ValueError, match="too broad"):          # falling back to the command itself fails too
+            await engine.respond(item.id, {"decision": "always"})
+        for broad in ("Bash([!z]**)", "Bash(*-*)", "Bash(*;*)"):
+            with pytest.raises(ValueError, match="too broad"):
+                await engine.respond(item.id, {"decision": "always", "pattern": broad})
+        assert engine.store.inbox_item(item.id).open and engine.store.grants() == []
+
+    run(go())
+    assert engine.store.task(t.id).status == Status.NEEDS_INPUT
 
 
 def test_gate_failure_fix_loop_then_error(engine, repo):

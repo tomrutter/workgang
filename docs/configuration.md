@@ -94,6 +94,13 @@ T12 = "trusted-local"
 
 What the profile refuses, it refuses outright: no permission request, and no grant can lift it.
 
+**Grants stay narrow under every profile** (security finding M1). A grant pattern may glob only with `*` and `?`,
+a Bash pattern must start with the program it runs (`Bash(make test*)`, `Bash(CI=1 pytest*)`), and a file pattern
+must spell part of a name (`Write(docs/*.md)`, `Write(*.md)`). `Bash([!z]**)`, `Bash(*-*)`, `Bash(a*)`,
+`Write([!~]*)` and `Write(.*)` are refused. Answering a permission request with **always** grants for that task
+unless you pick a wider scope, and the suggested pattern never carries glob characters from the session's command.
+See [Tools and permissions](concepts.md#tools-and-permissions).
+
 ### Commands that run other commands
 
 Some allowed tools can run any program or write any file through an option, and some programs only launch another one. Workgang handles both under every profile, and refuses more under `restricted`:

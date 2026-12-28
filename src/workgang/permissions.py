@@ -297,25 +297,42 @@ def request_payload(tool: str, args: dict[str, Any], reason: str, root: Path | N
     return payload
 
 
+def _literal_word(w: str) -> bool:
+    """Can ``w`` go into a suggested pattern as itself (no glob characters a session could plant)?"""
+    return bool(w) and not any(c in w for c in "*?" + _CLASS_CHARS)
+
+
 def suggest_pattern(tool: str, args: dict[str, Any], root: Path | None = None) -> str:
     """A reasonable persistent-grant pattern for a refused call: the command's first one or two words, the
-    file itself, or the URL's site. The user can edit it before granting."""
+    file itself, or the URL's site. The user can edit it before granting. The session chose the command, so
+    nothing it wrote is used as a glob (T122): a word with ``*``, ``?``, ``[``, ``]`` or ``!`` ends the stem, and
+    "" (nothing suggested) comes back when no narrow pattern is left."""
+    out = ""
     if tool == "Bash":
         first = (split_command(str(args.get("command", ""))) or [""])[0]
-        words = first.split()
-        stem = " ".join(words[:2]) if len(words) > 1 and not words[1].startswith("-") else (words[0] if words else "")
-        return f"Bash({stem}*)"
-    target = _file_arg(args)
-    if target is not None:
+        ws = first.split()
+        stem: list[str] = []
+        for w in ws[:2]:
+            if not _literal_word(w) or (stem and w.startswith("-")):
+                break
+            stem.append(w)
+        out = f"Bash({' '.join(stem)}*)" if stem else ""
+    elif (target := _file_arg(args)) is not None:
         rel = _rel_target(target, root) if root is not None else _norm(target)
-        if rel:
-            return f"{tool}({rel})"
-    url = args.get("url")
-    if isinstance(url, str):
+        if rel and _literal_word(rel):
+            out = f"{tool}({rel})"
+    elif isinstance(url := args.get("url"), str):
         m = re.match(r"^(https?://[^/?#]+)", url)
-        if m:
-            return f"{tool}({m.group(1)}/*)"
-    return tool
+        if m and _literal_word(m.group(1)):
+            out = f"{tool}({m.group(1)}/*)"
+    else:
+        out = tool
+    if not out:
+        return ""
+    try:
+        return validate_pattern(out)
+    except ValueError:
+        return ""
 
 
 # ==== grants (T31) ==============================================================================
@@ -374,9 +391,43 @@ class Grant:
         return {**asdict(self), "state": self.state(now)}
 
 
+# fnmatch reads [...] (and [!...]) as a character class: ``Bash([!z]**)`` matches nearly every command, so a grant's
+# glob may use only * and ? (T122, security finding M1)
+_CLASS_CHARS = "[]!"
+_WILD = re.compile(r"[*?]")
+_PROGRAM = re.compile(r"[^\W_]")                     # a letter or digit (any script)
+_PROGRAM_WORD = re.compile(r"[\w.~/\\:+@-]+")       # how a program name or path is spelt
+
+
+def _broad(ptool: str, parg: str) -> str:
+    """Why a grant's glob covers (nearly) everything its tool could do, or "". Judged by what the pattern covers,
+    not how it looks: it may glob only with * and ?, a Bash pattern must start with the program it runs, spelt out
+    (assignments like ``CI=1`` before it are fine; a wildcard straight after the name needs two letters or digits
+    before it), and a file pattern must spell part of a name, not only punctuation."""
+    if any(c in parg for c in _CLASS_CHARS):
+        return "uses [ ] or !, which glob a whole class of characters; grants glob only with * and ?"
+    if ptool == "Bash":
+        literal = _WILD.split(parg, maxsplit=1)[0]
+        wild = literal != parg
+        ws = literal.split()
+        done = len(ws) - (1 if wild and ws and not literal[-1:].isspace() else 0)   # words not cut by a wildcard
+        i = 0
+        while i < done and _ASSIGN.match(ws[i]):
+            i += 1
+        program = ws[i] if i < len(ws) else ""
+        whole = i < done                                   # ``R CMD*`` names R; ``a*`` is any program starting with a
+        if (not program or program.startswith("-") or not _PROGRAM_WORD.fullmatch(program)
+                or len(_PROGRAM.findall(program)) < (1 if whole else 2)):
+            return "doesn't start with the program it runs; spell the command's name before any wildcard"
+        return ""
+    if ptool in WRITE_TOOLS and not any(re.search(r"[^\W_]{2,}", piece) for piece in _WILD.split(parg)):
+        return "doesn't spell a file or folder name (two letters or digits in a row, outside the wildcards)"
+    return ""
+
+
 def validate_pattern(pattern: str) -> str:
     """A persistent grant's pattern, stripped, or ValueError when it is too broad to grant: a wildcard tool
-    name, all of Bash, or every file a write tool could touch."""
+    name, all of Bash, every file a write tool could touch, or a glob that covers nearly everything (:func:`_broad`)."""
     pattern = str(pattern or "").strip()
     m = _PAT.match(pattern)
     if not m:
@@ -384,10 +435,12 @@ def validate_pattern(pattern: str) -> str:
     ptool, parg = m.group("tool"), m.group("arg")
     if any(c in ptool for c in "*?["):
         raise ValueError("a grant names one tool, without wildcards")
+    example = 'Bash(make test*)' if ptool == 'Bash' else ptool + '(docs/*.md)'
     if ptool == "Bash" or ptool in WRITE_TOOLS:
         if parg is None or not parg.replace("*", "").replace("?", "").strip(" /."):
-            raise ValueError(f"{pattern!r} is too broad: name the command or file, e.g. "
-                             f"{'Bash(make test*)' if ptool == 'Bash' else ptool + '(docs/*.md)'}")
+            raise ValueError(f"{pattern!r} is too broad: name the command or file, e.g. {example}")
+    if parg is not None and (why := _broad(ptool, parg)):
+        raise ValueError(f"{pattern!r} is too broad: it {why}, e.g. {example}")
     return pattern
 
 
