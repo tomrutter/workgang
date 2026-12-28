@@ -35,7 +35,8 @@ HOW = {
     InboxType.PERMISSION: "Reply `/allow-once` or `/deny`. For a standing grant, use the web UI or a JSON answer.",
     InboxType.EXTERNAL: "Reply `/done` (optionally with a note) once it has happened.",
     InboxType.ERROR: "Reply `/retry` (optionally with guidance), `/restart`, `/cancel` or `/reject`.",
-    InboxType.CHECK: "Reply `/pass`, `/fail <why>` or `/waive <reason>`.",
+    InboxType.CHECK: ("Reply `/pass`, `/fail <why>` or `/waive <reason>`. For changes to control files, `/pass` "
+                      "approves them and `/fail <why>` refuses them; they can't be waived."),
 }
 COMMANDS: dict[InboxType, dict[str, tuple[str, str]]] = {   # command -> (response key, value)
     InboxType.REVIEW: {"approve": ("verdict", "approve"), "request-changes": ("verdict", "changes"),

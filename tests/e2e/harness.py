@@ -32,11 +32,11 @@ def git(cwd: Path, *args: str) -> str:
 
 
 class Demo:
-    def __init__(self, root: Path, scenario: str, land: str = "merge", shim: bool = False):
+    def __init__(self, root: Path, scenario: str, land: str = "merge", shim: bool = False, python: str = ""):
         self.root = Path(root)
         self.scenario = scenario
         self.land = land
-        self.repo = demos.seed(self.root, scenario, land=land)
+        self.repo = demos.seed(self.root, scenario, land=land, **({"python": python} if python else {}))
         self.origin = self.root / "origin.git"
         self.markers = self.root / "markers"
         self.markers.mkdir()
@@ -48,6 +48,7 @@ class Demo:
         self.shim_dir = self.root / "shim"
         self.shim_hold = ""
         self.logs = self.root          # where run<N>.log goes (the disk-full test keeps it off the full disk)
+        self.extra_env: dict[str, str] = {}   # added to every workgang process's environment (T89: a canary secret)
         if land == "pr" or shim:
             self.bin.mkdir()
         gh = f'"{sys.executable}" "{FAKE_GH}"'
@@ -67,6 +68,7 @@ class Demo:
     def env(self) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items() if k not in ("WORKGANG_CI", "GITHUB_ACTIONS")}
         env["PYTHONUNBUFFERED"] = "1"
+        env.update(self.extra_env)
         if self.bin.is_dir():
             env["PATH"] = str(self.bin) + os.pathsep + env.get("PATH", "")
         if self.shim_dir.is_dir():
