@@ -11,6 +11,7 @@ import { CapabilityStrip, agentLabel, missingWhy } from "../components/Capabilit
 import { SecurityChip, SecurityPanel } from "../components/Security";
 import { Item } from "./Inbox";
 import { RunsTable } from "./Ledger";
+import { Cost } from "../components/Cost";
 
 const TABS = ["activity", "timeline", "review", "spec", "diff", "cost", "security", "terminal"] as const;
 type Tab = (typeof TABS)[number];
@@ -66,7 +67,7 @@ export function TaskView({ id, tab }: { id: string; tab?: string }) {
         <div className="task-meta">
           <StatusMark status={t.status} /> <KindTag kind={t.kind} />
           {t.depends_on.length > 0 && <span>after {t.depends_on.map((x) => <TaskLink key={x} id={x} />)}</span>}
-          <span>{money(t.cost_usd)}</span>
+          <Cost usd={t.cost_usd} label={t} />
           {t.session_id && <span className="muted">session {t.session_id.slice(0, 8)}</span>}
           {d.worktree && <span className="muted" title={d.worktree}>worktree kept</span>}
           <SecurityChip sec={d.security} taskId={id} />
@@ -126,7 +127,10 @@ export function TaskView({ id, tab }: { id: string; tab?: string }) {
       {current === "security" && <SecurityPanel sec={d.security} taskId={id} />}
       {current === "cost" && (
         <div className="taskcost">
-          <h3>Sessions <span className="muted">{money(t.cost_usd)} in total</span></h3>
+          <h3>Sessions <span className="muted"><Cost usd={t.cost_usd} label={t} /> in total</span></h3>
+          {t.cost_source === "local" && <p className="muted small">Local sessions record $0, so dollar caps don't apply. That isn't evidence the compute was free.</p>}
+          {(t.unavailable_runs || 0) > 0 && <p className="muted small">{t.unavailable_runs} session run{t.unavailable_runs === 1 ? "" : "s"} reported no
+            cost Workgang could estimate. The total leaves {t.unavailable_runs === 1 ? "it" : "them"} out rather than counting $0; dollar caps charge each at its allowance.</p>}
           <RunsTable runs={d.runs} hideTask />
           <h3>Commits on main</h3>
           {d.commits.length === 0 ? <p className="empty">Nothing from this task has landed on main yet.</p> : (

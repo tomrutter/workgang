@@ -2394,6 +2394,42 @@ def test_rejected_draft_is_not_rescheduled_unless_reopened(engine, repo):
     assert (repo / ".workgang/plans" / planner.plan_id / "tasks" / f"{drop}.md").exists()
 
 
+def test_retry_or_restart_of_a_rejected_or_cancelled_task_is_refused(engine):
+    """T57: only "reopen" brings back a rejected or cancelled task; "retry" and "restart" used to move it to ready."""
+    p = plan_of(engine)
+    a = engine.create_task(p.id, "Broken", "build", "fake: fail broken")
+    b = engine.create_task(p.id, "Later", "build", "fake: block not yet")
+
+    async def go():
+        await engine.wait_idle()
+        await engine.task_action(a.id, "reject")
+        await engine.task_action(b.id, "cancel")
+        for tid in (a.id, b.id):
+            for action in ("retry", "restart"):
+                with pytest.raises(ValueError, match="reopen it"):
+                    await engine.task_action(tid, action)
+        await engine.wait_idle()
+
+    run(go())
+    assert engine.store.task(a.id).status == Status.REJECTED
+    assert engine.store.task(b.id).status == Status.CANCELLED
+
+
+def test_hand_written_dependency_cycle_does_not_stop_the_scheduler(engine, repo):
+    """T57: sync only warns about a cycle in hand-written specs; ranking used to recurse forever on it."""
+    from workgang import specs
+    from workgang.models import Task
+    p = plan_of(engine)
+    other = engine.create_task(p.id, "Unrelated", "build", "fake: sleep 0.1")
+    for tid, dep in (("T900", "T901"), ("T901", "T900")):
+        specs.write_task(repo, Task(id=tid, plan_id=p.id, title=tid, kind=Kind.BUILD, depends_on=[dep]))
+    engine.sync_from_files()
+    run(engine.wait_idle())
+    assert engine.store.task(other.id).status == Status.DONE
+    assert {engine.store.task(t).status for t in ("T900", "T901")} == {Status.BLOCKED}
+    assert engine.snapshot()["tasks"]
+
+
 def test_plain_approve_still_approves_every_draft_and_records_it(engine):
     planner = _four_drafts(engine)
 

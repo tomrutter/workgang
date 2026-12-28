@@ -3,6 +3,7 @@ import { api } from "./api";
 import { live, useLive } from "./live";
 import type { Mode, Snapshot } from "./types";
 import { money, useNarrow, useRoute } from "./components/bits";
+import { Cost } from "./components/Cost";
 import { Board } from "./views/Board";
 import { Inbox } from "./views/Inbox";
 import { TaskView } from "./views/TaskView";
@@ -90,7 +91,7 @@ export function App() {
             {snap.caps.max_usd > 0 && <span>{money(snap.caps.used_usd)} / {money(snap.caps.max_usd)}</span>}
             {snap.caps.max_tasks > 0 && <span>{snap.caps.used_tasks}/{snap.caps.max_tasks} tasks</span>}
           </a>
-        ) : <span className="spend" title="Spend today">{money(snap.spend_today)} today</span>}
+        ) : <span className="spend"><Cost usd={snap.spend_today} label={snap.spend_today_label} note="Spend today" /> today</span>}
         <span className={`conn ${connected ? "ok" : ""}`} title={connected ? "Live" : "Reconnecting; polling every 3 s"}>{connected ? "Live" : "Polling"}</span>
       </header>
       {(snap.capacity && snap.capacity !== "at max parallel sessions" && snap.capacity !== "paused") && <div className="banner">Not starting new sessions: {snap.capacity}.</div>}

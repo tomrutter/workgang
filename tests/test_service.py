@@ -133,6 +133,66 @@ def test_reads_return_json_ready_shapes(engine):
     json.dumps([status, got, settings], default=str)
 
 
+def _ran(engine, task_id, source, cost, *, ended=True):
+    s = engine.store
+    rid = s.start_run(task_id, None, "attended", "task", None)
+    if ended:
+        s.end_run(rid, result="completed", cost_source=source, cost_usd=cost)
+        s.add_spend(task_id, cost, source)
+    return rid
+
+
+def test_board_task_and_commit_costs_carry_their_source_label(engine):
+    """T44: every cost figure the board, task and commit views show says whether it was reported, estimated,
+    unavailable or local, and an unknown cost is counted beside the figure, not added in as $0."""
+    p = a_plan(engine)
+    costs = {"reported": 0.5, "estimated": 0.25, "unavailable": None, "local": 0.0}
+    tasks = {src: engine.create_task(p.id, src, "external", "") for src in costs}
+    for src, t in tasks.items():
+        _ran(engine, t.id, src, costs[src])
+    both = engine.create_task(p.id, "Both", "external", "")
+    _ran(engine, both.id, "reported", 0.1)
+    _ran(engine, both.id, "estimated", 0.2)
+    going = engine.create_task(p.id, "Going", "external", "")
+    _ran(engine, going.id, "unavailable", None, ended=False)
+    idle = engine.create_task(p.id, "Idle", "external", "")
+    engine.store.add_commit({"sha": "a" * 40, "task_id": tasks["estimated"].id, "kind": "task", "subject": "x"})
+    engine.store.add_commit({"sha": "b" * 40, "task_id": both.id, "kind": "task", "subject": "y"})
+
+    status = svc_call(engine, "project.status")
+    rows = {t["id"]: t for t in status["tasks"]}
+    for src, t in tasks.items():
+        assert rows[t.id]["cost_source"] == src, src
+        assert rows[t.id]["unavailable_runs"] == (1 if src == "unavailable" else 0)
+    assert rows[tasks["unavailable"].id]["cost_usd"] == 0.0     # the figure leaves the unknown run out...
+    assert rows[tasks["unavailable"].id]["cost_sources"] == {"unavailable": 0.0}   # ...and says so
+    assert rows[both.id]["cost_source"] == "mixed" and rows[both.id]["cost_sources"] == {"reported": 0.1,
+                                                                                         "estimated": 0.2}
+    # a run still going has no cost yet: no label until it ends, but it is counted
+    assert (rows[going.id]["cost_source"], rows[going.id]["running_runs"], rows[going.id]["unavailable_runs"]) == (
+        "none", 1, 0)
+    assert (rows[idle.id]["cost_source"], rows[idle.id]["cost_sources"]) == ("none", {})
+    for key in ("spend_total_label", "spend_today_label"):
+        lab = status[key]
+        assert lab["cost_source"] == "mixed" and lab["unavailable_runs"] == 1 and lab["running_runs"] == 1
+        assert lab["cost_sources"] == {"reported": 0.6, "estimated": 0.45, "unavailable": 0.0, "local": 0.0}
+    assert abs(status["spend_total"] - 1.05) < 1e-9
+    summary = svc_call(engine, "ledger.costs")      # the ledger agrees: the run still going adds no label
+    assert summary["total_sources"] == status["spend_total_label"]["cost_sources"]
+    assert (summary["running_runs"], summary["unavailable_runs"], summary["today_unavailable_runs"]) == (1, 1, 1)
+
+    listed = {t["id"]: t for t in svc_call(engine, "tasks.list")["items"]}
+    assert listed[tasks["local"].id]["cost_source"] == "local" and listed[both.id]["cost_source"] == "mixed"
+    for src, t in tasks.items():
+        assert svc_call(engine, "tasks.get", task_id=t.id)["task"]["cost_source"] == src
+    got = svc_call(engine, "tasks.get", task_id=both.id)
+    assert {r["cost_source"] for r in got["runs"]} == {"reported", "estimated"}
+
+    merges = {e["task_id"]: e for e in svc_call(engine, "ledger.commits")["items"] if e["type"] == "merge"}
+    assert merges[tasks["estimated"].id]["cost_source"] == "estimated"
+    assert merges[both.id]["cost_source"] == "mixed" and merges[both.id]["cost_sources"]["reported"] == 0.1
+
+
 def test_writes_and_the_review_and_plan_sugar(engine):
     p = a_plan(engine, scope=["src/**"])
     proposal = [{"key": "a", "title": "Build", "kind": "build", "scope": ["src/a/**"],

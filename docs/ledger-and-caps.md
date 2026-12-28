@@ -76,8 +76,43 @@ With an agent that reports no cost, give it a session cap smaller than the task 
 
 ## What the numbers mean
 
-- **API key** sessions record Claude Code's reported cost.
-- **Endpoint** sessions record Claude Code's estimate at Anthropic's list prices, which may not be what your endpoint charges.
-- **Local** sessions record $0, so dollar budgets and caps don't apply to them.
+Every cost figure Workgang shows carries a label saying where it came from. Each run's cost has one of four
+sources, and a figure made of several runs (a task's total, a day, an area, the board's totals) is labelled with
+their shared source, or **mixed**; hover over a mixed figure to see the split.
+
+| Label | Shown as | Where it comes from |
+|---|---|---|
+| **reported** | `$0.42 reported` | The agent reported it. For Claude Code this is its own cost figure: with an **API key**, what it calculates at Anthropic's prices for your account. |
+| **estimate** | `≈$0.42 estimate` | The agent reported no cost, but did report tokens and a model in Workgang's bundled price table, so Workgang priced them. **Endpoint** sessions (Bedrock, Vertex, a gateway) and most other agent CLIs land here or in *unknown*. |
+| **unknown** | `unknown` | Neither: no cost and nothing Workgang could price. It is never shown or totalled as $0; totals leave it out and say how many runs they leave out (`+1 unknown`), and dollar caps charge it as described [above](#when-the-cost-is-unknown). |
+| **local** | `$0.00 local` | A local model (`claude.auth = "local"`). Workgang records $0, so dollar budgets and caps don't apply to it. |
+
+A run that is still going has no cost yet and adds no label: the ledger shows it as *running*, and its cost counts
+once it ends. Each session row on the Ledger page also has Workgang's estimate and the price-table version in its
+tooltip, so you can compare a reported figure with the estimate. To re-price estimates with a newer price table, see
+`ledger.recalculate`; reported figures never change.
+
+In the API, each task in `GET /api/v1/status` and `/api/v1/tasks` carries `cost_source`, `cost_sources` (USD per
+source), `unavailable_runs` and `running_runs` beside its `cost_usd`; `spend_today_label` and `spend_total_label`
+label the board's totals, and merges in `/api/v1/ledger/commits` carry the same fields. `/api/v1/ledger/costs` labels
+its figures with `cost_source`, `total_source` and `today_source`.
+
+### Workgang's figures are not your bill
+
+The figures, and the dollar caps that use them, are Workgang's accounting of what its sessions cost. They may not map
+onto what you actually pay or what limits you:
+
+- **Subscriptions** (`claude.auth = "subscription"`, a Claude Pro or Max login) are limited by usage windows and weekly
+  limits, not dollars. Claude Code may still report a dollar figure at API prices, but your subscription is not
+  charged that amount, and running out of a usage window has nothing to do with Workgang's dollar caps. Use the
+  minutes, turns and token caps to pace a subscription, and expect a "usage limit" pause from the provider even when
+  every Workgang cap has room.
+- **Provider billing** can differ from both reported and estimated figures: negotiated or committed-use discounts,
+  batch or regional pricing, an endpoint's own prices or a gateway's markup, taxes, and anything spent outside
+  Workgang on the same account. Estimates use list prices from a table that ships with Workgang and can go out of
+  date. Check your provider's console for what you were charged; to have a hard limit, set one there as well.
+- **A local session at $0 is not evidence the compute was free.** Workgang records $0 because nothing is billed
+  through it, but your hardware, electricity, or a hosted GPU still cost something, and Workgang does not measure it.
+  Dollar caps don't limit local sessions; minutes, turns and tokens caps do.
 
 See [Configuration](configuration.md#authentication).

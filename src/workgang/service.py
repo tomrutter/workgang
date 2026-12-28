@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Protocol
 
-from . import __version__, evidence, metrics, timeline
+from . import __version__, evidence, ledger, metrics, timeline
 from .config import redact
 from .dag import CycleError
 from .integration import INTEGRATION_ID, VERIFIED
@@ -818,6 +818,28 @@ def task_gates(engine: Engine, t: Any, *, full: bool = False, report: dict[str, 
             "human": _human_gate(report)}
 
 
+def label_costs(engine: Engine, snap: dict[str, Any]) -> dict[str, Any]:
+    """Source labels (T44) beside the cost figures of a board snapshot: each task's ``cost_usd`` gets
+    ``cost_source``, ``cost_sources``, ``unavailable_runs`` and ``running_runs`` (:func:`ledger.cost_label`), and
+    ``spend_today`` / ``spend_total`` get ``spend_today_label`` / ``spend_total_label`` in the same shape."""
+    runs = engine.store.runs(limit=100_000)
+    by_task: dict[str, list[dict[str, Any]]] = {}
+    for r in runs:
+        by_task.setdefault(r["task_id"], []).append(r)
+    for d in snap.get("tasks", []):
+        d.update(ledger.cost_label(by_task.get(d["id"], [])))
+    if "spend_total" in snap:
+        midnight = time.mktime(time.strptime(time.strftime("%Y-%m-%d"), "%Y-%m-%d"))
+        snap["spend_total_label"] = ledger.cost_label(runs)
+        snap["spend_today_label"] = ledger.cost_label([r for r in runs if r["started_at"] >= midnight])
+    return snap
+
+
+def task_cost_label(engine: Engine, task_id: str) -> dict[str, Any]:
+    """:func:`ledger.cost_label` for all of one task's runs: the label of its ``cost_usd``."""
+    return ledger.cost_label(engine.store.runs(limit=100_000, task_id=task_id))
+
+
 def integration_overview(engine: Engine) -> dict[str, Any]:
     """The integration stage at a glance: settings, the queue, the open candidate and the failed candidates kept
     for inspection (newest first)."""
@@ -890,7 +912,7 @@ class Service:
         """The board (``project.status``)."""
         engine = self.engine
         self._refresh()
-        snap = evidence.add_summaries(engine, engine.snapshot())
+        snap = label_costs(engine, evidence.add_summaries(engine, engine.snapshot()))
         snap["api_version"] = API_VERSION
         # capabilities of each agent a task names ("" = the default backend), for take-over links outside the task page
         keys = {""} | {str(t.get("agent") or "") for t in snap.get("tasks", [])}
@@ -997,7 +1019,7 @@ class Service:
 
     async def tasks_list(self, status: list[str] | None = None, plan: str = "", kind: str = "") -> dict[str, Any]:
         self._refresh()
-        snap = evidence.add_summaries(self.engine, self.engine.snapshot())
+        snap = label_costs(self.engine, evidence.add_summaries(self.engine, self.engine.snapshot()))
         return {"items": [t for t in snap["tasks"] if (not status or t["status"] in status)
                           and (not plan or t["plan_id"] == plan) and (not kind or t["kind"] == kind)]}
 
@@ -1006,6 +1028,7 @@ class Service:
         engine = self.engine
         t = self._task(task_id)
         d = engine.task_detail(task_id)
+        d["task"].update(ledger.cost_label(d["runs"]) if len(d["runs"]) < 100 else task_cost_label(engine, task_id))
         d["acceptance"] = evidence.task_report(engine, t)
         d["capabilities"] = self.caps_view(self.agent_caps(t))
         d["gates"] = task_gates(engine, t, full=True, report=d["acceptance"], events=d["events"])
@@ -1102,7 +1125,15 @@ class Service:
         return await asyncio.to_thread(self.engine.ledger_summary)
 
     async def ledger_commits(self, limit: int = 300) -> dict[str, Any]:
-        return {"items": self.engine.ledger_commits(limit)}
+        items = self.engine.ledger_commits(limit)
+        merges = [e for e in items if e.get("type") == "merge"]
+        if merges:            # a merge's cost_usd is its task's total: label it like the task's (T44)
+            by_task: dict[str, list[dict[str, Any]]] = {}
+            for r in self.engine.store.runs(limit=100_000):
+                by_task.setdefault(r["task_id"], []).append(r)
+            for e in merges:
+                e.update(ledger.cost_label(by_task.get(e.get("task_id") or "", [])))
+        return {"items": items}
 
     async def metrics_get(self, goal: str = "", since: str = "") -> dict[str, Any]:
         when = metrics.parse_since(since or None)

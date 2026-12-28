@@ -5,6 +5,7 @@ import type { Snapshot, Status, Task } from "../types";
 import { KindTag, ScopeChips, StatusMark, WhyNot, ago, money } from "../components/bits";
 import { ChecksBadge } from "../components/Acceptance";
 import { GateBadges, IntegrationPanel } from "../components/Gates";
+import { Cost } from "../components/Cost";
 
 const LANES: { title: string; hint: string; statuses: Status[] }[] = [
   { title: "Needs you", hint: "Questions, reviews, permissions and errors", statuses: ["needs_input", "error", "waiting_external"] },
@@ -35,6 +36,7 @@ function Ticket({ t }: { t: Task }) {
         {t.taken_over && <span className="warn">taken over</span>}
         {t.live_question && <span className="live-pill">Asking you now</span>}
         {t.handoffs > 0 && <span>{t.handoffs} handoff{t.handoffs > 1 ? "s" : ""}</span>}
+        {t.cost_source && t.cost_source !== "none" && <Cost usd={t.cost_usd} label={t} compact />}
         {(t.blocked_by_rejected?.length ?? 0) > 0 && <span className="warn">depends on rejected {t.blocked_by_rejected!.join(", ")}</span>}
         <span>{ago(t.updated_at)}</span>
       </div>
@@ -104,7 +106,8 @@ export function Board({ snap }: { snap: Snapshot }) {
           </section>
         ))}
       </div>
-      <p className="footnote">Spent today {money(snap.spend_today)} · in total {money(snap.spend_total)}</p>
+      <p className="footnote">Spent today <Cost usd={snap.spend_today} label={snap.spend_today_label} /> · in total{" "}
+        <Cost usd={snap.spend_total} label={snap.spend_total_label} /> · <a href="#/ledger/spending">ledger</a></p>
     </div>
   );
 }

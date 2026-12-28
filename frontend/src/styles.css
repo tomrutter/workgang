@@ -713,3 +713,25 @@ code { overflow-wrap: anywhere; }
   border: 1px solid var(--rule); border-radius: var(--r); padding: 1rem; margin-bottom: 0.75rem; }
 .qr svg { display: block; width: 220px; height: 220px; }
 .pair-code { font: 600 1.8rem/1 var(--mono); letter-spacing: 0.15em; margin: 0.25rem 0 0.75rem; }
+
+/* cost source labels (T44): reported, estimated, unavailable (unknown), local, mixed */
+.cost { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cost-src {
+  display: inline-block; margin-left: 0.3em; padding: 0 0.3em; border: 1px solid currentColor; border-radius: 3px;
+  font: 500 0.68rem/1.35 var(--narrow); letter-spacing: 0.02em; vertical-align: 0.12em; opacity: 0.75;
+}
+.cost-estimated, .cost-mixed { font-style: italic; }
+.cost-estimated .cost-src, .cost-mixed .cost-src { font-style: normal; }
+.cost-unavailable { color: #8A6400; font-style: italic; }
+.cost-local .cost-src { border-style: dashed; }
+.cost-plus { color: #8A6400; opacity: 1; }
+.stats b .cost-src { font-size: 0.7rem; vertical-align: 0.4em; }
+.topbar .cost-plus, .topbar .cost-unavailable { color: inherit; }
+.daycol-bar.src-estimated, .daycol-bar.src-mixed { opacity: 0.7; }
+.daycol-bar.src-local { opacity: 0.45; }
+.cost-key { margin: 0.6rem 0 1rem; font-size: 0.85rem; }
+.cost-key summary { cursor: pointer; color: var(--muted); }
+.cost-legend { display: grid; gap: 0.3rem; margin: 0.5rem 0; }
+.cost-legend div { display: grid; grid-template-columns: 6rem 1fr; gap: 0.6rem; align-items: baseline; }
+.cost-legend dt .cost-src { margin-left: 0; }
+.cost-legend dd { margin: 0; }
