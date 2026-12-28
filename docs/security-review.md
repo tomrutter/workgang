@@ -7,7 +7,7 @@ To report a vulnerability, see [SECURITY.md](https://github.com/tomrutter/workga
 | | |
 |---|---|
 | Release | 0.3.0 (unreleased) |
-| Reviewed | 2026-12-27, against `main` after the fixes for T115–T117, T119, T121 and T128 |
+| Reviewed | 2026-12-27, against `main` after the fixes for T115–T117, T119–T121 and T128 |
 | Internal review | T37, [`.workgang/reviews/T37.md`](https://github.com/tomrutter/workgang/blob/main/.workgang/reviews/T37.md) |
 | Adversarial tests | T93, [`tests/security/`](https://github.com/tomrutter/workgang/tree/main/tests/security) |
 | Outside review | Not yet done |
@@ -116,7 +116,7 @@ maps each area to its tests.
 | H1 gate commands run session code unconfined | Fixed | T117 (PR 48) | `security/test_env_and_secrets.py::test_restricted_cli_agent_and_gate_get_only_the_minimal_environment`; `test_sandbox.py::test_real_container_runs_the_gate_commands` |
 | H2 sandbox can rewrite shared refs | Open | T118 ([PR 54](https://github.com/tomrutter/workgang/pull/54)) | Known gap in `security/test_container.py` |
 | H3 CLI briefing written through a symlink | Fixed | T119 (PR 52) | `test_backend_contract.py::test_cli_briefing_refuses_a_symlink_and_leaves_the_target_untouched` |
-| H4 files that widen later sessions aren't flagged | Open | T120 ([PR 53](https://github.com/tomrutter/workgang/pull/53)) | — |
+| H4 files that widen later sessions aren't flagged | Fixed | T120 (PR 53) | `test_engine.py::test_control_file_change_lands_only_after_a_person_approves_it`, `::test_control_file_approval_is_bound_to_the_exact_changes` |
 | H5 ways around the control key | Fixed | T121 (PR 51) | `security/test_remote_ui.py`, `test_webauth.py` |
 | Worktree git hooks run on the host | Fixed | T128 (PR 52) | `test_engine.py::test_hooks_under_a_relative_hooks_path_in_a_worktree_never_run_in_workgangs_git_calls` |
 | M1 broad or steered grant patterns | Open | T122 | Known gap in `security/test_shell_and_allowlist.py` |
@@ -130,7 +130,7 @@ Critical and high findings block the 0.3 release. Medium and low findings are no
 
 ## Open issues
 
-- **H2 and H4** have fixes in review (PRs 54 and 53). They must merge before 0.3.
+- **H2** has a fix in review (PR 54). It must merge before 0.3.
 - **Medium and low findings** (T122–T127) are open. They are listed above with their known-gap tests.
 - **Restricted doesn't confine programs.** The allowlist decides which commands run, not what they do:
   `npm run build` or `pytest` runs worktree code as you, and that code can read files and reach the network. Only
