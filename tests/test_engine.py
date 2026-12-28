@@ -2,6 +2,7 @@ import asyncio
 import json
 import pytest
 import sys
+import subprocess
 import time
 
 from conftest import git, run
@@ -3227,4 +3228,7 @@ def test_a_non_ascii_file_name_inside_the_scope_merges(engine, repo):
                            scope=["packages/api/**"])
     run(engine.wait_idle())
     assert engine.store.task(t.id).status == Status.DONE, engine.store.task(t.id).error
-    assert git(repo, "ls-tree", "-r", "--name-only", "-z", "main", "packages").rstrip("\0") == "packages/api/café.py"
+    # decode as UTF-8 ourselves: the conftest helper uses the locale's code page, which on Windows isn't UTF-8
+    names = subprocess.run(["git", "ls-tree", "-r", "--name-only", "-z", "main", "packages"], cwd=repo,
+                           capture_output=True, check=True).stdout.decode("utf-8")
+    assert names.rstrip("\0") == "packages/api/café.py"
