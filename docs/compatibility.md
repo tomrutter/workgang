@@ -86,6 +86,8 @@ While Workgang is at 0.x:
 
 From 1.0, format changes will need a major release.
 
+The HTTP API, the MCP tools, `--json` output and webhook payloads follow a parallel policy of their own; see [HTTP API](api.md#compatibility-policy).
+
 ## Adding a migration
 
 When a change to Workgang changes what goes in a goal, plan or task file or in `config.toml`:

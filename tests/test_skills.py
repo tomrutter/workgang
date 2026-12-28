@@ -80,8 +80,7 @@ def test_http_api_reference_matches_routes(engine):
     documented = re.findall(r"`(GET|POST|PUT|PATCH|WS) (/[^`?\s]+)", skill_text("workgang-orchestrate", "http-api.md"))
     assert documented
     for method, path in documented:
-        path = path.replace("{id}", "{id:int}") if path.startswith("/api/inbox/") else path
-        assert (method, path) in routes, f"{method} {path}"
+        assert {(method, path), (method, path.replace("{id}", "{id:int}"))} & routes, f"{method} {path}"
 
 
 def test_install_copies_and_protects_local_edits(tmp_path):

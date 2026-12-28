@@ -1,5 +1,7 @@
 import json
+import os
 import time
+from pathlib import Path
 
 import pytest
 
@@ -586,6 +588,94 @@ def test_v1_keeps_the_control_key_and_the_request_guard(engine):
         assert r.status_code == 403 and r.json()["error"]["code"] == "forbidden_origin"
         r = c.put("/api/settings", json={"max_parallel": 3})            # legacy shape on the alias
         assert r.status_code == 401 and "control key" in r.json()["error"]
+
+
+# ---- the OpenAPI document and the reference docs (T53) -------------------------------------------------------------
+ROOT = Path(__file__).resolve().parents[1]
+OPENAPI_FILE = ROOT / "docs" / "openapi.json"
+GENERATED_DOCS = [ROOT / "docs" / "api.md",
+                  ROOT / "src" / "workgang" / "claude_plugin" / "skills" / "workgang-orchestrate" / "http-api.md"]
+
+
+def test_api_schema_served_matches_the_committed_one_and_the_docs(engine):
+    """docs/openapi.json and the operations tables are what the code serves. After a deliberate API change,
+    WORKGANG_UPDATE_API_DOCS=1 rewrites them (and the diff is checked against the policy in docs/api.md)."""
+    from workgang import service
+    app = create_app(engine, start_engine=False)
+    with TestClient(app, base_url=LOCAL) as c:
+        r = c.get("/api/v1/openapi.json")
+        assert r.status_code == 200 and "deprecation" not in r.headers
+        served = r.json()
+    if os.environ.get("WORKGANG_UPDATE_API_DOCS"):
+        OPENAPI_FILE.write_text(json.dumps(served, indent=2) + "\n", encoding="utf-8", newline="\n")
+        for f in GENERATED_DOCS:
+            f.write_text(service.splice_reference(f.read_text(encoding="utf-8")), encoding="utf-8", newline="\n")
+    committed = json.loads(OPENAPI_FILE.read_text(encoding="utf-8"))
+    assert served == committed, "the API changed: run WORKGANG_UPDATE_API_DOCS=1 pytest tests/test_server.py " \
+                                "-k api_schema, and check the change against docs/api.md's policy"
+    for f in GENERATED_DOCS:
+        text = f.read_text(encoding="utf-8")
+        assert service.splice_reference(text) == text, f"{f.name} is out of date (WORKGANG_UPDATE_API_DOCS=1)"
+        for o in service.OPERATIONS:
+            assert f"`{o.method} /api/v1{o.path}`" in text, (f.name, o.name)
+
+
+def test_api_schema_covers_every_operation_with_documented_errors():
+    from workgang import service
+    from workgang.service import OPERATIONS, ServiceError
+    doc = service.openapi()
+    assert doc["openapi"].startswith("3.1") and doc["info"]["version"] == str(service.API_VERSION)
+    ops = {e["operationId"]: (path, m, e) for path, item in doc["paths"].items() for m, e in item.items()}
+    assert set(ops) == {o.name for o in OPERATIONS}
+    for o in OPERATIONS:
+        path, method, e = ops[o.name]
+        assert (path, method) == ("/api/v1" + o.path, o.method.lower())
+        assert {"400", "401", "403", "500"} <= set(e["responses"]), o.name
+        assert str(o.status) in e["responses"]
+        if o.path_params:
+            assert "404" in e["responses"] and {p["name"] for p in e["parameters"] if p["in"] == "path"} == \
+                set(o.path_params)
+        if o.method != "GET" and set(o.props) - set(o.path_params):
+            body = e["requestBody"]["content"]["application/json"]["schema"]
+            assert body["additionalProperties"] is False and set(body.get("required", [])) <= set(o.required)
+        assert e["x-workgang"]["needs_control_key"] is (o.method != "GET")
+        for ref in e["responses"].values():
+            if "$ref" in ref:
+                assert ref["$ref"].rsplit("/", 1)[1] in doc["components"]["responses"]
+    # every error code is in the schema and in docs/api.md's table, with its status
+    assert set(service.ERROR_CODES) == set(ServiceError.STATUS)
+    api_md = (ROOT / "docs" / "api.md").read_text(encoding="utf-8")
+    for code, status in ServiceError.STATUS.items():
+        assert f"| `{code}` | {status} | {ServiceError.EXIT[code]} |" in api_md, code
+        assert code in doc["components"]["schemas"]["Error"]["properties"]["error"]["properties"]["code"][
+            "description"]
+    for word in ("Deprecation: true", "/api/v2", "Additive changes", "Breaking changes"):
+        assert word in api_md
+    nav = (ROOT / "zensical.toml").read_text(encoding="utf-8")
+    assert '"api.md"' in nav
+
+
+def test_api_schema_is_valid_openapi():
+    validator = pytest.importorskip("openapi_spec_validator")
+    from workgang.service import openapi
+    validator.validate(openapi())
+
+
+def test_legacy_aliases_are_routes_and_say_they_are_deprecated(engine):
+    from workgang.service import LEGACY_ALIASES, op
+    app = create_app(engine, start_engine=False)
+    routes = {(m, r.path) for r in app.routes if getattr(r, "methods", None) for m in r.methods}
+    for name, aliases in LEGACY_ALIASES.items():
+        op(name)
+        for alias in aliases:
+            method, path = alias.split(" ", 1)
+            assert (method, path) in routes, alias
+    with TestClient(app, base_url=LOCAL) as c:
+        for alias in sorted({a for v in LEGACY_ALIASES.values() for a in v if a.startswith("GET ")
+                             and "{" not in a}):
+            r = c.get(alias.split(" ", 1)[1])
+            assert r.status_code < 500 and r.headers.get("deprecation") == "true", alias
+        assert "deprecation" not in c.get("/api/v1/status").headers
 
 
 # ---- H5 (T121): no way around the control key from what a restricted session can read ---------------------------

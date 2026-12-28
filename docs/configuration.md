@@ -47,6 +47,7 @@ extra = ["Bash(cargo test*)", "Bash(dotnet test*)"]
 | `[models]` | Model and effort per task kind, and the tiers a task climbs after a failed fix; see [Models, effort and other agents](models-and-agents.md) |
 | `[agents.<name>]` | Agent profiles a task can run on (other CLIs, or Claude with its own model) |
 | `[notify]` | Webhook and desktop notifications; see [Messages, notes and notifications](messages-and-notes.md) |
+| `[hooks]` | [Automation hooks](#automation-hooks-and-export): selected events as JSON to your own endpoint |
 | `[notes]` | Who gets shared notes, and how much goes in a briefing |
 | `[pr]` | Pull-request landing (`git.land = "pr"`); see [Reviewer and pull requests](review-and-pull-requests.md) |
 | `[server]` | Host, port, `allowed_hosts` and session lifetimes for `workgang serve` (see [The web server](#the-web-server); the token is never set here) |
@@ -190,6 +191,71 @@ These are the routes around the key that Workgang closes (security finding H5), 
 A program that an allowed command starts runs as your user, so with enough effort it could still change `state.db` directly or read the memory of the browser or the server. Only an OS sandbox closes that: the `sandboxed` profile does for agent CLIs and their gate commands, but Claude sessions can't run sandboxed yet.
 
 **Reading needs no key** unless a server token is set (security finding L1, accepted). Any program on your machine can read the API: tasks, transcripts, the inbox and grants. That is what `state.db` holds, and sessions under `trusted-local` and `restricted` may read that file anyway. A sandboxed session can reach the API only when its network is on and the runtime routes to your machine's loopback (Docker Desktop's `host.docker.internal`). To make every read need the token, the control key or a signed-in browser, set `WORKGANG_TOKEN` or the token file; to keep sandboxed sessions away from it, set `security.network = false`. The docs browser (`/api/docs/file`) serves only the Markdown files it lists, never `.env`, git's files or other files in the repository, and a `.md` link counts by the file it points at.
+
+## Automation hooks and export
+
+`[notify]` tells *you* that something needs you. `[hooks]` is for *programs*: a CI job, a dashboard, a chat bot.
+It posts selected events to a URL as JSON, one request per event, in the order they happened.
+
+```toml
+[hooks]
+webhook_url_env = "WORKGANG_HOOK_URL"   # the env var holding the URL (or webhook_url = "...", which is committed)
+events = ["transition", "inbox", "landed"]   # the default; "*" for all of them
+statuses = []                    # transitions only into these statuses, e.g. ["done", "error"]; empty = all
+tasks = []                       # only these tasks; empty = all
+secret_env = "WORKGANG_HOOK_SECRET"   # optional: sign each body with this env var's value
+```
+
+| `events` name | Sent when |
+|---|---|
+| `transition` | A task changes status (`payload.from`, `payload.to`, `reason`, `actor`) |
+| `inbox` | An inbox item opens, changes or is answered (`payload.action` is `opened`, `updated` or `answered`) |
+| `landed` | A task's work lands on main, or its pull request is merged (`commit_sha`) |
+| `pr` | A pull request is opened or changes state |
+| `error` | A task fails, or the merge gate fails |
+| `rollback` | Main is rolled back |
+
+Unknown names are ignored. Session transcripts are never sent. Each request is a `POST` with this body:
+
+```json
+{ "format": "workgang-hook", "api_version": 1, "hook": "transition", "project": "my-repo",
+  "event": { "id": 812, "type": "status", "task_id": "T5", "ts": "2026-12-28T10:15:02.114Z", "actor": "git",
+             "reason": "merged", "op_id": "M7", "payload": { "from": "merging", "to": "done", "title": "..." } } }
+```
+
+and the headers `X-Workgang-Event` (the hook name), `X-Workgang-Delivery` (the event id, so a receiver can drop
+repeats) and, with `secret_env`, `X-Workgang-Signature: sha256=<HMAC-SHA256 of the body with the secret>`. The
+payload is part of the versioned API ([HTTP API](api.md#compatibility-policy)): fields may be added, not removed.
+
+**Redaction.** Hook bodies follow the same rules as the event log and the export: secrets Workgang knows (the
+server token, webhook URLs and keys from the config, credentials from the environment and `redact.env`, and anything
+that looks like a key, token or `Authorization` header) are replaced, and prompt bodies (briefings, messages, answers
+written to sessions) become a size and a hash. Task titles, questions and reasons are sent as written, so point hooks
+at an endpoint you trust.
+
+**Delivery.** A background thread sends the requests, so a slow endpoint never holds Workgang up. A request that
+fails or gets a 5xx, 408 or 429 is tried twice more (after 2 and 10 seconds); any other 4xx is not retried. A failure
+shows as a warning in the GUI. Hooks fire wherever the change happens: in `workgang serve`, `workgang run`, or a CLI command that acted on the project directly (which waits up to 20 seconds for its deliveries before it exits).
+
+### Export
+
+`workgang export` writes run status, events and evidence as one JSON document, for a report, an audit or another
+tool:
+
+```bash
+workgang export                    # a summary per task
+workgang export --json > run.json  # the whole document
+workgang export --out run.json --task T5 --transcripts
+```
+
+The document has `format: "workgang-export"`, `api_version`, `workgang_version`, `exported_at`, `status` (the board,
+as `GET /api/v1/status` returns it), the open `inbox`, `project_events`, and `tasks`: for each task its spec and
+status, `events`, `runs` (sessions, with cost and tokens), `merge_ops` and `evidence` (acceptance check results with
+the tail of their output). Secrets and prompt bodies are always redacted, as for hooks; session transcripts are left
+out unless you pass `--transcripts`. When `workgang serve` is running the command asks it; otherwise it reads the
+project directly. The same document is `GET /api/v1/export` (`?task=T5&transcripts=1`), which needs no control key.
+`workgang data export` is the other export: raw tables as separate files, for backups and moving data (see
+[Backups and data](backup-and-data.md)).
 
 ## Retention and automatic backups
 

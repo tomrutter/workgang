@@ -20,6 +20,7 @@ import contextlib
 import json
 import logging
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,6 +35,7 @@ from .integration import INTEGRATION_ID, VERIFIED
 from .models import ACCEPTANCE_SCHEMA, EFFORTS, InboxType, Kind, Mode, Status, TransitionError
 from .models import SIZING_OBJECT_SCHEMA as SIZING_OBJ
 from .profiles import effective as effective_security
+from .redact import redact_export
 
 if TYPE_CHECKING:
     from .engine import Engine
@@ -278,6 +280,12 @@ OPERATIONS: list[Op] = [
     _op("integration.get", "GET", "/integration", summary="The integration stage: queue, open and failed "
         "candidates", read_only=True),
     _op("grants.list", "GET", "/grants", {"all": BOOL, "task": STR}, summary="Permission grants", read_only=True),
+    _op("project.export", "GET", "/export", {"task": {**STR, "description": "one task only"},
+                                              "transcripts": {**BOOL, "description": "include what sessions said "
+                                                              "and ran (default: left out)"}},
+        summary="Run status, events and evidence as one JSON document, secrets redacted and prompt bodies replaced "
+        "by a size and hash", read_only=True),
+    _op("api.schema", "GET", "/openapi.json", summary="This API's OpenAPI document", read_only=True),
     # ---- writes ----
     _op("goals.create", "POST", "/goals", {"title": STR, "body": STR, "auto_plan": BOOL}, ("title",),
         summary="Create a goal (with auto_plan, also a plan and a planning task)", status=201),
@@ -353,6 +361,262 @@ def op(name: str) -> Op:
         return BY_NAME[name]
     except KeyError:
         raise ServiceError("bad_request", f"unknown operation {name}") from None
+
+
+# ==== the OpenAPI document (T53; policy in docs/api.md) ======================================
+# Generated from the registry, so it can't drift from the routes. tests/test_server.py compares the served document
+# with the committed docs/openapi.json and the generated tables in docs/api.md and the orchestrate skill's
+# http-api.md; WORKGANG_UPDATE_API_DOCS=1 rewrites them after a deliberate change.
+ERROR_CODES: dict[str, str] = {
+    "bad_request": "Malformed JSON, a wrong type, a missing or unknown field (`details.field`)",
+    "not_found": "Unknown task, plan, goal, inbox item, grant or rollback point (`details.kind`, `details.id`)",
+    "invalid_transition": "The task's status doesn't allow it (`models.TRANSITIONS`)",
+    "conflict": "Already answered, the task is running, a dependency cycle, a merge in progress",
+    "no_open_item": "A review or plan decision found nothing waiting",
+    "ambiguous": "More than one candidate (`details.candidates`)",
+    "refused": "A policy refused it: write scope, caps, a check only a person may decide",
+    "unauthorised": "The token or this run's control key is missing or wrong",
+    "forbidden_origin": "The Host, Origin or Content-Type check failed",
+    "desktop_only": "Only the computer running Workgang may do this, not a paired phone",
+    "server_not_running": "The operation needs a running `workgang serve`",
+    "unsupported": "The task's agent backend lacks the capability",
+    "internal": "Anything unexpected (logged by the server)",
+}
+# The legacy /api/... paths that are aliases of a v1 operation for the rest of 0.x (decision T51 1a). They ignore
+# unknown fields, answer errors as {"error": "<message>"} and send ``Deprecation: true``.
+LEGACY_ALIASES: dict[str, list[str]] = {
+    "project.status": ["GET /api/state"],
+    "events.recent": ["GET /api/activity"],
+    "goals.create": ["POST /api/goals"],
+    "plans.create": ["POST /api/plans"],
+    "plans.edit": ["PATCH /api/plans/{id}"],
+    "tasks.create": ["POST /api/tasks"],
+    "tasks.get": ["GET /api/tasks/{id}"],
+    "tasks.edit": ["PATCH /api/tasks/{id}"],
+    "tasks.events": ["GET /api/tasks/{id}/events"],
+    "tasks.timeline": ["GET /api/tasks/{id}/timeline"],
+    "tasks.diff": ["GET /api/tasks/{id}/diff"],
+    "tasks.review_doc": ["GET /api/tasks/{id}/review"],
+    "tasks.action": ["POST /api/tasks/{id}/action"],
+    "tasks.message": ["POST /api/tasks/{id}/message"],
+    "tasks.comment": ["POST /api/tasks/{id}/comments"],
+    "checks.waive": ["POST /api/tasks/{id}/checks/{check}/waive"],
+    "tasks.broadcast": ["POST /api/broadcast"],
+    "takeover.end": ["POST /api/tasks/{id}/takeover_end"],
+    "integration.get": ["GET /api/integration"],
+    "notes.list": ["GET /api/notes"],
+    "doctor.run": ["GET /api/doctor"],
+    "agents.list": ["GET /api/agents"],
+    "prs.poll": ["POST /api/prs/poll"],
+    "inbox.list": ["GET /api/inbox"],
+    "inbox.get": ["GET /api/inbox/{id:int}"],
+    "inbox.respond": ["POST /api/inbox/{id:int}/respond"],
+    "inbox.link": ["POST /api/inbox/link"],
+    "inbox.unlink": ["POST /api/inbox/{id:int}/unlink"],
+    "settings.get": ["GET /api/settings"],
+    "project.set_mode": ["PUT /api/settings"],
+    "project.set_parallel": ["PUT /api/settings"],
+    "project.clear_pause": ["PUT /api/settings"],
+    "grants.list": ["GET /api/grants"],
+    "grants.revoke": ["POST /api/grants/{id:int}/revoke"],
+    "rollback.points": ["GET /api/rollback"],
+    "rollback.run": ["POST /api/rollback"],
+    "ledger.costs": ["GET /api/ledger/costs"],
+    "ledger.commits": ["GET /api/ledger/commits"],
+    "metrics.get": ["GET /api/metrics"],
+    "caps.get": ["GET /api/caps"],
+    "caps.update": ["PUT /api/caps"],
+    "caps.reset": ["POST /api/caps/reset"],
+}
+_REF = "#/components/schemas/"
+
+
+def _ref(name: str) -> dict[str, Any]:
+    return {"$ref": _REF + name}
+
+
+def _items(of: dict[str, Any], paged: bool = False) -> dict[str, Any]:
+    props: dict[str, Any] = {"items": {"type": "array", "items": of}}
+    if paged:
+        props["next_after"] = {"type": ["integer", "null"], "description": "pass as ?after= for the next page; "
+                                                                           "null when there is nothing more"}
+    return {"type": "object", "properties": props, "required": ["items"]}
+
+
+_OK = {"type": "object", "properties": {"ok": BOOL}}
+_MODE_VIEW = {"type": "object", "properties": {"mode": {"type": "string", "enum": MODES}, "max_parallel": INT,
+                                               "paused_until": NUM}}
+RESULTS: dict[str, dict[str, Any]] = {
+    "project.ping": {"type": "object", "properties": {"api_version": INT, "version": STR, "repo": STR},
+                     "required": ["api_version", "version"]},
+    "project.status": {"type": "object", "properties": {"api_version": INT, "mode": STR, "max_parallel": INT,
+                                                        "tasks": {"type": "array", "items": _ref("Task")},
+                                                        "goals": {"type": "array", "items": OBJ},
+                                                        "plans": {"type": "array", "items": OBJ}},
+                       "required": ["api_version", "tasks"]},
+    "tasks.list": _items(_ref("Task")),
+    "tasks.get": {"type": "object", "properties": {"task": _ref("Task"),
+                                                   "inbox": {"type": "array", "items": _ref("InboxItem")},
+                                                   "events": _items(_ref("Event"), paged=True),
+                                                   "runs": {"type": "array", "items": OBJ},
+                                                   "merge_ops": {"type": "array", "items": OBJ},
+                                                   "evidence": {"type": "array", "items": OBJ}},
+                  "required": ["task"]},
+    "tasks.events": _items(_ref("Event"), paged=True),
+    "events.recent": _items(_ref("Event")),
+    "inbox.list": _items(_ref("InboxItem")),
+    "inbox.get": _ref("InboxItem"),
+    "inbox.respond": {"type": "object", "properties": {"ok": BOOL, "applied": INTS, "skipped": INTS,
+                                                       "standing": BOOL}, "required": ["ok"]},
+    "tasks.review": {"type": "object", "properties": {"ok": BOOL, "item_id": INT, "task_id": STR}},
+    "plans.approve": {"type": "object", "properties": {"ok": BOOL, "item_id": INT, "task_id": STR}},
+    "plans.reject": {"type": "object", "properties": {"ok": BOOL, "item_id": INT, "task_id": STR}},
+    "tasks.create": _ref("Task"), "tasks.edit": _ref("Task"), "tasks.action": _ref("Task"),
+    "takeover.end": _ref("Task"),
+    **{f"tasks.{a}": _ref("Task") for a in TASK_ACTIONS if a != "message"},
+    "tasks.message": {"type": "object", "properties": {"delivery": {"type": "string", "enum": ["live", "queued"]}}},
+    "tasks.diff": {"type": "object", "properties": {"task_id": STR, "diff": STR}},
+    "tasks.review_doc": {"type": "object", "properties": {"task_id": STR, "path": STR, "text": STR}},
+    "goals.create": {"type": "object", "properties": {"id": STR, "title": STR, "body": STR}, "required": ["id"]},
+    "plans.create": _ref("Plan"), "plans.edit": _ref("Plan"),
+    "notes.list": _items(OBJ), "ledger.commits": _items(OBJ), "rollback.points": _items(OBJ),
+    "doctor.run": _items(OBJ), "grants.list": _items(OBJ),
+    "inbox.link": {**_OK, "properties": {**_OK["properties"], "items": INTS}},
+    "inbox.unlink": {**_OK, "properties": {**_OK["properties"], "items": INTS}},
+    "project.set_mode": _MODE_VIEW, "project.pause": _MODE_VIEW, "project.resume": _MODE_VIEW,
+    "project.clear_pause": _MODE_VIEW, "project.set_parallel": _MODE_VIEW,
+    "rollback.run": {"type": "object", "properties": {"reopened": STRS}},
+    "project.export": {"type": "object", "required": ["format", "api_version", "status", "tasks"], "properties": {
+        "format": {"type": "string", "const": "workgang-export"}, "api_version": INT, "workgang_version": STR,
+        "exported_at": STR, "task": {"type": ["string", "null"]}, "redacted": BOOL, "prompts": STR,
+        "transcripts": STR, "status": OBJ, "inbox": {"type": "array", "items": _ref("InboxItem")},
+        "project_events": {"type": "array", "items": OBJ},
+        "tasks": {"type": "array", "items": {"type": "object", "properties": {
+            "task": _ref("Task"), "events": {"type": "array", "items": OBJ}, "runs": {"type": "array", "items": OBJ},
+            "merge_ops": {"type": "array", "items": OBJ}, "evidence": {"type": "array", "items": OBJ}}}}}},
+    "prs.poll": _OK, "grants.revoke": _OK, "checks.waive": _OK,
+    "api.schema": {"type": "object", "description": "An OpenAPI 3.1 document"},
+}
+COMPONENT_SCHEMAS: dict[str, dict[str, Any]] = {
+    "Error": {"type": "object", "required": ["error"], "properties": {"error": {
+        "type": "object", "required": ["code", "message", "details"], "properties": {
+            "code": {"type": "string", "description": "Part of the contract. Codes: " + ", ".join(ERROR_CODES)
+                     + ". New codes may be added: treat one you don't know by its HTTP status class."},
+            "message": {"type": "string", "description": "For people; may change in any release"},
+            "details": {"type": "object"}}}}},
+    "Task": {"type": "object", "required": ["id", "plan_id", "title", "kind", "status"], "properties": {
+        "id": STR, "plan_id": STR, "title": STR, "kind": {"type": "string", "enum": KINDS},
+        "status": {"type": "string", "enum": [str(s) for s in Status]}, "body": STR, "depends_on": STRS,
+        "priority": INT, "estimate": NUM, "deadline": STR, "scope": STRS, "model": STR, "effort": STR,
+        "agent": STR, "cost_usd": NUM, "error": STR, "pr_url": STR, "acceptance": {"type": "array", "items": OBJ},
+        "schedule_reason": {"type": ["object", "null"]}}},
+    "Plan": {"type": "object", "required": ["id", "goal_id", "title"], "properties": {
+        "id": STR, "goal_id": STR, "title": STR, "body": STR, "priority": INT, "scope": STRS}},
+    "InboxItem": {"type": "object", "required": ["id", "task_id", "type", "open", "payload"], "properties": {
+        "id": INT, "task_id": STR, "type": {"type": "string", "enum": [str(t) for t in InboxType]}, "open": BOOL,
+        "payload": OBJ, "response": {"type": ["object", "null"]}, "created_at": NUM,
+        "resolved_at": {"type": ["number", "null"]}, "task": {"type": ["object", "null"]},
+        "triage": {"type": ["object", "null"]}, "link_group": INT, "links": INTS}},
+    "Event": {"type": "object", "required": ["id", "type", "data", "ts"], "properties": {
+        "id": INT, "task_id": {"type": ["string", "null"]}, "type": STR, "data": OBJ, "ts": NUM, "v": INT,
+        "actor": {"type": ["string", "null"]}}},
+}
+for _s in COMPONENT_SCHEMAS.values():
+    if _s is not COMPONENT_SCHEMAS["Error"]:
+        _s["additionalProperties"] = True     # responses only grow (docs/api.md): clients ignore unknown fields
+_ERRORS = {400: "bad_request", 401: "unauthorised", 403: "forbidden_origin or desktop_only", 404: "not_found",
+           409: "invalid_transition, conflict, no_open_item or ambiguous", 422: "refused", 500: "internal",
+           501: "unsupported", 503: "server_not_running"}
+
+
+def _error_statuses(o: Op) -> list[int]:
+    out = [400, 401, 403]
+    if o.path_params or o.name in ("plans.create", "rollback.run", "inbox.link"):
+        out.append(404)
+    if not o.read_only:
+        out += [409, 422]
+    if o.name == "takeover.end":
+        out += [501, 503]
+    return sorted({*out, 500})
+
+
+def openapi() -> dict[str, Any]:
+    """The OpenAPI 3.1 document for ``/api/v1``, from ``OPERATIONS``."""
+    paths: dict[str, dict[str, Any]] = {}
+    for o in OPERATIONS:
+        params: list[dict[str, Any]] = [
+            {"name": p, "in": "path", "required": True, "schema": o.props.get(p, STR)} for p in o.path_params]
+        body = {k: v for k, v in o.props.items() if k not in o.path_params}
+        if o.method == "GET":
+            for k, v in body.items():
+                q: dict[str, Any] = {"name": k, "in": "query", "required": k in o.required, "schema": v}
+                if v.get("type") == "array":
+                    q.update(style="form", explode=False)     # comma-separated: ?status=ready,running
+                params.append(q)
+        entry: dict[str, Any] = {
+            "operationId": o.name, "summary": o.summary or o.name, "tags": [o.name.split(".")[0]],
+            "responses": {str(o.status): {"description": "OK", "content": {"application/json": {
+                "schema": RESULTS.get(o.name, OBJ)}}},
+                **{str(s): {"$ref": f"#/components/responses/E{s}"} for s in _error_statuses(o)}},
+            "x-workgang": {"read_only": o.read_only, "destructive": o.destructive, "needs_control_key":
+                           not o.read_only, **({"desktop_only": o.desktop} if o.desktop else {}),
+                           **({"legacy_aliases": LEGACY_ALIASES[o.name]} if o.name in LEGACY_ALIASES else {})},
+        }
+        if params:
+            entry["parameters"] = params
+        if o.method != "GET" and body:
+            req = [k for k in o.required if k in body]
+            entry["requestBody"] = {"required": bool(req), "content": {"application/json": {"schema": {
+                "type": "object", "properties": body, **({"required": req} if req else {}),
+                "additionalProperties": False}}}}
+        paths.setdefault("/api/v1" + o.path, {})[o.method.lower()] = entry
+    return {
+        "openapi": "3.1.0",
+        "info": {"title": "Workgang local API", "version": str(API_VERSION),
+                 "description": "The stable API of `workgang serve`. Compatibility policy: docs/api.md. "
+                                "Changes (anything but GET) need this run's control key or the server token in "
+                                "X-Workgang-Token, and Content-Type: application/json."},
+        "servers": [{"url": "http://127.0.0.1:8765"}],
+        "security": [{}, {"token": []}, {"bearer": []}],
+        "paths": dict(sorted(paths.items())),
+        "components": {
+            "schemas": COMPONENT_SCHEMAS,
+            "responses": {f"E{s}": {"description": f"Error: {codes}", "content": {"application/json": {
+                "schema": _ref("Error")}}} for s, codes in _ERRORS.items()},
+            "securitySchemes": {"token": {"type": "apiKey", "in": "header", "name": "X-Workgang-Token",
+                                          "description": "The control key `workgang serve` printed, or the server "
+                                                         "token"},
+                                "bearer": {"type": "http", "scheme": "bearer"}},
+        },
+    }
+
+
+def _md_args(o: Op) -> str:
+    names = [k for k in o.props if k not in o.path_params]
+    return ", ".join(f"`{k}`" + ("" if k in o.required else "?") for k in names) or ""
+
+
+def api_reference_md() -> str:
+    """The operations table that docs/api.md and the orchestrate skill's http-api.md carry between markers."""
+    rows = ["| Endpoint | Operation | Arguments (`?` = optional) | What it does | Legacy alias (0.x) |",
+            "|---|---|---|---|---|"]
+    for o in OPERATIONS:
+        flags = (" Destructive." if o.destructive else "") + (" Desktop only." if o.desktop else "")
+        legacy = "<br>".join(f"`{a}`".replace("{id:int}", "{id}") for a in LEGACY_ALIASES.get(o.name, []))
+        rows.append(f"| `{o.method} /api/v1{o.path}` | `{o.name}` | {_md_args(o)} | {o.summary}.{flags} | {legacy} |"
+                    .replace("..", "."))
+    return "\n".join(rows) + "\n"
+
+
+API_MD_BEGIN = "<!-- BEGIN generated: operations (tests/test_server.py) -->"
+API_MD_END = "<!-- END generated: operations -->"
+
+
+def splice_reference(text: str) -> str:
+    """``text`` with the generated operations table between the markers replaced by the current one."""
+    head, rest = text.split(API_MD_BEGIN, 1)
+    _old, tail = rest.split(API_MD_END, 1)
+    return f"{head}{API_MD_BEGIN}\n{api_reference_md()}{API_MD_END}{tail}"
 
 
 # ---- the four kinds of evidence (T20; design .workgang/reviews/T18.md section 4) ----------------------------------
@@ -685,6 +949,51 @@ class Service:
 
     async def project_status(self) -> dict[str, Any]:
         return self.snapshot()
+
+    async def api_schema(self) -> dict[str, Any]:
+        return openapi()
+
+    async def project_export(self, task: str = "", transcripts: bool = False) -> dict[str, Any]:
+        """The export (T54; shape fixed by .workgang/reviews/T51.md section 3): the board, open inbox items and, per
+        task, its events, runs, merge operations and evidence. Secrets are always redacted (the store's redactor,
+        which knows the config's and the environment's secrets, then the generic rules) and prompt bodies replaced
+        by their size and a hash; transcripts only on request."""
+        engine = self.engine
+        if task:
+            self._task(task)
+        status = self.snapshot()
+        status["config"] = redact(status.get("config") or {})
+        current = getattr(engine.store.redactor, "redactor", None)
+        red = current() if current else None
+
+        def build() -> dict[str, Any]:
+            store = engine.store
+            doc = timeline.export(store, task or None, prompts=False, redactor=red)
+            by_task: dict[str, list[dict[str, Any]]] = {}
+            project_events = []
+            for e in doc["events"]:
+                if not transcripts and e.get("type") in timeline.TRANSCRIPT_TYPES:
+                    continue
+                if e.get("task_id"):
+                    by_task.setdefault(str(e["task_id"]), []).append(e)
+                else:
+                    project_events.append(e)
+            boards = {d["id"]: d for d in status.get("tasks", [])}
+            rows = []
+            for t in store.tasks():
+                if task and t.id != task:
+                    continue
+                rows.append({"task": boards.get(t.id) or t.to_dict(), "events": by_task.get(t.id, []),
+                             "runs": store.runs(limit=10_000, task_id=t.id), "merge_ops": store.merge_ops(t.id),
+                             "evidence": store.evidence(t.id)})
+            return {"project_events": [] if task else project_events, "tasks": rows}
+
+        body = await asyncio.to_thread(build)
+        out = {"format": "workgang-export", "api_version": API_VERSION, "workgang_version": __version__,
+               "exported_at": timeline.rfc3339(time.time()), "task": task or None,
+               "redacted": True, "prompts": "redacted", "transcripts": "included" if transcripts else "left out",
+               "status": status, "inbox": self.inbox_rows(engine.store.inbox(open_only=True)), **body}
+        return redact_export(out, prompts=False, redactor=red)
 
     async def tasks_list(self, status: list[str] | None = None, plan: str = "", kind: str = "") -> dict[str, Any]:
         self._refresh()

@@ -19,7 +19,7 @@ from .models import (ACTIVE, HUMAN_KINDS, TERMINAL, Goal, InboxType, Kind, Mode,
 from .questions import answer_of, format_answers
 from .github import GitHubCli, GitHubError
 from .models import EFFORTS, normalise_sizing
-from .notify import Notifier
+from .notify import Hooks, Notifier
 from .runner import (AgentBackend, Bridge, BridgeHost, Capabilities, Session, SessionEvent, SessionSpec, Timeouts,
                      default_backend_name, drive, fallback_model, make_backend, profile_backend, record,
                      setup_problem, to_result)
@@ -257,6 +257,10 @@ class Engine:
                                  lambda text: self.store.emit("warning", {"text": text}, persist=False))
         self.store.listeners.append(self._on_store_event)
         self.store.listeners.append(self.notifier.on_event)
+        # automation hooks (T54): selected events as redacted JSON to [hooks] webhook_url
+        self.hooks = Hooks(lambda: self.config, self.repo.name, self.store.redactor,
+                           lambda text: self.store.emit("warning", {"text": text}, persist=False))
+        self.store.listeners.append(self.hooks.on_event)
 
     # ==== setup ================================================================================
     def init_project(self) -> None:

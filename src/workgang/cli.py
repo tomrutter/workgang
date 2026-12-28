@@ -438,6 +438,36 @@ def cmd_inbox(args: argparse.Namespace) -> None:
         print(f"#{i['id']} {i['task_id']} {i['type']}: {json.dumps(i['payload'], default=str)[:200]}")
 
 
+def cmd_export(args: argparse.Namespace) -> None:
+    """Run status, events and evidence (T54): a summary, or the redacted JSON export (--json, --out FILE)."""
+    payload = {"task": args.task or None, "transcripts": args.transcripts or None}
+    doc = _call(args, "project.export", payload)
+    if args.out:
+        out = Path(args.out).resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(doc, indent=2, default=str) + "\n", encoding="utf-8", newline="\n")
+        print(f"exported {len(doc['tasks'])} tasks to {out} (secrets and prompt bodies redacted, transcripts "
+              f"{doc['transcripts']})")
+        return
+    if args.json:
+        print(json.dumps(doc, indent=2, default=str))
+        return
+    st = doc["status"]
+    counts: dict[str, int] = {}
+    for row in doc["tasks"]:
+        counts[row["task"]["status"]] = counts.get(row["task"]["status"], 0) + 1
+    print(f"Workgang export {doc['exported_at']} (api {doc['api_version']}, workgang {doc['workgang_version']})")
+    print(f"mode={st.get('mode')} inbox={len(doc['inbox'])} spend_total=${float(st.get('spend_total') or 0):.2f}  "
+          + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+    for row in doc["tasks"]:
+        t, ev = row["task"], row["evidence"]
+        passed = sum(1 for x in ev if x.get("status") == "passed")
+        failed = sum(1 for x in ev if x.get("status") in ("failed", "timed_out", "error"))
+        print(f"  {t['id']:>5} {t['status']:<17} events {len(row['events']):>4}  runs {len(row['runs']):>2}  "
+              f"evidence {passed} passed/{failed} failed  {t['title']}")
+    print("Use --json for the whole document, or --out FILE to save it.")
+
+
 def cmd_events(args: argparse.Namespace) -> None:
     """Print the event log as a timeline, or export it as redacted JSON (--json)."""
     from .config import Config
@@ -1110,6 +1140,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--include-prompts", action="store_true", help="with --json: keep prompt bodies (secrets still redacted)")
     p.add_argument("--all", action="store_true", help="include the session transcript (assistant text, tool calls)")
     p.add_argument("--limit", type=int, default=0, help="only the newest N events (default: all)")
+    p = add("export", cmd_export, "export run status, events and evidence (secrets redacted)")
+    p.add_argument("--json", action="store_true", help="print the whole export as JSON")
+    p.add_argument("--out", default="", help="write the JSON export to this file")
+    p.add_argument("--task", default="", help="only this task")
+    p.add_argument("--transcripts", action="store_true", help="include the session transcripts")
     p = add("metrics", cmd_metrics, "operational metrics derived from the event log")
     p.add_argument("--json", action="store_true", help="print the metrics as JSON")
     p.add_argument("--goal", default="", help="only this goal's tasks, e.g. G1")

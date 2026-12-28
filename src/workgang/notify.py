@@ -5,19 +5,28 @@ holds up the engine; failures are logged and shown as a warning event.
 """
 from __future__ import annotations
 
+import atexit
+import hashlib
+import hmac
 import json
 import logging
 import os
+import queue
 import re
 import secrets
 import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
+from collections import deque
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any, Callable
 from urllib.parse import urlsplit
+
+from .redact import redact_export
 
 log = logging.getLogger("workgang.notify")
 
@@ -276,3 +285,199 @@ class Notifier:
                 desktop(msg["head"], msg["detail"])
             except Exception as e:
                 log.warning("desktop notification failed: %s", e)
+
+
+# ==== automation hooks (T54) =====================================================================================
+# A webhook for machines rather than people: selected events, as versioned JSON, with secrets redacted and prompt
+# bodies replaced by their size and a hash (the same rules as the export). Configured in ``[hooks]``.
+HOOK_FORMAT = "workgang-hook"
+HOOK_API_VERSION = 1
+# what ``hooks.events`` may name, and the stored event types each one covers
+HOOK_EVENTS: dict[str, tuple[str, ...]] = {
+    "transition": ("status",),        # a task changed status
+    "inbox": ("inbox",),              # an inbox item opened, changed or was answered
+    "landed": ("merged",),            # a task's work landed on main (or its pull request merged)
+    "pr": ("pr",),                    # a pull request was opened or changed
+    "error": ("error", "gate_failed"),
+    "rollback": ("rollback",),
+}
+HOOK_DEFAULT_EVENTS = ("transition", "inbox", "landed")
+HOOK_ATTEMPTS = (0.0, 2.0, 10.0)      # seconds before each attempt
+HOOK_QUEUE_MAX = 1000
+
+
+def hook_selection(config: Any) -> tuple[dict[str, str], list[str]]:
+    """``hooks.events`` as {stored event type: hook name}, and the names it doesn't know (for doctor and the docs)."""
+    names = config.get("hooks.events")
+    names = list(HOOK_DEFAULT_EVENTS) if names is None else ([names] if isinstance(names, str) else list(names))
+    if "*" in names or "all" in names:
+        names = list(HOOK_EVENTS)
+    chosen: dict[str, str] = {}
+    unknown = []
+    for n in names:
+        if str(n) not in HOOK_EVENTS:
+            unknown.append(str(n))
+            continue
+        for t in HOOK_EVENTS[str(n)]:
+            chosen[t] = str(n)
+    return chosen, unknown
+
+
+def hook_wanted(config: Any, type_: str, payload: dict[str, Any]) -> str:
+    """The hook name an event goes out as, or "" when ``[hooks]`` doesn't select it."""
+    hook = hook_selection(config)[0].get(type_, "")
+    if not hook or payload.get("id") is None:      # UI-only pushes (not persisted) never go out
+        return ""
+    data = payload.get("data") or {}
+    if hook == "transition":
+        statuses = [str(s) for s in (config.get("hooks.statuses") or [])]
+        if statuses and str(data.get("to") or "") not in statuses:
+            return ""
+    task_id = str(payload.get("task_id") or "")
+    tasks = [str(s) for s in (config.get("hooks.tasks") or [])]
+    if tasks and task_id not in tasks:
+        return ""
+    return hook
+
+
+def hook_payload(hook: str, type_: str, payload: dict[str, Any], project: str,
+                 redactor: Callable[[Any], Any] | None = None) -> dict[str, Any]:
+    """The JSON body of one hook delivery: secrets redacted (the store's redactor, then the generic rules), prompt
+    bodies stubbed. ``event`` has the shape of an exported event (``workgang export``)."""
+    data = payload.get("data") or {}
+    if type_ == "inbox":
+        item = dict(data.get("item") or {})
+        data = {"item": item, "action": "opened" if data.get("new") else
+                ("answered" if not item.get("open", True) else "updated")}
+    event = {"id": payload.get("id"), "type": type_, "task_id": payload.get("task_id"),
+             "ts": datetime.fromtimestamp(float(payload.get("ts") or 0), timezone.utc)
+             .isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+             "actor": payload.get("actor") or "", "reason": payload.get("reason") or "",
+             "op_id": payload.get("op_id") or "", "payload": data}
+    if redactor is not None:
+        event = redactor(event)
+    event = redact_export(event, prompts=False)
+    return {"format": HOOK_FORMAT, "api_version": HOOK_API_VERSION, "hook": hook, "project": project,
+            "event": event}
+
+
+def sign(body: bytes, secret: str) -> str:
+    return "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+
+
+class Hooks:
+    """Posts selected store events to ``hooks.webhook_url`` (or the env var ``hooks.webhook_url_env`` names), in
+    order, from one daemon thread: a slow endpoint never holds up the engine, and a failed delivery is retried twice
+    and then reported as a warning. ``hooks.secret_env`` names an env var whose value signs each body
+    (``X-Workgang-Signature: sha256=<HMAC>``)."""
+
+    def __init__(self, config: Any, project: str, redactor: Callable[[Any], Any] | None = None,
+                 warn: Callable[[str], None] = lambda s: None) -> None:
+        self._config = config
+        self.project = project
+        self.redactor = redactor
+        self.warn = warn
+        self.sent: deque[dict[str, Any]] = deque(maxlen=200)   # the latest bodies queued (tests, doctor)
+        self.synchronous = False                  # tests: deliver on the calling thread
+        self.post: Callable[[str, bytes, dict[str, str]], int] = self._urlopen
+        self.sleep: Callable[[float], None] = time.sleep
+        self._queue: Any = None
+        self._lock = threading.Lock()
+
+    @property
+    def config(self) -> Any:
+        return self._config() if callable(self._config) else self._config
+
+    def url(self) -> str:
+        env = str(self.config.get("hooks.webhook_url_env") or "")
+        return (os.environ.get(env, "") if env else "") or str(self.config.get("hooks.webhook_url") or "")
+
+    def secret(self) -> str:
+        env = str(self.config.get("hooks.secret_env") or "")
+        return os.environ.get(env, "") if env else ""
+
+    def enabled(self) -> bool:
+        return bool(self.url())
+
+    def on_event(self, type_: str, payload: dict[str, Any]) -> None:
+        if not self.enabled():
+            return
+        hook = hook_wanted(self.config, type_, payload)
+        if not hook:
+            return
+        body = hook_payload(hook, type_, payload, self.project, self.redactor)
+        self.sent.append(body)
+        if self.synchronous:
+            self.deliver(body)
+            return
+        self._enqueue(body)
+
+    def _enqueue(self, body: dict[str, Any]) -> None:
+        with self._lock:
+            if self._queue is None:
+                self._queue = queue.Queue(maxsize=HOOK_QUEUE_MAX)
+                threading.Thread(target=self._worker, daemon=True, name="workgang-hooks").start()
+                atexit.register(self.flush)    # a CLI command that changed something exits right after
+        try:
+            self._queue.put_nowait(body)
+        except queue.Full:
+            log.warning("hook queue full; dropped event %s", body["event"].get("id"))
+            self.warn("automation hook queue is full: an event was dropped (is the endpoint down?)")
+
+    def _worker(self) -> None:
+        while True:
+            body = self._queue.get()
+            try:
+                self.deliver(body)
+            except Exception:  # noqa: BLE001 - the worker must survive anything
+                log.exception("hook delivery")
+            finally:
+                self._queue.task_done()
+
+    def flush(self, timeout: float = 20.0) -> bool:
+        """Wait (up to ``timeout`` seconds) until everything queued has been delivered or given up on."""
+        q = self._queue
+        if q is None:
+            return True
+        deadline = time.monotonic() + timeout
+        while q.unfinished_tasks and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return not q.unfinished_tasks
+
+    def deliver(self, body: dict[str, Any]) -> bool:
+        """POST one body, retrying a refused or failed delivery; True when the endpoint took it (2xx)."""
+        url = self.url()
+        if not url:
+            return False
+        raw = json.dumps(body, default=str).encode("utf-8")
+        headers = {"Content-Type": "application/json", "User-Agent": "workgang",
+                   "X-Workgang-Event": str(body.get("hook") or ""),
+                   "X-Workgang-Delivery": str((body.get("event") or {}).get("id") or "")}
+        if secret := self.secret():
+            headers["X-Workgang-Signature"] = sign(raw, secret)
+        problem = ""
+        for wait in HOOK_ATTEMPTS:
+            if wait:
+                self.sleep(wait)
+            try:
+                status = self.post(url, raw, headers)
+            except Exception as e:  # noqa: BLE001 - a network failure: try again
+                problem = str(e)
+                continue
+            if 200 <= status < 300:
+                return True
+            problem = f"HTTP {status}"
+            if 400 <= status < 500 and status not in (408, 429):
+                break        # the endpoint refused this body: sending it again won't help
+        log.warning("automation hook failed: %s", problem)
+        self.warn(f"automation hook failed for event {headers['X-Workgang-Delivery']}: {problem}")
+        return False
+
+    @staticmethod
+    def _urlopen(url: str, raw: bytes, headers: dict[str, str]) -> int:
+        req = urllib.request.Request(url, data=raw, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return int(r.status)
+        except urllib.error.HTTPError as e:
+            return int(e.code)

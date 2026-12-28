@@ -134,3 +134,145 @@ def test_gh_timeout_is_reported_not_raised(repo, monkeypatch):
         raise sp.TimeoutExpired(a[0], k.get("timeout"))
     monkeypatch.setattr(sp, "run", slow)
     assert "timed out" in GitHubCli(repo).available()
+
+
+# ---- automation hooks and the export (T54) ------------------------------------------------------------------------
+def _hook_cfg(tmp_path, **hooks):
+    cfg = Config.load(tmp_path)
+    cfg.data["hooks"] = {"webhook_url": "https://ci.example.test/h", **hooks}
+    return cfg
+
+
+def _ev(type_, data, task_id="T1", id_=1):
+    return {"type": type_, "task_id": task_id, "data": data, "ts": 1765000000.0, "id": id_, "actor": "system",
+            "reason": ""}
+
+
+def test_hook_event_filtering(tmp_path):
+    cfg = _hook_cfg(tmp_path)
+    # the default selection: transitions, inbox items and landings
+    assert notify.hook_selection(cfg)[0] == {"status": "transition", "inbox": "inbox", "merged": "landed"}
+    assert notify.hook_wanted(cfg, "status", _ev("status", {"from": "ready", "to": "running"})) == "transition"
+    assert notify.hook_wanted(cfg, "merged", _ev("merged", {"sha": "abc"})) == "landed"
+    assert notify.hook_wanted(cfg, "assistant", _ev("assistant", {"text": "hi"})) == ""     # transcripts never
+    assert notify.hook_wanted(cfg, "warning", _ev("warning", {"text": "x"})) == ""
+    assert notify.hook_wanted(cfg, "status", {**_ev("status", {"to": "done"}), "id": None}) == ""   # UI-only push
+    # a narrower selection, by status and task
+    cfg = _hook_cfg(tmp_path, events=["transition", "error", "bogus"], statuses=["done", "error"], tasks=["T1"])
+    chosen, unknown = notify.hook_selection(cfg)
+    assert set(chosen) == {"status", "error", "gate_failed"} and unknown == ["bogus"]
+    assert notify.hook_wanted(cfg, "status", _ev("status", {"from": "ready", "to": "running"})) == ""
+    assert notify.hook_wanted(cfg, "status", _ev("status", {"from": "merging", "to": "done"})) == "transition"
+    assert notify.hook_wanted(cfg, "status", _ev("status", {"to": "done"}, task_id="T2")) == ""
+    assert notify.hook_wanted(cfg, "inbox", _ev("inbox", {"item": {"id": 1}, "new": True})) == ""
+    assert set(notify.hook_selection(_hook_cfg(tmp_path, events=["*"]))[0].values()) == set(notify.HOOK_EVENTS)
+    # off without a URL; the URL may come from the environment
+    hooks = notify.Hooks(Config.load(tmp_path), "proj")
+    hooks.synchronous = True
+    hooks.on_event("status", _ev("status", {"to": "done"}))
+    assert not hooks.sent and not hooks.enabled()
+
+
+def test_hook_payload_redaction_retries_and_signature(tmp_path, monkeypatch):
+    from workgang.redact import Redactor
+    monkeypatch.setenv("WG_HOOK_URL", "https://ci.example.test/from-env")
+    cfg = _hook_cfg(tmp_path, webhook_url="", webhook_url_env="WG_HOOK_URL", events=["inbox", "transition"])
+    secret = "sk-ant-api03-" + "x" * 40
+    redactor = Redactor({"env:MY_API_KEY": "hunter2-hunter2-hunter2"})
+    hooks = notify.Hooks(cfg, "proj", redactor)
+    hooks.synchronous = True
+    hooks.sleep = lambda s: None
+    answers = iter([500, OSError("refused"), 204])
+    calls = []
+
+    def post(url, raw, headers):
+        calls.append((url, raw, headers))
+        a = next(answers)
+        if isinstance(a, Exception):
+            raise a
+        return a
+    hooks.post = post
+    item = {"id": 7, "type": "question", "open": True, "payload": {
+        "questions": [{"question": f"Use key {secret} or hunter2-hunter2-hunter2?"}],
+        "pending_message": "the whole prompt body"}}
+    hooks.on_event("inbox", _ev("inbox", {"item": item, "new": True}, id_=42))
+    assert len(calls) == 3 and all(c[0] == "https://ci.example.test/from-env" for c in calls)   # retried twice
+    raw = calls[-1][1]
+    assert secret.encode() not in raw and b"hunter2-hunter2-hunter2" not in raw and b"whole prompt body" not in raw
+    body = json.loads(raw)
+    assert body["hook"] == "inbox" and body["event"]["payload"]["action"] == "opened"
+    assert body["event"]["id"] == 42 and body["event"]["ts"] == "2025-12-06T05:46:40.000Z"
+    assert "X-Workgang-Signature" not in calls[-1][2]                  # no secret_env: unsigned
+    # a 4xx is the endpoint refusing the body: no retry, one warning
+    warnings = []
+    hooks.warn = warnings.append
+    hooks.post = lambda url, raw, headers: calls.append(raw) or 400
+    calls.clear()
+    hooks.on_event("status", _ev("status", {"from": "ready", "to": "running"}, id_=43))
+    assert len(calls) == 1 and warnings and "HTTP 400" in warnings[0]
+    # prompt bodies in transcript-like payloads are stubbed too (the export's rules)
+    out = notify.hook_payload("transition", "handoff", _ev("handoff", {"summary": "secret plan"}), "p")
+    assert "secret plan" not in json.dumps(out)
+    # the real sender posts, from a background thread, in order
+    hooks2 = notify.Hooks(cfg, "proj")
+    got = []
+    hooks2.post = lambda url, raw, headers: got.append(json.loads(raw)["event"]["id"]) or 200
+    for i in range(5):
+        hooks2.on_event("status", _ev("status", {"to": "done"}, id_=100 + i))
+    assert hooks2.flush(timeout=5)
+    assert got == [100, 101, 102, 103, 104]
+
+
+def test_export_contents_and_cli(engine, repo, capsys, monkeypatch):
+    import asyncio
+
+    from workgang.cli import main
+    from workgang.service import Service
+    secret_url = "https://hooks.example.test/notify-abcdefghijklmnop"
+    engine.config.data["extra"] = {"api_key": secret_url}      # a config secret the redactor knows
+    g = engine.create_goal("G", auto_plan=False)
+    p = engine.create_plan(g.id, "P", with_planner=False)
+    t = engine.create_task(p.id, "Build", "build", "fake: write src/e.txt e\nfake: commit add e",
+                           acceptance=[{"id": "ok", "kind": "command", "command": "python -c \"pass\"",
+                                        "required": True}])
+    x = engine.create_task(p.id, "Outside", "external")
+    engine.store.emit("user_message", {"text": f"use {secret_url} and this long prompt"}, task_id=t.id, actor="user")
+    engine.store.emit("assistant", {"text": "transcript words"}, task_id=t.id, actor="backend")
+
+    async def go():
+        await engine.wait_idle()
+        svc = Service(engine)
+        return await svc.call("project.export"), await svc.call("project.export", {"task": t.id, "transcripts": True})
+    doc, one = asyncio.run(go())
+    assert doc["format"] == "workgang-export" and doc["api_version"] == 1 and doc["redacted"] is True
+    assert doc["status"]["api_version"] == 1 and doc["transcripts"] == "left out"
+    rows = {r["task"]["id"]: r for r in doc["tasks"]}
+    assert set(rows) == {t.id, x.id}
+    built = rows[t.id]
+    assert built["task"]["status"] == "done"
+    assert [e["payload"]["to"] for e in built["events"] if e["type"] == "status"][-1] == "done"
+    assert any(e["type"] == "merged" for e in built["events"])
+    assert built["runs"] and built["merge_ops"] and built["merge_ops"][-1]["state"] == "COMPLETED"
+    assert any(ev["status"] == "passed" for ev in built["evidence"])          # the gate's evidence
+    assert not any(e["type"] == "assistant" for e in built["events"])         # transcripts left out by default
+    assert [i["task_id"] for i in doc["inbox"]] == [x.id]
+    text = json.dumps(doc)
+    assert secret_url not in text and "abcdefghijklmnop" not in text and "this long prompt" not in text
+    # one task, with transcripts
+    assert [r["task"]["id"] for r in one["tasks"]] == [t.id] and one["task"] == t.id
+    assert any(e["type"] == "assistant" for e in one["tasks"][0]["events"]) and one["project_events"] == []
+    # the CLI: --json, --out and the summary
+    main(["export", "--repo", str(repo), "--json"])
+    printed = json.loads(capsys.readouterr().out)
+    assert {r["task"]["id"] for r in printed["tasks"]} == {t.id, x.id} and "abcdefghijklmnop" not in json.dumps(printed)
+    out = repo.parent / "export.json"
+    main(["export", "--repo", str(repo), "--out", str(out), "--task", t.id])
+    assert "exported 1 tasks" in capsys.readouterr().out
+    assert json.loads(out.read_text(encoding="utf-8"))["tasks"][0]["task"]["id"] == t.id
+    main(["export", "--repo", str(repo)])
+    summary = capsys.readouterr().out
+    assert t.id in summary and "evidence 1 passed/0 failed" in summary
+    import pytest
+    with pytest.raises(SystemExit) as e:
+        main(["export", "--repo", str(repo), "--task", "T999"])
+    assert e.value.code == 3
