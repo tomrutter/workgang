@@ -64,7 +64,9 @@ def test_the_shared_git_dir_keeps_config_and_hooks_read_only(tmp_path):
         (common / name).mkdir(parents=True) if name == "hooks" else None
     (common / "config").write_text("[core]\n")
     mounts = {m.target: m.read_only for m in sandbox.git_mounts(tmp_path / "wt", common)}
-    assert mounts[str(common / "config")] and mounts[str(common / "hooks")]
+    # since T118 the whole shared git directory, config and hooks included, is one read-only mount
+    assert mounts[str(common)]
+    assert all(ro for target, ro in mounts.items() if target in (str(common / "config"), str(common / "hooks")))
 
 
 @known_gap("T118", "the shared git directory is mounted read-write, so refs of other branches can move")
