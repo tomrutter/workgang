@@ -461,6 +461,8 @@ def _sandbox_launch(security: Any, argv: list[str], cwd: Path, env: dict[str, st
     if not st.available or st.runtime is None:
         raise ValueError(st.reason)
     worktree, git_dir = git_dirs(git, cwd)
+    for p in (*settings.read_paths, *settings.write_paths):
+        sandbox.mount_problem(p)       # M4: refuse a dangerous mount before any container starts, probes included
     if sys.platform == "darwin":       # the containers run in a VM, which shares only some folders (T79)
         for folder in {worktree.parent, *([git_dir] if git_dir else [])}:
             problem = sandbox.check_share(st.runtime, settings.image, folder).problem
