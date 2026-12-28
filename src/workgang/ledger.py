@@ -4,7 +4,9 @@ Costs carry their provenance (T43, :mod:`workgang.pricing`): each run is ``repor
 ``unavailable`` or ``local``. Every cost figure :func:`summary` returns has a source label beside it
 (``cost_source``, ``total_source``, ``today_source``): one of those four, ``mixed`` for an aggregate of several, or
 ``none`` when nothing ran. Unknown (``unavailable``) costs are never added into totals as 0: they are counted in
-``unavailable_runs`` instead. :func:`recalculate` re-prices recorded usage with another price table.
+``unavailable_runs`` instead, and a run still going adds no label until it ends. :func:`cost_label` labels any
+other figure made of runs (the board and task views, T44). :func:`recalculate` re-prices recorded usage with another
+price table.
 
 Areas: costs and commits are attributed to parts of the repo, which is useful in monorepos.
 A file's area is the first match of
@@ -74,11 +76,27 @@ def split_lines(files: list[dict[str, Any]], areas: Areas) -> dict[str, int]:
 
 
 def _sources(runs: list[dict[str, Any]]) -> dict[str, float]:
-    """USD per cost source over these runs (an ``unavailable`` run counts with 0, so its label shows)."""
+    """USD per cost source over these runs (an ``unavailable`` run counts with 0, so its label shows). A run that is
+    still going has no cost yet, so it adds no label (T44): it isn't ``unavailable`` until it ends without one."""
     out: dict[str, float] = defaultdict(float)
     for r in runs:
+        if r.get("ended_at") is None and not r.get("cost_usd"):
+            continue
         out[r.get("cost_source") or pricing.UNAVAILABLE] += float(r.get("cost_usd") or 0.0)
     return {k: round(v, 6) for k, v in out.items()}
+
+
+def _unavailable(runs: list[dict[str, Any]]) -> int:
+    return sum(1 for r in runs if (r.get("cost_source") or pricing.UNAVAILABLE) == pricing.UNAVAILABLE
+               and r.get("ended_at") is not None)
+
+
+def cost_label(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    """The source label for a figure made of these runs' costs (T44): ``cost_source`` (one of the four, ``mixed``
+    or ``none``), USD per source (``cost_sources``), finished runs whose cost is unknown and so not in the figure
+    (``unavailable_runs``) and runs still going (``running_runs``), whose cost isn't in it yet."""
+    return {"cost_source": pricing.combine(_sources(runs)), "cost_sources": _sources(runs),
+            "unavailable_runs": _unavailable(runs), "running_runs": sum(1 for r in runs if r.get("ended_at") is None)}
 
 
 def _labelled(row: dict[str, Any], sources: dict[str, float]) -> dict[str, Any]:
@@ -164,8 +182,9 @@ def summary(store: Any, areas: Areas, days: int = 14) -> dict[str, Any]:
         "today_usd": usd(today_runs),
         "today_source": pricing.combine(today_sources),
         "today_sources": today_sources,
-        "unavailable_runs": sum(1 for r in runs if (r.get("cost_source") or pricing.UNAVAILABLE) == pricing.UNAVAILABLE
-                                and r.get("ended_at") is not None),
+        "unavailable_runs": _unavailable(runs),
+        "today_unavailable_runs": _unavailable(today_runs),
+        "running_runs": sum(1 for r in runs if r.get("ended_at") is None),
         "sessions": len({r["session_id"] for r in runs if r["session_id"]}),
         "runs": len(runs),
         "by_day": day_rows,

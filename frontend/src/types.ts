@@ -4,7 +4,18 @@ export type Status =
   | "merging" | "pr_open" | "done" | "rejected" | "error" | "cancelled";
 export type Mode = "attended" | "unattended" | "paused";
 
-export interface Task {
+/** Where a cost figure came from (T43/T44): one of the four run sources, "mixed" for an aggregate, "none" if nothing finished. */
+export type CostSource = "reported" | "estimated" | "unavailable" | "local" | "mixed" | "none";
+
+/** The label beside a cost figure made of runs (T44): its source, USD per source, unknown and still-running runs it leaves out. */
+export interface CostLabel {
+  cost_source: CostSource;
+  cost_sources: Record<string, number>;
+  unavailable_runs: number;
+  running_runs: number;
+}
+
+export interface Task extends Partial<CostLabel> {
   id: string;
   plan_id: string;
   title: string;
@@ -114,6 +125,8 @@ export interface Snapshot {
   paused_until: number;
   spend_today: number;
   spend_total: number;
+  spend_today_label?: CostLabel;   // T44
+  spend_total_label?: CostLabel;
   warnings: string[];
   goals: Goal[];
   plans: Plan[];

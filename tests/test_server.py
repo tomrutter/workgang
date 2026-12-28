@@ -690,3 +690,25 @@ def test_a_restricted_sessions_readable_paths_and_environment_hold_no_usable_key
             with pytest.raises(Exception):
                 with session.websocket_connect("ws://127.0.0.1:8765/ws/term/T1") as ws:
                     ws.receive_text()
+
+
+def test_cost_figures_are_labelled_by_source_over_http(engine):
+    """T44: the board (/api/state), task page and commit ledger carry a source label beside every cost."""
+    g = engine.create_goal("G", "", auto_plan=False)
+    p = engine.create_plan(g.id, "P", "", with_planner=False)
+    t = engine.create_task(p.id, "Local", "external", "")
+    rid = engine.store.start_run(t.id, None, "attended", "task", None)
+    engine.store.end_run(rid, result="completed", cost_source="local", cost_usd=0.0)
+    engine.store.add_commit({"sha": "c" * 40, "task_id": t.id, "kind": "task", "subject": "z"})
+    app = create_app(engine, start_engine=False)
+    with TestClient(app, base_url=LOCAL) as c:
+        state = c.get("/api/state").json()
+        (row,) = [x for x in state["tasks"] if x["id"] == t.id]
+        assert row["cost_source"] == "local" and row["cost_sources"] == {"local": 0.0}
+        assert state["spend_total_label"]["cost_source"] == "local"
+        assert c.get(f"/api/tasks/{t.id}").json()["task"]["cost_source"] == "local"
+        assert c.get(f"/api/v1/tasks/{t.id}").json()["task"]["cost_source"] == "local"
+        (merge,) = [e for e in c.get("/api/ledger/commits").json() if e["type"] == "merge"]
+        assert merge["cost_source"] == "local" and merge["unavailable_runs"] == 0
+        summary = c.get("/api/ledger/costs").json()
+        assert summary["total_source"] == "local" and summary["today_unavailable_runs"] == 0

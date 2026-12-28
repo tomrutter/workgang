@@ -2,22 +2,33 @@ import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import { live, useLiveMessages } from "../live";
 import { ago, money } from "../components/bits";
+import { Cost, CostLegend, costTitle, SOURCE_TAG } from "../components/Cost";
+import type { CostLabel, CostSource } from "../types";
 
 interface CapStatus {
   mode: string; max_tasks: number; max_usd: number; used_tasks: number; used_usd: number; since: number;
   reached: string | null;
+  known_usd?: number; unknown_runs?: number; unknown_usd?: number; uncharged_runs?: number;   // T45
 }
+/** A figure's source label as the ledger summary gives it (T43): the label and USD per source. */
+type Labelled = { cost_source?: CostSource; sources?: Record<string, number> };
+const lab = (x: Labelled): Partial<CostLabel> => ({ cost_source: x.cost_source, cost_sources: x.sources });
 export interface Run {
   id: number; task_id: string; session_id: string | null; mode: string; kind: string; started_at: number;
-  ended_at: number | null; cost_usd: number; turns: number; context_tokens: number; budget_usd: number | null;
+  ended_at: number | null; cost_usd: number | null; turns: number; context_tokens: number; budget_usd: number | null;
   result: string; handoff: number;
+  cost_source?: CostSource; estimate_usd?: number | null; reported_usd?: number | null; price_version?: string;
+  auth_mode?: string; model?: string;
 }
 interface Summary {
   total_usd: number; today_usd: number; sessions: number; runs: number;
-  by_day: { day: string; cost_usd: number }[];
-  by_mode: { mode: string; cost_usd: number }[];
-  by_area: { area: string; cost_usd: number; tasks: number; lines: number; commits: number }[];
-  by_task: { id: string; title: string; status: string; cost_usd: number }[];
+  total_source?: CostSource; total_sources?: Record<string, number>;
+  today_source?: CostSource; today_sources?: Record<string, number>;
+  unavailable_runs?: number; today_unavailable_runs?: number; running_runs?: number;
+  by_day: ({ day: string; cost_usd: number } & Labelled)[];
+  by_mode: ({ mode: string; cost_usd: number } & Labelled)[];
+  by_area: ({ area: string; cost_usd: number; tasks: number; lines: number; commits: number } & Labelled)[];
+  by_task: ({ id: string; title: string; status: string; cost_usd: number } & Labelled)[];
   recent_runs: Run[];
   caps: Record<string, CapStatus>;
   session_budget_usd: number; task_budget_usd: number; daily_budget_usd: number;
@@ -29,7 +40,8 @@ interface CommitRow {
 }
 type Entry =
   | ({ type: "merge"; kind: string; task_id: string; title: string; cost_usd: number; landed_at: number;
-       commits: CommitRow[]; added: number; deleted: number; areas: Record<string, number>; files: number })
+       commits: CommitRow[]; added: number; deleted: number; areas: Record<string, number>; files: number }
+     & Partial<CostLabel>)
   | ({ type: "workgang" } & CommitRow);
 
 const TABS = ["spending", "sessions", "commits"] as const;
@@ -100,6 +112,14 @@ function CapCard({ st, reload }: { st: CapStatus; reload: () => void }) {
       {st.reached && <p className="cap-reached" role="status"><span aria-hidden>■</span> {st.reached}. New work in this mode waits until you reset or raise the cap.</p>}
       <Meter label="Tasks run" used={st.used_tasks} max={st.max_tasks} fmt={(n) => String(Math.round(n))} />
       <Meter label="Spent" used={st.used_usd} max={st.max_usd} fmt={money} />
+      {(st.unknown_runs || 0) > 0 && (
+        <p className="muted small">Includes {money(st.unknown_usd || 0)} charged for {st.unknown_runs} run{st.unknown_runs === 1 ? "" : "s"} of
+          unknown cost, at the allowance each was started with. Known costs: {money(st.known_usd || 0)}.</p>
+      )}
+      {(st.uncharged_runs || 0) > 0 && (
+        <p className="muted small">{st.uncharged_runs} run{st.uncharged_runs === 1 ? "" : "s"} of unknown cost started without a dollar allowance, so
+          the spending cap counts as reached until it is reset.</p>
+      )}
       <div className="row wrap cap-edit">
         <label>Max tasks<input type="number" min={0} step={1} value={tasks} placeholder="No cap" onChange={(e) => setTasks(e.target.value)} /></label>
         <label>Max spend ($)<input type="number" min={0} step={0.5} value={usd} placeholder="No cap" onChange={(e) => setUsd(e.target.value)} /></label>
@@ -124,7 +144,7 @@ function SessionCap({ value, reload }: { value: number; reload: () => void }) {
   );
 }
 
-function DayColumns({ days }: { days: { day: string; cost_usd: number }[] }) {
+function DayColumns({ days }: { days: Summary["by_day"] }) {
   const max = Math.max(0.01, ...days.map((d) => d.cost_usd));
   const peak = days.reduce((a, b) => (b.cost_usd > a.cost_usd ? b : a), days[0]);
   const [hover, setHover] = useState<number | null>(null);
@@ -136,9 +156,10 @@ function DayColumns({ days }: { days: { day: string; cost_usd: number }[] }) {
         {days.map((d, i) => (
           <div key={d.day} className="daycol" onMouseEnter={() => setHover(i)} onMouseLeave={() => setHover(null)}
                onFocus={() => setHover(i)} onBlur={() => setHover(null)} tabIndex={0}
-               aria-label={`${d.day}: ${money(d.cost_usd)}`}>
-            <span className="daycol-bar" style={{ height: `${(d.cost_usd / max) * 100}%` }} />
-            {hover === i && <span className="tip">{new Date(d.day).toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" })}<b>{money(d.cost_usd)}</b></span>}
+               aria-label={`${d.day}: ${money(d.cost_usd)}${d.cost_source && SOURCE_TAG[d.cost_source] ? ` (${SOURCE_TAG[d.cost_source]})` : ""}`}
+               title={costTitle(lab(d)) || undefined}>
+            <span className={`daycol-bar src-${d.cost_source || "none"}`} style={{ height: `${(d.cost_usd / max) * 100}%` }} />
+            {hover === i && <span className="tip">{new Date(d.day).toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" })}<b><Cost usd={d.cost_usd} label={lab(d)} /></b></span>}
             {d === peak && d.cost_usd > 0 && hover === null && <span className="peak">{money(d.cost_usd)}</span>}
           </div>
         ))}
@@ -160,7 +181,7 @@ function AreaTable({ rows }: { rows: Summary["by_area"] }) {
         {rows.map((r) => (
           <tr key={r.area}>
             <td><code>{r.area}</code></td>
-            <td className="bar-col"><div className="hbar-cell"><span className="hbar" style={{ width: `${(r.cost_usd / max) * 80}%` }} /><span className="hbar-val">{money(r.cost_usd)}</span></div></td>
+            <td className="bar-col"><div className="hbar-cell"><span className="hbar" style={{ width: `${(r.cost_usd / max) * 80}%` }} /><span className="hbar-val"><Cost usd={r.cost_usd} label={lab(r)} /></span></div></td>
             <td className="num">{r.tasks}</td><td className="num">{r.commits}</td><td className="num">{r.lines.toLocaleString()}</td>
           </tr>
         ))}
@@ -184,11 +205,24 @@ function Spending({ sum, reload }: { sum: Summary; reload: () => void }) {
       </p>
 
       <div className="stats">
-        <div><span>Today</span><b>{money(sum.today_usd)}</b></div>
-        <div><span>All time</span><b>{money(sum.total_usd)}</b></div>
+        <div><span>Today</span><b><Cost usd={sum.today_usd} label={{ cost_source: sum.today_source, cost_sources: sum.today_sources,
+          unavailable_runs: sum.today_unavailable_runs }} /></b></div>
+        <div><span>All time</span><b><Cost usd={sum.total_usd} label={{ cost_source: sum.total_source, cost_sources: sum.total_sources,
+          unavailable_runs: sum.unavailable_runs, running_runs: sum.running_runs }} /></b></div>
         <div><span>Sessions</span><b>{sum.sessions}</b></div>
         <div><span>Runs</span><b>{sum.runs}</b></div>
+        {(sum.unavailable_runs || 0) > 0 && <div title="Runs whose agent reported no cost that Workgang couldn't estimate. They are not in the totals as $0.">
+          <span>Unknown cost</span><b>{sum.unavailable_runs} run{sum.unavailable_runs === 1 ? "" : "s"}</b></div>}
       </div>
+      <details className="cost-key">
+        <summary>What the cost labels mean</summary>
+        <CostLegend />
+        <p className="muted small">
+          These are Workgang's figures, not your bill. A subscription's usage limits and your provider's billing (discounts,
+          committed spend, an endpoint's own prices) may not map onto them or onto the dollar caps above. See
+          docs/ledger-and-caps.md.
+        </p>
+      </details>
 
       <section>
         <h3>Spend per day</h3>
@@ -205,7 +239,7 @@ function Spending({ sum, reload }: { sum: Summary; reload: () => void }) {
           {sum.by_task.length === 0 ? <p className="empty">No spend yet.</p> : (
             <table className="table">
               <tbody>{sum.by_task.map((t) => (
-                <tr key={t.id}><td><a href={`#/task/${t.id}`}>{t.id}</a> {t.title}</td><td className="muted">{t.status.replace("_", " ")}</td><td className="num">{money(t.cost_usd)}</td></tr>
+                <tr key={t.id}><td><a href={`#/task/${t.id}`}>{t.id}</a> {t.title}</td><td className="muted">{t.status.replace("_", " ")}</td><td className="num"><Cost usd={t.cost_usd} label={lab(t)} /></td></tr>
               ))}</tbody>
             </table>
           )}
@@ -213,7 +247,7 @@ function Spending({ sum, reload }: { sum: Summary; reload: () => void }) {
         <section>
           <h3>By mode</h3>
           <table className="table">
-            <tbody>{sum.by_mode.map((m) => <tr key={m.mode}><td>{m.mode}</td><td className="num">{money(m.cost_usd)}</td></tr>)}</tbody>
+            <tbody>{sum.by_mode.map((m) => <tr key={m.mode}><td>{m.mode}</td><td className="num"><Cost usd={m.cost_usd} label={lab(m)} /></td></tr>)}</tbody>
           </table>
         </section>
       </div>
@@ -249,12 +283,23 @@ export function RunsTable({ runs, hideTask = false }: { runs: Run[]; hideTask?: 
             <td className="num">{r.turns || ""}</td>
             <td className="num">{k(r.context_tokens)}</td>
             <td className="num">{r.budget_usd != null ? money(r.budget_usd) : ""}</td>
-            <td className="num">{money(r.cost_usd || 0)}</td>
+            <td className="num"><RunCost r={r} /></td>
           </tr>
         ))}</tbody>
       </table>
     </div>
   );
+}
+
+/** One run's cost: a running run has none yet; otherwise the figure with its source (T44). */
+function RunCost({ r }: { r: Run }) {
+  if (r.ended_at == null && r.cost_usd == null) return <span className="muted" title="Its cost counts when it ends.">running</span>;
+  if (!r.cost_source) return <>{money(r.cost_usd || 0)}</>;
+  const label: Partial<CostLabel> = { cost_source: r.cost_source };
+  const t: string[] = [];
+  if (r.cost_source === "reported" && r.estimate_usd != null) t.push(`Workgang's estimate: ${money(r.estimate_usd)}${r.price_version ? ` (prices ${r.price_version})` : ""}.`);
+  if (r.cost_source === "estimated" && r.price_version) t.push(`Prices ${r.price_version}${r.model ? `, ${r.model}` : ""}.`);
+  return <Cost usd={r.cost_usd} label={label} note={t.join("\n")} />;
 }
 
 // ---- commits ---------------------------------------------------------------------------------
@@ -286,7 +331,7 @@ function Commits() {
               <a href={`#/task/${e.task_id}`} className="tid">{e.task_id}</a>
               <span className="lentry-title">{e.title}</span>
               {e.kind === "rolled_back" && <span className="warn">rolled back</span>}
-              <span className="lentry-cost">{money(e.cost_usd)}</span>
+              <span className="lentry-cost"><Cost usd={e.cost_usd} label={e} /></span>
             </div>
             <div className="lentry-meta">
               <AreaChips areas={e.areas} />
