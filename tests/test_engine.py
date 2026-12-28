@@ -1244,6 +1244,27 @@ def test_gate_runs_command_checks_and_stores_evidence_bound_to_the_candidate(eng
     assert states == {"tests": "passed", "lint": "failed", "sign-off": "none"}
 
 
+def test_gate_evidence_keeps_no_secret_the_check_printed(engine, repo, tmp_path, monkeypatch):
+    """T126 (finding M5): a check that prints the environment or a .env file leaves no key in the evidence row,
+    its log file or the events; a security.env value is redacted whatever its name."""
+    monkeypatch.setenv("DATABASE_URL", "postgres://app@db.internal:5432/prod")
+    engine.config.data.setdefault("security", {})["env"] = ["DATABASE_URL"]
+    stripe = "sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc"
+    script = tmp_path / "leak.py"
+    script.write_text("import os\nprint('DATABASE_URL=' + os.environ['DATABASE_URL'])\n"
+                      f"print('STRIPE_SECRET_KEY={stripe}')\nprint('DB_PASSWORD=hunter2hunter2')\nprint('3 passed')\n")
+    p = plan_of(engine)
+    t = engine.create_task(p.id, "Feature", "build", "fake: write src/f.txt feature\nfake: commit add f",
+                           acceptance=[{"id": "tests", "command": f'"{sys.executable}" "{script}"'}])
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE
+    (row,) = engine.store.evidence(t.id)
+    log = (repo / row["log_path"]).read_text(encoding="utf-8")
+    for text in (row["output"], log, json.dumps(engine.store.events(t.id))):
+        assert "db.internal" not in text and stripe not in text and "hunter2hunter2" not in text
+    assert "[redacted:env:DATABASE_URL]" in log and "[redacted:stripe_key]" in row["output"] and "3 passed" in log
+
+
 def test_amending_the_branch_makes_evidence_stale(engine, repo, tmp_path):
     from workgang import evidence
     from workgang.github import PrStatus

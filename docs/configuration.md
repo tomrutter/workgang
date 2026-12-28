@@ -81,6 +81,8 @@ review = "trusted-local"
 T12 = "trusted-local"
 ```
 
+The values of the variables in `security.env` (and in an agent profile's `pass_env`) are redacted from events, evidence output and logs whatever their names, as are the values in an agent profile's `env` table. Name only what sessions need.
+
 `workgang init` writes `profile = "restricted"`. A config without `security.profile` runs as `trusted-local` and prints a warning at start-up. An unknown name, here or under `kinds` or `tasks`, stops Workgang at start-up. `sandboxed` runs each session in a container on Linux and macOS when `[security.sandbox] image` is set and Docker or Podman is reachable (see [Security profiles](security-profiles.md)); otherwise, and always on native Windows, asking for it stops Workgang at start-up with "sandboxed profile unavailable".
 
 | | `trusted-local` | `restricted` |

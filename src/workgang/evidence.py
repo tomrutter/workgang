@@ -12,6 +12,10 @@ of VALIDATING after a restart) is idempotent: a passed row for (task, check, ver
 failed one recorded by the same op. A failure from an earlier op is run again (it may have been flaky) and gets a
 row of its own.
 
+Output is redacted before it is kept (T126, finding M5): the log file, the inline tail and the row's command go
+through the store's secret redactor (:func:`redacted`, ``Store.insert_evidence``), so a check that prints the
+environment or a ``.env`` file leaves no key in ``state.db``, the UI or ``.workgang/evidence/``.
+
 Enforcement (T16): a ``required`` command check that is not passing on the candidate sends the task back for a fix
 (:func:`blocking`); a ``required`` human check without a person's verdict holds the merge in ``AWAITING_CHECKS``.
 Human verdicts and waivers are evidence rows too (``kind`` human, or ``status`` waived), written with actor ``user``.
@@ -25,11 +29,11 @@ import re
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from . import procs
+from . import procs, redact
 from .models import check_version
 
 INLINE_MAX = 20_000        # bytes of output kept in the row (the tail)
@@ -89,6 +93,26 @@ def run_command(command: str, cwd: Path, timeout_s: int, confine: Any = None) ->
     return CheckRun(status, code, started, finished, data + note, total + len(note))
 
 
+def redact_text(store: Any, text: str) -> str:
+    """``text`` with secrets replaced by the store's redactor (the engine's, with its config's secrets), or by the
+    process-wide default when the store has none. Never raises: a redactor bug falls back to the default."""
+    fn = getattr(store, "redactor", None)
+    try:
+        out = fn(text) if callable(fn) else redact.redact_secrets(text)
+        return out if isinstance(out, str) else text
+    except Exception:  # noqa: BLE001 - redaction is best effort, but the default redactor is tried first
+        return redact.redact_secrets(text)
+
+
+def redacted(store: Any, run: CheckRun) -> CheckRun:
+    """``run`` with its output redacted (T126). Bytes that aren't UTF-8 survive unchanged (surrogate escapes)."""
+    text = run.output.decode("utf-8", errors="surrogateescape")
+    clean = redact_text(store, text)
+    if clean == text:
+        return run
+    return replace(run, output=clean.encode("utf-8", errors="surrogateescape"))
+
+
 def _tail(data: bytes, limit: int, total: int) -> tuple[str, bool]:
     cut = total > limit or len(data) > limit
     text = data[-limit:].decode("utf-8", errors="replace")
@@ -122,7 +146,7 @@ def run_checks(store: Any, workgang_dir: Path, task: Any, cwd: Path, sha: str, *
         if prior is not None:
             rows.append(prior)
             continue
-        r = run_command(check["command"], cwd, timeout_s, confine)
+        r = redacted(store, run_command(check["command"], cwd, timeout_s, confine))
         rel = ""
         try:
             folder = evidence_root(workgang_dir) / task.id

@@ -898,6 +898,10 @@ class Store:
         if unknown or "id" in row:
             raise ValueError(f"bad evidence columns: {sorted(unknown | ({'id'} & set(row)))}")
         row = {**row, "created_at": time.time()}
+        from .evidence import redact_text   # T126: output, notes and commands keep no secrets
+        for col in ("output", "command"):
+            if isinstance(row.get(col), str) and row[col]:
+                row[col] = redact_text(self, row[col])
         with self.transaction():
             cur = self.db.execute(f"INSERT INTO evidence({','.join(row)}) VALUES({','.join('?' * len(row))})",
                                   list(row.values()))

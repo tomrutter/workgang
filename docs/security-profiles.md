@@ -57,6 +57,12 @@ Before every command under restricted and sandboxed, the worktree's `.git` file 
 record, and nothing runs in a worktree whose file was changed. `GIT_DIR` is not exported to the commands, so a
 test suite that creates repositories of its own doesn't write into the task's git directory.
 
+What these commands print is redacted before it is kept: the evidence row (its inline output and command), the full
+log under `.workgang/evidence/` and the integration logs all go through the same secret redactor as events, and the
+log endpoints redact again when they serve a file (security finding M5). The values of the variables named in
+`security.env` count as secrets whatever their names, so a gate that prints `DATABASE_URL` stores
+`[redacted:env:DATABASE_URL]`.
+
 Integration commands (`gate.integration_commands`) run on a candidate that holds several tasks' code, so they run
 under the strictest profile among the project's profile and the profiles of the tasks in the candidate.
 
