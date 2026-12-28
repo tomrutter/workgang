@@ -167,6 +167,37 @@ def test_validate_pattern_refuses_broad_grants():
     assert perm.validate_pattern("mcp__github__create_issue") == "mcp__github__create_issue"
 
 
+def test_validate_pattern_refuses_near_universal_globs():
+    """T122 (security finding M1): the review's examples, and their relatives, are refused by what they cover."""
+    for bad in ("Bash([!z]**)", "Bash(*-*)", "Bash(*;*)", "Write([!~]*)", "Bash([a-z]*)", "Bash(make [t]est*)",
+                "Bash(-*)", "Bash(?*)", "Bash(??*)", "Bash(a*)", "Bash(FOO=1*)", "Bash(CI=1 *)", "Bash(--x *)",
+                "Bash(;*)", "Bash(\"*\")", "Edit(*-*)", "Write(.*)", "Write(*_*)", "Write(*a*)", "MultiEdit(*/*)",
+                "NotebookEdit(?*)", "WebFetch(https://[a-z]*)"):
+        with pytest.raises(ValueError, match="too broad"):
+            perm.validate_pattern(bad)
+    for good in ("Bash(make test*)", "Bash(pytest*)", "Bash(npm run *)", "Bash(uv run pytest*)", "Bash(make clean)",
+                 "Bash(CI=1 pytest*)", "Bash(R CMD*)", "Bash(./scripts/check*)", "Write(docs/*.md)", "Write(*.md)",
+                 "Edit(src/**)", "WebFetch(https://docs.example.com/*)"):
+        assert perm.validate_pattern(good) == good
+
+
+def test_the_review_grants_no_longer_open_everything(tmp_path):
+    """The two grants the review used: ``Bash([!z]**)`` let ``python3 -c ... && rm -rf build`` through and
+    ``Write([!~]*)`` a write to ``.claude/settings.json``. They can't be granted, and suggestions never carry them."""
+    for pattern in ("Bash([!z]**)", "Write([!~]*)"):
+        with pytest.raises(ValueError):
+            perm.validate_pattern(pattern)
+    assert perm.suggest_pattern("Bash", {"command": "[!z]*"}) == ""
+    assert perm.suggest_pattern("Bash", {"command": "*-*"}) == ""
+    assert perm.suggest_pattern("Bash", {"command": "-rf x"}) == ""
+    assert perm.suggest_pattern("Bash", {"command": "make [!z]*"}) == "Bash(make*)"     # the glob word ends the stem
+    assert perm.suggest_pattern("Bash", {"command": "ls *.py"}) == "Bash(ls*)"
+    assert perm.suggest_pattern("Write", {"file_path": str(tmp_path / "[!~]*")}, tmp_path) == ""
+    assert perm.suggest_pattern("Write", {"file_path": str(tmp_path / "a*")}, tmp_path) == ""
+    assert perm.suggest_pattern("WebFetch", {"url": "https://[::1]:8/x"}) == ""
+    assert perm.suggest_pattern("Write", {}) == ""                                      # a bare write tool
+
+
 def test_expiry_parsing():
     assert perm.parse_duration("15m") == 900 and perm.parse_duration("2h") == 7200
     assert perm.parse_duration("7d") == 7 * 86400 and perm.parse_duration(30) == 30

@@ -415,7 +415,7 @@ function PermissionBox({ payload, busy, onSubmit, taskId, taskKind }: {
         <p>{wider.scope === "task" ? <>for task <strong>{taskId}</strong> only</> : <>for every <strong>{taskKind || "task"}</strong> task in this project</>},
           until you revoke it on the Permissions page. This one command runs straight away.</p>
         <div className="row wrap">
-          <button disabled={busy} onClick={() => onSubmit({ decision: "always", pattern: wider.pattern, ...(wider.scope === "task" ? { scope: "task" } : {}) })}>Allow</button>
+          <button disabled={busy} onClick={() => onSubmit({ decision: "always", pattern: wider.pattern, scope: wider.scope === "task" ? "task" : "project" })}>Allow</button>
           <button className="quiet" disabled={busy} onClick={() => setWider(null)}>Back</button>
         </div>
       </div>

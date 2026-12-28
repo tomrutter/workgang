@@ -123,6 +123,135 @@ def test_engine_store_redacts_on_write(engine):
     assert FAKE_KEY not in json.dumps(e) and "[redacted:anthropic_key]" in e["data"]["output"]
 
 
+# ---- more shapes, evidence and security.env values (T126, finding M5) ------------------------------------
+AWS_SECRET = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+STRIPE = "sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc"
+
+
+@pytest.mark.parametrize("text,kind", [
+    (STRIPE, "stripe_key"),
+    ("sk_test_" + "51H8kQ2eZvKYlo2C0aBcD", "stripe_key"),
+    ("rk_live_" + "51H8kQ2eZvKYlo2C0aBcD", "stripe_key"),
+    ("glpat-" + "x1Y2z3W4v5U6t7S8r9Q0", "gitlab_token"),
+    ("npm_" + "a1B2c3D4e5" * 3 + "F6g7H8", "npm_token"),
+    ("pypi-AgEIcHlwaS5vcmc" + "CJGE0ZjBkMjM0LWQ5OWEtNGVhNS1iY2YyLWUxMDcx", "pypi_token"),
+    ("ASIAIOSFODNN7EXAMPLE", "aws_key"),
+])
+def test_more_key_formats_are_redacted(text, kind):
+    assert Redactor().text(f"before {text} after") == f"before [redacted:{kind}] after"
+
+
+@pytest.mark.parametrize("text,expected", [
+    # the shapes the review found unredacted
+    (f"aws_secret_access_key = {AWS_SECRET}", "aws_secret_access_key = [redacted:aws_secret]"),
+    (f"[default]\naws_secret_access_key={AWS_SECRET}\n", "[default]\naws_secret_access_key=[redacted:aws_secret]\n"),
+    (f"STRIPE_SECRET_KEY={STRIPE}", "STRIPE_SECRET_KEY=[redacted:stripe_key]"),
+    ("DATABASE_PASSWORD=hunter2hunter2", "DATABASE_PASSWORD=[redacted:secret_value]"),
+    ("export DB_PASS=correcthorsebattery", "export DB_PASS=[redacted:secret_value]"),
+    ('"password": "hunter2"', '"password": "[redacted:secret_value]"'),
+    ('{\\"password\\": \\"hunter2\\"}', '{\\"password\\": \\"[redacted:secret_value]\\"}'),   # JSON in a string
+    ("password: 'correct horse battery'", "password: '[redacted:secret_value]'"),
+    ("client_secret: abc123DEF456ghi", "client_secret: [redacted:secret_value]"),
+    ('apiKey = "AbCdEf123456"', 'apiKey = "[redacted:secret_value]"'),
+    ("error: password=hunter22 rejected", "error: password=[redacted:secret_value] rejected"),
+    ("mysql --password=s3cretpass -h db", "mysql --password=[redacted:secret_value] -h db"),
+])
+def test_secret_named_assignments_are_redacted(text, expected):
+    r = Redactor()
+    assert r.text(text) == expected
+    assert r.text(expected) == expected   # idempotent
+
+
+@pytest.mark.parametrize("text", [
+    "max_tokens: 4096",
+    'api_key_env = "MY_GATEWAY_KEY"',          # names the variable, not the key
+    "token_url: https://auth.example.com/token",
+    "password = getpass.getpass()",
+    "self.password = user.password",
+    "if password == 'x':",
+    "Password: required",
+    "TOKEN_FILE=/run/secrets/token",
+    "password: ${DB_PASSWORD}",
+    'pass_env = ["DATABASE_URL"]',
+    "sort_key = created_at",
+    "token: secret",
+])
+def test_code_prose_and_references_are_not_assignments_of_secrets(text):
+    assert Redactor().text(text) == text
+
+
+def test_security_env_and_pass_env_values_are_redacted_whatever_their_names():
+    env = {"DATABASE_URL": "postgres://app@db.internal:5432/prod", "CODEX_HOME_ID": "acct-7781-zz",
+           "UNLISTED": "postgres://other@db/x", "CERT_FILE": "/etc/ssl/cert.pem"}
+
+    class Cfg:
+        data = {"agents": {"codex": {"pass_env": ["CODEX_HOME_ID"], "env": {"CODEX_MODE": "plain-value-1"}}},
+                "security": {"env": ["DATABASE_URL", "CERT_FILE"]}}
+
+        def get(self, key, default=None):
+            return {"security.env": self.data["security"]["env"], "agents": self.data["agents"]}.get(key, default)
+    r = Redactor.from_env(env, cfg=Cfg())
+    out = r.text("postgres://app@db.internal:5432/prod acct-7781-zz plain-value-1 postgres://other@db/x "
+                 "/etc/ssl/cert.pem")
+    assert out == ("[redacted:env:DATABASE_URL] [redacted:env:CODEX_HOME_ID] [redacted:config:agents.codex.env.CODEX_MODE] "
+                   "postgres://other@db/x /etc/ssl/cert.pem")   # paths aren't secrets
+    assert redact.env_names(Cfg()) == ["DATABASE_URL", "CERT_FILE", "CODEX_HOME_ID"]
+
+
+def test_engine_redactor_takes_security_env_values(engine, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgres://app@db.internal:5432/prod")
+    engine.config.data.setdefault("security", {})["env"] = ["DATABASE_URL"]
+    engine.store.emit("gate_failed", {"output": "connecting to postgres://app@db.internal:5432/prod"}, task_id="T1")
+    (e,) = engine.store.events("T1")
+    assert "db.internal" not in json.dumps(e) and "[redacted:env:DATABASE_URL]" in e["data"]["output"]
+
+
+def test_evidence_output_log_and_command_are_redacted(engine, repo, tmp_path):
+    import sys
+    from types import SimpleNamespace
+    from workgang import evidence
+    script = tmp_path / "leak.py"
+    script.write_text(f"print('STRIPE_SECRET_KEY={STRIPE}')\nprint('aws_secret_access_key = {AWS_SECRET}')\n"
+                      f"print('{FAKE_KEY}')\nprint('ok')\n")
+    cmd = f'"{sys.executable}" "{script}" --token={FAKE_KEY}'
+    task = SimpleNamespace(id="T9", session_id="", acceptance=[{"id": "leak", "kind": "command", "command": cmd}])
+    (row,) = evidence.run_checks(engine.store, repo / ".workgang", task, repo, SHA, op_id="op1", timeout_s=60)
+    log = (repo / row["log_path"]).read_text(encoding="utf-8")
+    for text in (row["output"], log, row["command"], json.dumps(engine.store.evidence("T9"))):
+        for secret in (STRIPE, AWS_SECRET, FAKE_KEY):
+            assert not any(f in text for f in fragments(secret)), (secret, text)
+    assert "[redacted:stripe_key]" in log and "[redacted:aws_secret]" in row["output"] and "ok" in log
+    # a person's note is evidence too
+    human = evidence.record_human(engine.store, task, {"id": "h", "kind": "human", "description": "looks right"}, "passed", sha=SHA, op_id="",
+                                  by="tom", note=f"used {FAKE_KEY}")
+    assert FAKE_KEY not in human["output"] and "[redacted:anthropic_key]" in human["output"]
+
+
+def test_evidence_redaction_keeps_bytes_that_are_not_utf8():
+    from workgang import evidence
+    run_ = evidence.CheckRun("passed", 0, 0.0, 1.0, b"\xff\xfe PASSWORD=hunter2hunter2\n", 30)
+    out = evidence.redacted(None, run_)
+    assert out.output == b"\xff\xfe PASSWORD=[redacted:secret_value]\n"
+    plain = evidence.CheckRun("passed", 0, 0.0, 1.0, b"\xff ok", 4)
+    assert evidence.redacted(None, plain) is plain
+
+
+def test_evidence_log_endpoint_redacts_logs_written_before(engine, repo):
+    from workgang import evidence
+    from workgang.service import Service
+    folder = evidence.evidence_root(repo / ".workgang") / "T9"
+    folder.mkdir(parents=True)
+    (folder / "old.log").write_text(f"DATABASE_PASSWORD=hunter2hunter2 {FAKE_KEY}\n", encoding="utf-8")
+    row = engine.store.insert_evidence({
+        "task_id": "T9", "check_id": "c", "check_version": "v", "kind": "command", "command": "x", "required": 1,
+        "sha": SHA, "op_id": "op", "session_id": "", "status": "passed", "exit_code": 0, "started_at": 0.0,
+        "finished_at": 1.0, "output": "", "output_truncated": 0, "log_path": ".workgang/evidence/T9/old.log",
+        "log_bytes": 10})
+    import asyncio
+    text = asyncio.run(Service(engine).evidence_log("T9", row["id"]))
+    assert "hunter2hunter2" not in text and FAKE_KEY not in text and "[redacted:secret_value]" in text
+
+
 # ---- timeline -------------------------------------------------------------------------------------------
 def test_lifecycle_can_be_reconstructed_from_the_timeline_alone(engine):
     p = plan_of(engine)

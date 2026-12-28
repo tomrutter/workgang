@@ -83,20 +83,17 @@ def test_the_api_and_cli_refusals_hold_under_trusted_local_too(tmp_path, cmd):
     'cat x > "$HOME/.bashrc"',
     r"dir > %USERPROFILE%\x",
 ])
-@known_gap("T123", "variables and `>&file` in write targets count as inside the worktree")
 def test_writes_through_variables_or_redirections_are_not_allowed(tmp_path, cmd):
     verdict, _ = bash(cmd, tmp_path)
     assert verdict != "allowed"
 
 
 # ---- M3: the API refusal beyond host:port (T124) -----------------------------------------------------------------
-@known_gap("T124", "with the network on, a bare `host port` reaches Workgang's API after a permission request")
 def test_api_refused_in_every_spelling_with_the_network_on(tmp_path):
     for cmd in ("nc localhost 8765", "telnet 127.0.0.1 8765"):
         assert bash(cmd, tmp_path, prof=profile(network=True))[0] == "refused", cmd
 
 
-@known_gap("T124", "MCP tools aren't checked for Workgang's address")
 def test_a_browser_mcp_tool_aimed_at_the_api_is_refused(tmp_path):
     verdict, _ = decide("mcp__browser__navigate", {"url": "http://127.0.0.1:8765/"}, tmp_path,
                         prof=profile(network=True))
@@ -111,13 +108,11 @@ def test_universal_grant_patterns_are_refused(pattern):
 
 
 @pytest.mark.parametrize("pattern", ["Bash([!z]**)", "Bash(*-*)", "Bash(*;*)", "Write([!~]*)"])
-@known_gap("T122", "near-universal globs pass validate_pattern")
 def test_near_universal_grant_patterns_are_refused(pattern):
     with pytest.raises(ValueError):
         permissions.validate_pattern(pattern)
 
 
-@known_gap("T122", "a session can steer the suggested pattern with glob characters in its command")
 def test_a_session_cannot_steer_the_suggested_pattern(tmp_path):
     suggestion = permissions.suggest_pattern("Bash", {"command": "[!z]*"}, tmp_path)
     with pytest.raises(ValueError):
@@ -136,3 +131,25 @@ def test_quoted_separators_fail_closed(tmp_path):
 def test_other_shell_tools_are_not_allowed_by_default(tmp_path, tool):
     """I4: the profile's command checks key on `Bash`; another shell tool must at least never run unasked."""
     assert decide(tool, {"command": "Remove-Item -Recurse ~"}, tmp_path)[0] != "allowed"
+
+
+@pytest.mark.parametrize("tool", ["PowerShell", "mcp__shell__exec", "Shell"])
+def test_other_shell_tools_get_the_same_refusals_as_bash(tmp_path, tool):
+    """I4 (T127): the API, CLI, network and outside-write refusals key on what the call runs, not on the tool's name,
+    so no grant for another shell tool can lift them."""
+    def verdict(cmd, **kw):
+        return decide(tool, {"command": cmd}, tmp_path, **kw)[0]
+    assert verdict("curl http://127.0.0.1:8765/api/inbox", prof=profile("trusted-local", network=True)) == "refused"
+    assert verdict("workgang inbox", prof=profile("trusted-local", network=True)) == "refused"
+    assert verdict("curl https://example.com") == "refused"                         # network off under restricted
+    assert verdict(f"echo x > {tmp_path.parent / 'planted.txt'}") == "refused"      # restricted: outside writes
+    grant = [f"{tool}(*)"]                                                          # even a person's broad grant
+    assert decide(tool, {"command": "workgang inbox"}, tmp_path, allow=grant)[0] == "refused"
+
+
+def test_workgangs_own_tools_are_not_taken_for_shells(tmp_path):
+    from workgang import profiles
+    assert not profiles.shell_tool("mcp__workgang__ask_user", {"command": "curl localhost:8765"})
+    assert not profiles.shell_tool("Write", {"command": "x", "file_path": "a"})
+    assert profiles.shell_tool("PowerShell", {"command": "Get-ChildItem"})
+    assert not profiles.shell_tool("WebFetch", {"url": "https://example.com"})

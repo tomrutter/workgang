@@ -663,3 +663,145 @@ def test_cli_agent_profile_says_its_tool_calls_are_not_checked(engine, monkeypat
     assert sec["tools"]["checked"] is False and not sec["tools"]["unchecked"]
     assert not sec["write"]["shell_checked"] and "merge gate" in sec["write"]["note"]
     assert "OPENAI_API_KEY" in sec["env"]["names"] and "sk-hunter2" not in json.dumps(sec)
+
+
+# ---- T123: gaps in the restricted outside-write check (security finding M2) --------------------------------------
+def _m2_setup(tmp_path):
+    root = tmp_path / "wt"
+    root.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {"HOME": str(home), "USERPROFILE": str(home), "TMPDIR": str(tmp_path / "tmp"), "PATH": os.defpath}
+    return root, home, env
+
+
+def test_redirection_forms_are_parsed(tmp_path):
+    root, home, env = _m2_setup(tmp_path)
+    out = (home / ".profile").as_posix()
+    for cmd in (f"cat x >& {out}", f"cat x >&{out}", f"cat x &> {out}", f"cat x &>> {out}", f"cat x >| {out}",
+                f"cat x 2>> {out}", f"cat x <> {out}", f'cat x >& "{out}"'):
+        assert permissions.outside_writes(cmd, root, env) == [out], cmd
+    for cmd in ("cat x 2>&1", "cat x >&2", "cat x 1>&2", "cat x >&-", "cat x &> log.txt", "cat x >& log.txt",
+                "cat x > /dev/null 2>&1"):
+        assert permissions.outside_writes(cmd, root, env) == [], cmd
+
+
+def test_variables_in_write_targets_are_expanded(tmp_path):
+    root, home, env = _m2_setup(tmp_path)
+    for cmd in ("mkdir -p $HOME/.config/autostart", 'cat x > "$HOME/.bashrc"', "cat x > ${HOME}/.bashrc",
+                "dir > %USERPROFILE%\\x", "dir > %userprofile%\\x", "echo x > $env:USERPROFILE\\x",
+                "echo x > $Env:userprofile/x", "cp a ~/x", "touch $TMPDIR/x", "git -C $HOME commit -m x",
+                "pytest --basetemp=$HOME/t", "cd $HOME", "cd ${PWD}/.."):
+        assert permissions.outside_writes(cmd, root, env), cmd
+    # variables that resolve inside the worktree, or aren't write targets, are fine
+    inside_env = {**env, "OUT": str(root / "build")}
+    for cmd in ("touch $OUT/x", "cat x > $PWD/notes.txt", "echo $HOME > notes.txt", 'echo "$HOME" > notes.txt',
+                "rm -rf $OUT"):
+        assert permissions.outside_writes(cmd, root, inside_env) == [], cmd
+
+
+def test_unexpandable_variables_count_as_outside(tmp_path):
+    root, home, env = _m2_setup(tmp_path)
+    for cmd in ("cat a > $X/y", "X=/etc; touch $X/y", "cat a > $1", "cat a > ${HOME:-/x}/y", "rm -rf $UNSET_DIR",
+                "cat a > %NOPE%\\y", "cat a > ~no-such-user-wg/x"):
+        assert permissions.outside_writes(cmd, root, env), cmd
+
+
+def test_output_options_and_globs(tmp_path):
+    root, home, env = _m2_setup(tmp_path)
+    out = (home / "o").as_posix()
+    for cmd in (f"git log --output={out}", f"git diff --output {out}", f"tool --output={out}", f"curl -o{out} u",
+                f"curl -o {out} u", f"sort -o{out} x", f"wget -O{out} u", f"pytest --junitxml=$HOME/r.xml",
+                f"curl --output=$HOME/x u", f"rm -rf {home.as_posix()}/*", "rm -rf ~/*", f"dd if=a of={out}",
+                f"curl -sSLo {out} u", f"wget -qO {out} u"):
+        assert permissions.outside_writes(cmd, root, env), cmd
+    for cmd in ("rm *.pyc", "rm -rf build/*", "rm src/*/x.pyc", "curl -o out.bin u", "sort -ofile x",
+                "grep -o x file", "tool --output=out/r.txt", "curl -sSLo out.bin u", "wget -qO- u"):
+        assert permissions.outside_writes(cmd, root, env) == [], cmd
+
+
+def test_restricted_refuses_variable_targets_with_the_sessions_environment(tmp_path, monkeypatch):
+    root, home, _ = _m2_setup(tmp_path)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("WG_SECRET_DIR", str(root))            # in Workgang's environment, not the session's
+    prof = profiles.SecurityProfile("restricted")
+    for cmd in ("mkdir -p $HOME/.config/autostart", 'cat x > "$HOME/.bashrc"', "dir > %USERPROFILE%\\x",
+                "cat x >& ~/.profile", "touch $WG_SECRET_DIR/x"):
+        why = profiles.refusal(prof, "Bash", {"command": cmd}, root)
+        assert "writes only inside the task worktree" in why, cmd
+    trusted = profiles.SecurityProfile("trusted-local")
+    assert profiles.refusal(trusted, "Bash", {"command": "touch $HOME/x"}, root) == ""
+
+
+# ---- T124: the refusal of Workgang's own API, broadened (security finding M3) ------------------------------------
+def test_api_routes_from_the_review_are_refused_under_every_profile():
+    for name in ("trusted-local", "restricted"):
+        prof = profiles.SecurityProfile(name, api_port=8765)
+        for cmd in ("nc localhost 8765", "telnet 127.0.0.1 8765", "P=8765; curl localhost:$P/api/inbox/1/respond",
+                    "curl localhost:$P/api", "curl localhost:${PORT}/api", "curl -K req.cfg", "curl -sK req.cfg",
+                    "curl --config=req.cfg", "nc -zv 127.1 8765", "ncat 127.0.0.1 $P", "telnet localhost %P%",
+                    "curl 0x7f000001:8765", "curl localhost:08765", "socat - TCP:localhost:8765",
+                    "curl --port 8765 localhost", "nc host.docker.internal 8765", "curl foo.localhost:8765",
+                    "python -c \"s.connect(('localhost', port))\"", "uv run curl -K req.cfg", "wget -i urls.txt",
+                    "CURL_HOME=. curl http://example.com", "sh -c 'nc localhost 8765'"):
+            assert profiles.refusal(prof, "Bash", {"command": cmd}, None), (name, cmd)
+        for tool, args in (("mcp__playwright__browser_navigate", {"url": "http://127.0.0.1:8765/"}),
+                           ("mcp__puppeteer__navigate", {"url": "http://localhost:8765/#/inbox"}),
+                           ("mcp__sockets__connect", {"host": "127.0.0.1", "port": 8765}),
+                           ("mcp__http__request", {"request": {"url": "http://[::1]:8765/api/grants"}}),
+                           ("WebFetch", {"url": "http://localhost:8765/api/settings"}),
+                           ("SomeFutureShell", {"command": "nc localhost 8765"})):
+            assert "Workgang's own API" in profiles.refusal(prof, tool, args, None), (name, tool)
+
+
+def test_api_check_leaves_ordinary_calls_alone():
+    prof = profiles.SecurityProfile("restricted", api_port=8765)
+    for cmd in ("curl https://example.com", "npm run dev -- --port 3000", "curl localhost:3000", "pytest -q",
+                "echo 8765", "grep -rn localhost src", "grep -rn localhost $DIR", "nc localhost 18765",
+                "curl http://localhost:3000/a?x=87650", "curl -k https://example.com", "wget -O out.html https://x"):
+        assert profiles.refusal(prof, "Bash", {"command": cmd}, None) == "", cmd
+    for tool, args in (("Write", {"file_path": "docs/x.md", "content": "open http://127.0.0.1:8765"}),
+                       ("Edit", {"file_path": "a.py", "old_string": "8000", "new_string": "localhost:8765"}),
+                       ("Grep", {"pattern": "localhost:8765"}), ("mcp__workgang__share_note", {"text": "localhost:8765"}),
+                       ("mcp__sockets__connect", {"host": "127.0.0.1", "port": 3000}),
+                       ("mcp__playwright__browser_navigate", {"url": "https://example.com/"})):
+        assert profiles.refusal(prof, tool, args, None) == "", tool
+
+
+def test_browser_tools_may_not_open_loopback_under_restricted():
+    restricted = profiles.SecurityProfile("restricted", api_port=8765)
+    trusted = profiles.SecurityProfile("trusted-local", api_port=8765)
+    for tool, args in (("mcp__playwright__browser_navigate", {"url": "http://localhost:3000/"}),
+                       ("mcp__chrome-devtools__new_page", {"url": "http://127.0.0.1:5173"}),
+                       ("mcp__browsermcp__browser_navigate", {"url": "http://[::1]:9999/"})):
+        assert "browser" in profiles.refusal(restricted, tool, args, None), tool
+        assert profiles.refusal(trusted, tool, args, None) == "", tool      # only the API's port, there
+    assert profiles.refusal(restricted, "mcp__github__get_issue", {"url": "http://localhost:3000/"}, None) == ""
+
+
+def test_bind_host_counts_as_loopback():
+    prof = profiles.SecurityProfile("trusted-local", api_host="192.168.1.20", api_port=9000)
+    assert profiles.refusal(prof, "Bash", {"command": "nc 192.168.1.20 9000"}, None)
+    assert profiles.refusal(prof, "Bash", {"command": "nc localhost 9000"}, None)
+    assert profiles.refusal(prof, "Bash", {"command": "nc localhost 8765"}, None) == ""
+
+
+def test_browser_tools_are_known_by_their_server():
+    assert profiles._browser_tool("mcp__playwright__browser_navigate")
+    assert profiles._browser_tool("mcp__chrome-devtools__navigate_page")
+    assert profiles._browser_tool("mcp__claude-in-chrome__navigate")
+    assert profiles._browser_tool("mcp__acme__browser_open")
+    assert not profiles._browser_tool("mcp__knowledge__search")
+    assert not profiles._browser_tool("mcp__github__create_issue")
+    assert not profiles._browser_tool("WebFetch")
+
+
+def test_a_kind_with_a_weaker_profile_is_flagged_at_start_up(tmp_path):
+    """I3 (T127): planners choose the kinds of the tasks they propose, so a kind that runs weaker than the project's
+    profile is pointed out; a stricter one isn't."""
+    cfg = cfg_at(tmp_path, RESTRICTED + '[security.kinds]\nreview = "trusted-local"\n')
+    assert any("security.kinds gives review" in w and "draft" in w for w in cfg.warnings)
+    assert profiles.for_task(cfg, Task(id="T9", plan_id="P1", title="r", kind=Kind.REVIEW)).name == "trusted-local"
+    assert not cfg_at(tmp_path, '[security]\nprofile = "trusted-local"\n[security.kinds]\nbuild = "restricted"\n'
+                      ).warnings

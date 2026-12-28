@@ -91,9 +91,16 @@ def test_project_wide_grant_refused_from_a_phone_task_grant_allowed(setup):
     item = engine.store.add_inbox(t.id, "permission", {"command": "npm run lint", "describe": "Bash(npm run lint)",
                                                        "suggest": "Bash(npm run *)", "tool": "Bash",
                                                        "input": {"command": "npm run lint"}})
-    r = phone.post(f"/api/inbox/{item.id}/respond", json={"decision": "always", "pattern": "Bash(npm run *)"})
-    assert r.status_code == 403 and "beyond this task" in r.json()["error"]
+    for scope in ("project", "plan"):
+        r = phone.post(f"/api/inbox/{item.id}/respond", json={"decision": "always", "pattern": "Bash(npm run *)",
+                                                              "scope": scope})
+        assert r.status_code == 403 and "beyond this task" in r.json()["error"]
     assert engine.store.inbox_item(item.id).open
+    # "always" with no scope is a task grant (T122), so a phone may give it
+    r = phone.post(f"/api/inbox/{item.id}/respond", json={"decision": "always", "pattern": "Bash(npm run *)"})
+    assert r.status_code == 200, r.text
+    (g,) = engine.store.grants()
+    assert g.scope == "task" and g.scope_ref == t.id
 
 
 def test_new_device_notifies(engine, tmp_path):
