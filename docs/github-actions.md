@@ -30,7 +30,7 @@ to `.github/workflows/workgang.yml`. The core of it:
 - uses: actions/checkout@v7
   with:
     fetch-depth: 0
-- uses: tomrutter/workgang@v0.2.0
+- uses: tomrutter/workgang@v0.3.0
   env:
     ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
   with:

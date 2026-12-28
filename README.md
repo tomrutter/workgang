@@ -37,19 +37,16 @@ Running several Claude Code sessions on one repository is easy to start and hard
 - **Persistent plans.** A planning session turns your goal into a **graph of tasks** (build, grill me, write a doc for review, wait for external data). Goals, plans, task specs and the decision log are markdown files committed under `.workgang/`, so they survive restarts and show up in your history. Nothing runs until you approve the plan.
 - **Scoped execution.** Each task gets its **own git worktree and branch**. Every tool call a Claude session makes is checked against an **allowlist** for its kind of task, and a task's **write scope** decides which of its changes can land without you. These rules govern what happens and what lands; they are not a sandbox (see below).
 - **Human decisions.** When a session needs you (a question, a review, a permission, an error) it **parks** and Workgang carries on with everything else. Your answers land in one **inbox** and are recorded in `.workgang/context/decisions.md` for later sessions.
-- **A gate in front of main.** Finished work is rebased onto `main`, checked with **your own gate commands** (skipped by default when only docs changed) and the write-scope check, optionally read by a reviewer session, tagged as a **rollback point** and fast-forwarded. Failures go back to the session that made them. With `git.land = "pr"` it opens a pull request instead.
-- **Bounded spend.** Every run gets a spending cap, and a **ledger** shows cost by day, task and area of the codebase.
+- **A gate in front of main.** Finished work is rebased onto `main`, checked with **your own gate commands** (skipped by default when only docs changed), its **acceptance checks** and the write-scope check, optionally read by a reviewer session, tagged as a **rollback point** and landed with a compare-and-swap, so only the exact commit that passed reaches `main`. Each merge is a recorded operation that a restart reconciles instead of repeating. Failures go back to the session that made them. With `git.land = "pr"` it opens a pull request instead.
+- **Evidence before merge.** A task can list **acceptance checks**. The gate runs them on the commit it is about to land and keeps the result as evidence bound to that commit; a new commit needs new evidence, human checks wait for you, and only a person can waive a check, with a reason.
+- **Security profiles.** New projects use `restricted`: sessions get a minimal environment, and file-tool writes stay in their worktree and scope. `sandboxed` runs agent CLIs and their gate commands in a Docker or Podman container on Linux and macOS.
+- **Bounded spend.** Every run gets caps in dollars, minutes, turns or tokens, and a **ledger** shows cost by day, task and area of the codebase, with every figure labelled by where it came from. An unknown cost is never counted as $0.
 
 A local web GUI shows the board, the task graph and live session activity, and lets you **take over** any session in a real terminal. Workgang is built for native Windows, and works on macOS and Linux too.
 
-**What these guarantees don't cover yet.** Sessions are not sandboxed: they run as your user, and an allowed command can read files, reach the network and write outside its worktree. Verification today means your gate commands passing; acceptance criteria in a task spec guide the session and the optional reviewer, but nothing checks them mechanically. On the roadmap:
+**What these guarantees don't cover.** Under the `trusted-local` and `restricted` profiles, sessions are not sandboxed: they run as your user, and an allowed command (your test suite, say) runs the repository's code, which can read files, reach the network and write outside its worktree. Only the `sandboxed` profile closes that, and it doesn't run Claude Code sessions yet. The `sandboxed` profile has not yet been tried by hand on a real Mac, and no outside security review has been done.
 
-- evidence-based acceptance: structured checks in task specs, commit-bound evidence and audited waivers required before merge (T13–T17);
-- integration validation: gating several tasks' combined changes before they land (T19);
-- landing with a compare-and-swap ref update, and merge operations recorded durably and reconciled after a crash (T5–T7);
-- restricted and sandboxed security profiles (T33–T36).
-
-[Production readiness](https://github.com/tomrutter/workgang/blob/main/docs/production-readiness.md) gives the current state of each area, with the tests behind it and the task that will change it.
+[Production readiness](https://github.com/tomrutter/workgang/blob/main/docs/production-readiness.md) gives the current state of each area, with the release tests behind it and what is still open, and the [security review](https://github.com/tomrutter/workgang/blob/main/docs/security-review.md) says what each profile enforces.
 
 ## Quickstart
 
@@ -101,7 +98,7 @@ flowchart LR
 - **Attended mode** puts the work that needs you first. **Unattended mode** runs only work that doesn't, and collects the rest in your inbox, so you can leave it running overnight with a cap on tasks and spend.
 - Plans and task specs are markdown files committed to your repo under `.workgang/`. Runtime state lives in a gitignored SQLite file.
 - Sessions talk to Workgang through an in-process MCP server (`ask_user`, `request_review`, `propose_tasks`, `complete_task`, `report_blocked`, `share_note`), and every tool call is checked against a per-kind allowlist. You can message a running session, or all of them, without stopping it.
-- Sessions are not sandboxed. They run as your user, and an allowed tool or command can read files, reach the network and write outside its worktree. Write scopes govern which changes can land on `main`; they don't isolate a session. See the threat model in [SECURITY.md](https://github.com/tomrutter/workgang/blob/main/SECURITY.md#threat-model).
+- Unless you choose the `sandboxed` profile, sessions are not sandboxed. They run as your user, and an allowed tool or command can read files, reach the network and write outside its worktree. Write scopes govern which changes can land on `main`; they don't isolate a session. See the threat model in [SECURITY.md](https://github.com/tomrutter/workgang/blob/main/SECURITY.md#threat-model).
 - Optional: a read-only **reviewer** session before the gate, **pull requests** instead of local merges (CI failures and review comments go back to the session), a **model per task** with escalation after a failed fix, other agent CLIs (**Codex, Gemini, Copilot**), and **webhook or desktop notifications**.
 - `workgang doctor` checks git, Claude Code, authentication, your gate commands and the UI, and says how to fix what's missing.
 - A **Claude Code plugin** (skills plus an MCP server) lets any Claude Code session read, plan and drive a Workgang project: `/plugin install workgang --marketplace tomrutter/workgang`.
@@ -135,7 +132,7 @@ The same pages make up the [website](https://tomrutter.github.io/workgang/), wit
 
 ## Status
 
-Workgang is **alpha** (0.x). The core loop is covered by 100+ tests on Windows and Linux, and the file formats under `.workgang/` may still change between minor versions. See [Production readiness](https://github.com/tomrutter/workgang/blob/main/docs/production-readiness.md) for what is and isn't ready, and the [changelog](https://github.com/tomrutter/workgang/blob/main/CHANGELOG.md).
+Workgang is **alpha** (0.x). The whole test suite, including release tests for workflow, git, security, cost and backend correctness, runs in CI on Windows, macOS and Linux, and the file formats under `.workgang/` may still change between minor versions. See [Production readiness](https://github.com/tomrutter/workgang/blob/main/docs/production-readiness.md) for what is and isn't ready, and the [changelog](https://github.com/tomrutter/workgang/blob/main/CHANGELOG.md).
 
 ## Contributing
 

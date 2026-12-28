@@ -12,7 +12,7 @@ inputs:
     description: >-
       Workgang release to install from PyPI. Defaults to the release this action is tagged with. "local" installs
       the action's own checkout (for testing Workgang itself).
-    default: "0.2.0"
+    default: "0.3.0"
   mode:
     description: unattended (default) or attended
     default: unattended

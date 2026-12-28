@@ -6,10 +6,11 @@ To report a vulnerability, see [SECURITY.md](https://github.com/tomrutter/workga
 
 | | |
 |---|---|
-| Release | 0.3.0 (unreleased) |
-| Reviewed | 2026-12-27, against `main` after the fixes for T115–T121 and T128 |
+| Release | 0.3.0 |
+| Reviewed | 2026-12-28, against `main` after every T37 fix (T115–T128) and the security release tests (T59) |
 | Internal review | T37, [`.workgang/reviews/T37.md`](https://github.com/tomrutter/workgang/blob/main/.workgang/reviews/T37.md) |
 | Adversarial tests | T93, [`tests/security/`](https://github.com/tomrutter/workgang/tree/main/tests/security) |
+| Release tests | T59, [`tests/acceptance/test_security.py`](https://github.com/tomrutter/workgang/blob/main/tests/acceptance/test_security.py) |
 | Outside review | Not yet done |
 
 Each claim below names a test (file and test name under `tests/`) or a finding of the T37 review (C1–C2 critical,
@@ -92,9 +93,12 @@ From `sandbox.build()` and `sandbox.mounts_for()`. Checked by `security/test_con
 
 ## Adversarial test results (T93)
 
-On 2026-12-27, `python -m pytest tests/security` gave 148 passed, 2 skipped (macOS- and Windows-only cases) and 28
-expected failures, all of them known gaps from T37. No new weakness turned up. A real Docker runtime was present for
-the container tests. [`tests/security/README.md`](https://github.com/tomrutter/workgang/blob/main/tests/security/README.md)
+For 0.3.0, on 2026-12-28, `python -m pytest tests/security` gave 175 passed and 6 skipped, with no expected
+failures left: every known gap from T37 is fixed or accepted, and its test now passes as a regression test. Two of
+the skips are the macOS- and Windows-only cases. The other four are the real-container tests, because no container
+runtime was running on the machine that produced these figures; they run in CI on Linux, where Docker is present.
+No new weakness turned up. (On 2026-12-27, before the medium and low fixes, the same run gave 148 passed, 2 skipped
+and 28 expected failures, with a real Docker runtime present.) [`tests/security/README.md`](https://github.com/tomrutter/workgang/blob/main/tests/security/README.md)
 maps each area to its tests.
 
 | Area | Result |
@@ -134,7 +138,16 @@ maps each area to its tests.
 | I4 checks key on the tool name `Bash` | Fixed: any tool that takes a `command` gets the same refusals | T127 | `security/test_shell_and_allowlist.py::test_other_shell_tools_get_the_same_refusals_as_bash` |
 | I5 a project MCP server named `workgang` | Fixed: a Claude session refuses to start | T127 | `test_claude_runner.py::test_a_project_mcp_server_named_workgang_stops_the_session` |
 
-Critical and high findings block the 0.3 release. Medium and low findings are normal tasks.
+## Found by the release tests
+
+The security release tests (T59) found one more weakness, fixed before 0.3.0.
+
+| Finding | Status | Fix | Evidence |
+|---|---|---|---|
+| The merge gate's write-scope check missed the source side of a rename: moving a file from outside the scope into it deleted the original on `main` and still passed. File names were also read quoted, so a non-ASCII name inside the scope failed the check | Fixed | T59 (PR 62) | `acceptance/test_security.py::test_an_out_of_scope_file_modification_is_detected_before_merge` (case `move a file into the scope`); `test_engine.py::test_moving_a_file_into_the_scope_from_outside_fails_the_scope_check`, `::test_a_non_ascii_file_name_inside_the_scope_merges` |
+
+Critical and high findings block the 0.3 release. For 0.3.0 all of them are fixed, and every medium, low and info
+finding is fixed or accepted with its reason above.
 
 ## Open issues
 
