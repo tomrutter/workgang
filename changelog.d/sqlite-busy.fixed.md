@@ -1,1 +1,1 @@
-A busy database shared by several Workgang processes is retried more patiently, with jitter, so writers that collided don't collide again; seen on Windows as an occasional "database is locked".
+A database briefly locked by several Workgang processes at once no longer fails a write after a few seconds on Windows: busy statements keep retrying for at least 20 seconds.

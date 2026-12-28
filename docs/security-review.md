@@ -7,7 +7,7 @@ To report a vulnerability, see [SECURITY.md](https://github.com/tomrutter/workga
 | | |
 |---|---|
 | Release | 0.3.0 (unreleased) |
-| Reviewed | 2026-12-27, against `main` after the fixes for T115–T117, T119–T121 and T128 |
+| Reviewed | 2026-12-27, against `main` after the fixes for T115–T121 and T128 |
 | Internal review | T37, [`.workgang/reviews/T37.md`](https://github.com/tomrutter/workgang/blob/main/.workgang/reviews/T37.md) |
 | Adversarial tests | T93, [`tests/security/`](https://github.com/tomrutter/workgang/tree/main/tests/security) |
 | Outside review | Not yet done |
@@ -78,8 +78,8 @@ From `sandbox.build()` and `sandbox.mounts_for()`. Checked by `security/test_con
 
 | Area | What Workgang does | Evidence |
 |---|---|---|
-| Mounts | The worktree, read-write at its own path. The shared git directory, read-write, with `config` and `hooks` read-only over it. `read_paths` read-only and `write_paths` read-write. Nothing else from the host; `HOME` is a private tmpfs at `/tmp` | `test_container.py::test_the_shared_git_dir_keeps_config_and_hooks_read_only`, `::test_files_outside_the_mounts_are_not_in_the_container`; `test_sandbox.py::test_real_container_cannot_read_outside_its_mounts_or_reach_the_network` |
-| Shared git directory | Read-write, so a session can move main, other branches and rollback tags (H2) | Known gap: `test_container.py::test_the_shared_git_dir_is_not_writable_beyond_the_task`, fixed by T118 ([PR 54](https://github.com/tomrutter/workgang/pull/54)) |
+| Mounts | The worktree, read-write at its own path. The shared git directory, read-only, and the session's own git directory, read-write. `read_paths` read-only and `write_paths` read-write. Nothing else from the host; `HOME` is a private tmpfs at `/tmp` | `::test_files_outside_the_mounts_are_not_in_the_container`; `test_sandbox.py::test_real_container_cannot_read_outside_its_mounts_or_reach_the_network` |
+| Shared git directory | Read-only, `config` and `hooks` included. A session commits to a git directory of its own, and Workgang carries only its task branch back (H2, T118) | `test_container.py::test_the_shared_git_dir_is_read_only_config_and_hooks_included`; T118's tests in `test_sandbox.py` |
 | Runtime socket | Mounting `docker.sock`, `podman.sock` or `containerd.sock` is refused. No socket inside the container | `test_container.py::test_dangerous_mounts_are_refused`, `::test_a_real_container_has_no_way_out`. Known gap: parent directories such as `/var/run`, renamed sockets and `/proc`, `/sys`, `/dev`, `/etc`, `~` are accepted as mounts (M4), `::test_directories_that_hold_a_socket_or_the_host_are_refused`, fixed by T125 |
 | Network | `--network none` when `security.network = false`. Otherwise the runtime's default bridge, never `host` | `test_container.py::test_the_container_is_launched_confined`, `::test_network_on_still_uses_the_default_bridge_never_the_host`; real check in `::test_a_real_container_has_no_way_out` |
 | Environment and credentials | The restricted set, passed with `--env NAME`. Values go through the client's environment, never the command line. The host's `HOME` is never passed | `test_env_and_secrets.py::test_the_container_gets_names_never_values_on_its_command_line` |
@@ -103,7 +103,7 @@ maps each area to its tests.
 | Secrets in logs, events, exports | Known token shapes and environment values are redacted, and exports are redacted again. Some shapes (`aws_secret_access_key=`, `sk_live_`, `glpat-`, `npm_`, `*_PASSWORD=`) and gate output stored as evidence are not redacted yet (M5, T126) |
 | Paths and symlinks | Hold on every case tried |
 | Shell and allowlist | The C2 routes are closed (T116). Open: variables and `>&` as write targets (M2, T123); reaching the API via `nc` or MCP tools (M3, T124); near-universal grant patterns and steered suggestions (M1, T122) |
-| Container | Holds, except for H2, M4 and L3 above |
+| Container | Holds, except for M4 and L3 above |
 | Host credentials | The agent socket and tokens are blanked, and `ssh`, push, fetch and `git credential` are refused. Reading key files under restricted is allowed by design. `gh` uses its own token file once a person grants it |
 | Remote UI | Holds. Covered: no key, a key in the URL, a foreign Origin, form and text bodies, DNS rebinding, a stolen browser cookie, a replayed launch link and the terminal WebSocket |
 
@@ -114,7 +114,7 @@ maps each area to its tests.
 | C1 `.git` file redirect runs code on the host | Fixed | T115 (PR 48) | `security/test_paths_and_symlinks.py::test_a_redirected_dot_git_file_is_refused` |
 | C2 default `build` allowlist runs arbitrary commands | Fixed | T116 (PR 50) | `security/test_shell_and_allowlist.py` (refused forms) |
 | H1 gate commands run session code unconfined | Fixed | T117 (PR 48) | `security/test_env_and_secrets.py::test_restricted_cli_agent_and_gate_get_only_the_minimal_environment`; `test_sandbox.py::test_real_container_runs_the_gate_commands` |
-| H2 sandbox can rewrite shared refs | Open | T118 ([PR 54](https://github.com/tomrutter/workgang/pull/54)) | Known gap in `security/test_container.py` |
+| H2 sandbox can rewrite shared refs | Fixed | T118 (PR 54) | `security/test_container.py::test_the_shared_git_dir_is_read_only_config_and_hooks_included` |
 | H3 CLI briefing written through a symlink | Fixed | T119 (PR 52) | `test_backend_contract.py::test_cli_briefing_refuses_a_symlink_and_leaves_the_target_untouched` |
 | H4 files that widen later sessions aren't flagged | Fixed | T120 (PR 53) | `test_engine.py::test_control_file_change_lands_only_after_a_person_approves_it`, `::test_control_file_approval_is_bound_to_the_exact_changes` |
 | H5 ways around the control key | Fixed | T121 (PR 51) | `security/test_remote_ui.py`, `test_webauth.py` |
@@ -130,7 +130,6 @@ Critical and high findings block the 0.3 release. Medium and low findings are no
 
 ## Open issues
 
-- **H2** has a fix in review (PR 54). It must merge before 0.3.
 - **Medium and low findings** (T122–T127) are open. They are listed above with their known-gap tests.
 - **Restricted doesn't confine programs.** The allowlist decides which commands run, not what they do:
   `npm run build` or `pytest` runs worktree code as you, and that code can read files and reach the network. Only
