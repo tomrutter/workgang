@@ -343,7 +343,8 @@ def build(rt: Runtime, settings: Settings, command: list[str], *, worktree: Path
     for n in names:
         argv += ["--env", n]
     argv += list(settings.extra_args)
-    argv += [settings.image, *command]
+    from ..profiles import check_image
+    argv += [check_image(settings.image), *command]   # T120: an image name is never read as an option
     proc_env = {k: v for k, v in host_env.items() if k in RUNTIME_ENV}
     proc_env.update({n: env[n] for n in names})
     return Launch(argv, proc_env, name, rt, shadow)
