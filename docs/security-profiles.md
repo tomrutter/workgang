@@ -27,10 +27,13 @@ can do that thing, even if Workgang would refuse a tool call that asks for it di
 
 ## Refused under every profile
 
-A session's shell commands and web fetches may not call Workgang's own API (the server's port) or run the
-`workgang` CLI. That way, a session can't approve its own permission requests. These checks read the command line
-and work for agents whose tool calls Workgang sees one by one (Claude). The merge gate's write-scope check on the
-real diff also applies under every profile.
+A session's tool calls may not name Workgang's own API (the server's port, in a shell command or in the arguments
+of a web, MCP or unknown tool), run a network client that reads its URLs from a file (`curl -K`), or run the
+`workgang` CLI. Under `restricted`, browser-automation MCP tools may not open a loopback address at all. These checks
+read the text of a call and work for agents whose tool calls Workgang sees one by one (Claude). They are not what
+stops a session from approving its own permission requests: the per-run control key is (see
+[Sessions can't act as you through the API](configuration.md#sessions-cant-act-as-you-through-the-api)). The merge
+gate's write-scope check on the real diff also applies under every profile.
 
 ## Gate commands and acceptance checks
 

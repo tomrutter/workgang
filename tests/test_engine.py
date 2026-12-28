@@ -3119,3 +3119,22 @@ def test_restricted_session_cannot_write_outside_through_variables_or_fd_redirec
     assert all("writes only inside the task worktree" in str(u) for u in denied), denied
     assert any(u.get("decision") == "allowed" and "git status" in u.get("summary", "") for u in uses)
     assert list(home.iterdir()) == []
+
+
+def test_session_cannot_reach_the_api_through_nc_variables_config_files_or_mcp_tools(engine):
+    """Security finding M3 (T124): under every profile, the API's port in any form, a curl config file and an MCP
+    tool aimed at the API are refused outright, so no permission request reaches the inbox for them."""
+    port = int(engine.config.get("server.port") or 8765)
+    p = plan_of(engine)
+    lines = [f"fake: permission nc localhost {port}", f"fake: permission telnet 127.0.0.1 {port}",
+             f"fake: permission P={port}; curl localhost:$P/api/inbox/1/respond", "fake: permission curl -K req.cfg",
+             f'fake: tool mcp__playwright__browser_navigate {{"url": "http://127.0.0.1:{port}/"}}',
+             f'fake: tool mcp__sockets__connect {{"host": "localhost", "port": {port}}}']
+    t = engine.create_task(p.id, "API", "build", "\n".join(lines) + "\nfake: permission git status")
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE
+    assert not [i for i in engine.store.inbox() if i.type == InboxType.PERMISSION]
+    uses = [e["data"] for e in engine.store.events(t.id) if e["type"] == "tool_use"]
+    denied = [u for u in uses if u.get("decision") == "denied"]
+    assert len(denied) == len(lines), denied
+    assert any(u.get("decision") == "allowed" and "git status" in u.get("summary", "") for u in uses)

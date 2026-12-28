@@ -1153,6 +1153,34 @@ def outside_writes(cmd: str, root: Path, env: Mapping[str, str] | None = None) -
     return found
 
 
+# network clients' options that take the address from somewhere a check can't read (T124, security finding M3)
+_HIDDEN_TARGET = {"curl": ({"-K", "--config"}, "K"), "wget": ({"-i", "--input-file", "-e", "--execute", "--config"}, "ie"),
+                  "aria2c": ({"-i", "--input-file", "--conf-path"}, "i")}
+_HIDDEN_ENV = {"CURL_HOME", "WGETRC", "XDG_CONFIG_HOME"}        # where curl's .curlrc and wget's wgetrc are read
+
+
+def hidden_target(cmd: str) -> str:
+    """The first sub-command (launched ones included) whose network client reads where to connect from a file or
+    from stdin (``curl -K req.cfg``, ``wget -i urls.txt``, ``CURL_HOME=. curl x``), or ""."""
+    for ws in _command_words(cmd):
+        name, args = command_name(ws)
+        if name not in _HIDDEN_TARGET:
+            continue
+        if any(w.partition("=")[0].upper() in _HIDDEN_ENV for w in ws[:_launch_offset(ws)]):
+            return " ".join(ws)
+        longs, shorts = _HIDDEN_TARGET[name]
+        for a in args:
+            if a == "--":
+                break
+            if a.partition("=")[0] in longs:
+                return " ".join(ws)
+            # -K file, -Kfile, or bundled as in -sK (the letter anywhere in a bundle of letters: fail closed)
+            if shorts and a.startswith("-") and not a.startswith("--") and len(a) > 1 and (
+                    a[1] in shorts or (a[1:].isalnum() and any(c in a[1:] for c in shorts))):
+                return " ".join(ws)
+    return ""
+
+
 def network_command(cmd: str) -> str:
     """The first sub-command that is a network client (``curl``, ``wget``, ``ssh``, ``Invoke-WebRequest``, a
     remote git command...), or ""."""
