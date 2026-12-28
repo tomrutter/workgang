@@ -1,8 +1,6 @@
 """DAG utilities: validation, readiness, critical path and progress."""
 from __future__ import annotations
 
-from functools import lru_cache
-
 from . import contracts
 from .models import Status, Task
 
@@ -68,17 +66,22 @@ def ancestors(tasks: list[Task]) -> dict[str, frozenset[str]]:
 
 
 def critical_path_lengths(tasks: list[Task]) -> dict[str, float]:
-    """Longest estimate-weighted chain of not-yet-finished work starting at each task (inclusive)."""
+    """Longest estimate-weighted chain of not-yet-finished work starting at each task (inclusive). A cycle (hand-written
+    specs that ``validate`` would refuse; sync only warns) is cut where it closes rather than recursing forever."""
     by_id = {t.id: t for t in tasks}
     deps = dependants(tasks)
+    memo: dict[str, float] = {}
 
-    @lru_cache(maxsize=None)
-    def length(tid: str) -> float:
+    def length(tid: str, path: frozenset[str]) -> float:
+        if tid in memo:
+            return memo[tid]
         t = by_id[tid]
         own = 0.0 if t.status in (Status.DONE, Status.REJECTED, Status.CANCELLED) else t.estimate
-        return own + max((length(c) for c in deps.get(tid, [])), default=0.0)
+        memo[tid] = own + max((length(c, path | {tid}) for c in deps.get(tid, []) if c in by_id and c not in path
+                               and c != tid), default=0.0)
+        return memo[tid]
 
-    return {t.id: length(t.id) for t in tasks}
+    return {t.id: length(t.id, frozenset()) for t in tasks}
 
 
 FINISHED = (Status.DONE, Status.REJECTED, Status.CANCELLED)
@@ -89,16 +92,21 @@ def downstream_counts(tasks: list[Task]) -> dict[str, int]:
     by_id = {t.id: t for t in tasks}
     deps = dependants(tasks)
 
-    @lru_cache(maxsize=None)
-    def below(tid: str) -> frozenset[str]:
+    memo: dict[str, frozenset[str]] = {}
+
+    def below(tid: str, path: frozenset[str]) -> frozenset[str]:   # ``path``: cut a cycle where it closes
+        if tid in memo:
+            return memo[tid]
         out: set[str] = set()
         for c in deps.get(tid, []):
             if c in by_id and by_id[c].status not in FINISHED:
                 out.add(c)
-            out |= below(c)
-        return frozenset(out)
+            if c not in path and c != tid:
+                out |= below(c, path | {tid})
+        memo[tid] = frozenset(out)
+        return memo[tid]
 
-    return {t.id: len(below(t.id)) for t in tasks}
+    return {t.id: len(below(t.id, frozenset()) - {t.id}) for t in tasks}
 
 
 def deps_satisfied(task: Task, by_id: dict[str, Task], published: dict[str, str] | set[str] | None = None) -> bool:

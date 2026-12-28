@@ -3381,6 +3381,9 @@ class Engine:
         t = self.store.task(task_id)
         if t is None:
             raise KeyError(task_id)
+        if action in ("retry", "restart") and t.status in (Status.REJECTED, Status.CANCELLED):
+            # a rejected or cancelled task runs again only when someone reopens it (review section 7)
+            raise ValueError(f"{task_id} is {t.status}; reopen it to run it again")
         if action == "retry":
             if t.id in self.running:
                 raise ValueError("task is running")
