@@ -85,7 +85,7 @@ From `sandbox.build()` and `sandbox.mounts_for()`. Checked by `security/test_con
 | Environment and credentials | The restricted set, passed with `--env NAME`. Values go through the client's environment, never the command line. The host's `HOME` is never passed | `test_env_and_secrets.py::test_the_container_gets_names_never_values_on_its_command_line` |
 | User and groups | Your uid and gid (`keep-id` under rootless Podman). No supplementary groups | `test_container.py::test_a_real_container_has_no_way_out` |
 | Capabilities and privileges | `--cap-drop ALL` and `--security-opt no-new-privileges`. No `--privileged`, `--device`, host namespaces or unconfined profiles. Inside: `CapEff` 0, `NoNewPrivs` 1, `mount` and `chown` fail | `test_container.py::test_the_container_is_launched_confined`, `::test_a_real_container_has_no_way_out` |
-| Limits | `--pids-limit 4096` and `--init`. No memory or CPU limit, and the root filesystem is writable (L3) | Known gap: `test_container.py::test_resource_limits_and_a_read_only_root`, fixed by T127 |
+| Limits | `--pids-limit 4096`, `--init`, `--memory 4g`, `--cpus 2` (capped at the runtime's CPUs) and `--read-only` with private tmpfs at `/tmp` and `/var/tmp`, configurable as `security.sandbox.memory`, `cpus` and `read_only` (L3, T127) | `test_container.py::test_resource_limits_and_a_read_only_root`, `::test_a_real_container_has_no_way_out`; `test_sandbox.py::test_limits_and_a_read_only_root_by_default`, `::test_cpus_are_capped_at_what_the_runtime_has` |
 | Clean-up | `--rm`, plus `rm --force` by name when a session is cancelled or killed | `test_container.py::test_the_container_is_removed_afterwards`, `::test_a_killed_session_leaves_no_container`; `e2e/test_demo_restricted.py::test_sandboxed_unattended_run` |
 | Installing dependencies | Nothing is installed when a session runs. The image must already contain the agent, `git` and your gate's tools. If a gate has to download packages, turn the network on for it or build them into the image | By design; [Security profiles](security-profiles.md) |
 | Gate commands | Run in their own container, set up the same way | `test_sandbox.py::test_real_container_runs_the_gate_commands` |
@@ -124,17 +124,27 @@ maps each area to its tests.
 | M3 API refusal is narrow | Fixed (a text check; the control key is the protection) | T124 | `security/test_shell_and_allowlist.py::test_api_refused_in_every_spelling_with_the_network_on`, `::test_a_browser_mcp_tool_aimed_at_the_api_is_refused` |
 | M4 mount validation | Fixed | T125 | `security/test_container.py::test_directories_that_hold_a_socket_or_the_host_are_refused` |
 | M5 secrets in `state.db`, UI and evidence | Fixed | T126 | `security/test_env_and_secrets.py::test_more_secret_shapes_are_redacted`, `::test_gate_output_is_redacted_before_it_is_stored` |
-| L1–L4, I1–I5 | Open | T127 | L3 known gap in `security/test_container.py` |
+| L1 key-less API reads, `docs_file` serves any file | Fixed (`docs_file`); key-less reads accepted: they show what `state.db` holds, which non-sandboxed sessions can read anyway, and a token closes them ([Configuration](configuration.md#sessions-cant-act-as-you-through-the-api)) | T127 | `test_server.py::test_docs_file_serves_only_markdown_the_docs_browser_lists` |
+| L2 variable names reach restricted Claude sessions; `HOME` kept | Accepted: the Agent SDK can only override variables, not remove them, so names arrive with empty values; `HOME` and reads anywhere are by design (T33 Q2). Documented in [Security profiles](security-profiles.md#restricted) | T127 | `security/test_env_and_secrets.py::test_restricted_claude_session_gets_the_secrets_blanked` |
+| L3 no container memory, CPU or read-only-root limits | Fixed (configurable defaults). The host gateway with the network on is accepted and documented: blocking it needs root and differs per runtime | T127 | `security/test_container.py::test_resource_limits_and_a_read_only_root`; `test_sandbox.py::test_limits_and_a_read_only_root_by_default` |
+| L4 the command splitter ignores quotes | Accepted: it fails closed (a needless permission request, never a command let through); a quote-aware splitter would add a way to fail open | T127 | `security/test_shell_and_allowlist.py::test_quoted_separators_fail_closed` |
+| I1 stale security docs | Fixed: `SECURITY.md` (built-ins under trusted-local), `configuration.md` (what closes program access), `write-scopes.md` (profiles no longer "planned"). The other lines were already put right by T115, T118 and T119 | T127 | Docs |
+| I2 sub-agents' tool calls | Workgang's side tested; Claude Code's behaviour relied on, with the SDK pinned exactly | T127 | `test_claude_runner.py::test_a_subagents_tool_calls_meet_the_same_gate`, `::test_the_agent_sdk_is_pinned_exactly` |
+| I3 planners choose kinds with weaker profiles | Mitigated: proposals are drafts a person approves, and a weaker kind override is a start-up warning | T127 | `test_profiles.py::test_a_kind_with_a_weaker_profile_is_flagged_at_start_up` |
+| I4 checks key on the tool name `Bash` | Fixed: any tool that takes a `command` gets the same refusals | T127 | `security/test_shell_and_allowlist.py::test_other_shell_tools_get_the_same_refusals_as_bash` |
+| I5 a project MCP server named `workgang` | Fixed: a Claude session refuses to start | T127 | `test_claude_runner.py::test_a_project_mcp_server_named_workgang_stops_the_session` |
 
 Critical and high findings block the 0.3 release. Medium and low findings are normal tasks.
 
 ## Open issues
 
-- **Low and info findings** (T127) are open. L3 has a known-gap test in `security/test_container.py`.
+- **Low and info findings** (T127) are fixed or accepted, each with its reason above. Accepted: key-less API
+  reads without a token (L1), variable names in restricted Claude sessions (L2), the host gateway with the
+  sandbox network on (L3) and the quote-unaware splitter (L4).
 - **Restricted doesn't confine programs.** The allowlist decides which commands run, not what they do:
   `npm run build` or `pytest` runs worktree code as you, and that code can read files and reach the network. Only
   `sandboxed` closes this, and it doesn't support the Claude backend yet.
-- **Not yet tested:** Claude Code's checks on subagents' tool calls (I2), and a project MCP server named
-  `workgang` (I5).
+- **Sub-agents (I2)** are covered by a test of Workgang's gate and the exact SDK pin, not by a run against Claude
+  Code itself.
 - **macOS sandbox** checks on a real Mac (T79, T81).
 - **No outside review** has been done yet.

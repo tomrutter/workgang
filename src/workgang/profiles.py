@@ -41,6 +41,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Mapping
 
 from . import permissions
+from .sandbox import DEFAULT_CPUS, DEFAULT_MEMORY, DEFAULT_READ_ONLY, limits_of
 
 PROFILES = ("trusted-local", "restricted", "sandboxed")
 AVAILABLE = ("trusted-local", "restricted")
@@ -75,6 +76,9 @@ class SecurityProfile:
     sandbox_runtime: str = "auto"
     sandbox_read: tuple[str, ...] = ()
     sandbox_write: tuple[str, ...] = ()
+    sandbox_memory: str = DEFAULT_MEMORY         # sandboxed: [security.sandbox] memory, cpus, read_only (L3, T127)
+    sandbox_cpus: float = DEFAULT_CPUS
+    sandbox_read_only: bool = DEFAULT_READ_ONLY
 
     @property
     def restricted(self) -> bool:
@@ -96,7 +100,16 @@ class SecurityProfile:
                    sandbox_image=str(raw.get("sandbox_image") or ""),
                    sandbox_runtime=str(raw.get("sandbox_runtime") or "auto"),
                    sandbox_read=tuple(str(x) for x in raw.get("sandbox_read") or ()),
-                   sandbox_write=tuple(str(x) for x in raw.get("sandbox_write") or ()))
+                   sandbox_write=tuple(str(x) for x in raw.get("sandbox_write") or ()),
+                   **_limits({"memory": raw.get("sandbox_memory", cls.sandbox_memory),
+                              "cpus": raw.get("sandbox_cpus", cls.sandbox_cpus),
+                              "read_only": raw.get("sandbox_read_only", cls.sandbox_read_only)}))
+
+
+def _limits(box: Mapping[str, Any]) -> dict[str, Any]:
+    """The sandbox limits of a ``[security.sandbox]``-shaped table as ``SecurityProfile`` fields."""
+    memory, cpus, read_only = limits_of(box)
+    return {"sandbox_memory": memory, "sandbox_cpus": cpus, "sandbox_read_only": read_only}
 
 
 def _check_name(where: str, name: Any) -> str:
@@ -139,6 +152,14 @@ def validate(data: Mapping[str, Any], user: Mapping[str, Any]) -> list[str]:
         warnings.append("security.profile isn't set, so sessions run as trusted-local: with your whole environment "
                         "and Claude Code's own read-only tools unchecked. Set security.profile = \"restricted\" (or "
                         "\"trusted-local\" to keep this and silence the warning) in .workgang/config.toml.")
+    # I3 (T127): a planning session picks the kind of every task it proposes, so a kind with a weaker profile is a
+    # route a planner could send work down. Proposals are drafts until a person approves them; say what to look for.
+    project = str(sec.get("profile", DEFAULT))
+    weaker = sorted(k for k, v in (sec.get("kinds") or {}).items() if PROFILES.index(v) < PROFILES.index(project))
+    if weaker:
+        warnings.append(f"security.kinds gives {', '.join(weaker)} task(s) a weaker profile than security.profile "
+                        f"({project}). Planning sessions choose the kind of each task they propose, so check the kind "
+                        "of every draft before you approve a plan, or set those kinds per task in [security.tasks].")
     return warnings
 
 
@@ -194,7 +215,8 @@ def for_task(config: Any, task: Any = None) -> SecurityProfile:
                            sandbox_image=str(box.get("image") or ""),
                            sandbox_runtime=str(box.get("runtime") or "auto"),
                            sandbox_read=tuple(str(x) for x in box.get("read_paths") or ()),
-                           sandbox_write=tuple(str(x) for x in box.get("write_paths") or ()))
+                           sandbox_write=tuple(str(x) for x in box.get("write_paths") or ()),
+                           **_limits(box))
 
 
 def of(spec: Any) -> SecurityProfile:
@@ -320,8 +342,20 @@ def names_loopback(text: str, profile: SecurityProfile) -> bool:
     return bool(text) and bool(re.search(rf"(?<![\w.-]){_hosts(profile)}\.?\]?(?![\w-])", text, re.I))
 
 
+def shell_tool(tool: str, args: Mapping[str, Any] | None) -> bool:
+    """A tool that runs a command line: ``Bash``, and any other tool that takes a ``command`` string (Claude Code's
+    ``PowerShell`` tool, an MCP server's shell tool). Security finding I4 (T127): the command checks below key on
+    what a call does, not on the tool being called ``Bash``. Workgang's own MCP tools are not shells."""
+    if tool == "Bash":
+        return True
+    return (not tool.startswith("mcp__workgang__") and isinstance((args or {}).get("command"), str)
+            and tool not in permissions.FILE_TOOLS)
+
+
 def refusal(profile: SecurityProfile, tool: str, args: Mapping[str, Any], cwd: Any) -> str:
     """Why the profile refuses this call outright (no permission request, no grant can lift it), or ""."""
+    if tool != "Bash" and shell_tool(tool, args):   # I4 (T127): another shell gets the same command checks as Bash
+        return refusal(profile, "Bash", args, cwd)
     args = dict(args or {})
     cmd = str(args.get("command", "")) if tool == "Bash" else ""
     text = api_text(tool, args)

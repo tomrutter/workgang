@@ -715,10 +715,14 @@ def create_app(engine: Engine, token: str = "", start_engine: bool = True, host:
         return _json(await asyncio.to_thread(walk))
 
     async def docs_file(r: Request) -> Response:
+        """One file of the docs browser: only what ``docs_tree`` lists, Markdown in the repository outside
+        ``SKIP_DIRS`` (security finding L1, T127: never ``.env``, ``.git/config`` or a key file, which a paired phone
+        or a key-less local reader could otherwise fetch). Symlinks count by what they point at."""
         rel = r.query_params.get("path", "")
         root = engine.repo.resolve()
         p = (root / rel).resolve()
-        if not p.is_relative_to(root) or not p.is_file():
+        if (not p.is_relative_to(root) or not p.is_file() or p.suffix.lower() != ".md"
+                or any(part in SKIP_DIRS for part in p.relative_to(root).parts)):
             return _err(FileNotFoundError(rel), 404)
         return PlainTextResponse(p.read_text(encoding="utf-8", errors="replace"))
 

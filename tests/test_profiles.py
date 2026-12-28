@@ -795,3 +795,13 @@ def test_browser_tools_are_known_by_their_server():
     assert not profiles._browser_tool("mcp__knowledge__search")
     assert not profiles._browser_tool("mcp__github__create_issue")
     assert not profiles._browser_tool("WebFetch")
+
+
+def test_a_kind_with_a_weaker_profile_is_flagged_at_start_up(tmp_path):
+    """I3 (T127): planners choose the kinds of the tasks they propose, so a kind that runs weaker than the project's
+    profile is pointed out; a stricter one isn't."""
+    cfg = cfg_at(tmp_path, RESTRICTED + '[security.kinds]\nreview = "trusted-local"\n')
+    assert any("security.kinds gives review" in w and "draft" in w for w in cfg.warnings)
+    assert profiles.for_task(cfg, Task(id="T9", plan_id="P1", title="r", kind=Kind.REVIEW)).name == "trusted-local"
+    assert not cfg_at(tmp_path, '[security]\nprofile = "trusted-local"\n[security.kinds]\nbuild = "restricted"\n'
+                      ).warnings

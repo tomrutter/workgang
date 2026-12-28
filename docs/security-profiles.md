@@ -80,6 +80,24 @@ Sessions run as you, with your whole environment. Workgang checks the tools Clau
 allowlist. Claude Code's own read-only tools run without a check. A config without `security.profile` runs like
 this and prints a warning at start-up.
 
+## Under every profile, for Claude sessions
+
+- **Sub-agents.** A sub-agent's own tool calls go through the same `PreToolUse` check as the session's, against the
+  same allowlist, grants and profile, so a sub-agent can't do what its parent couldn't. Under `trusted-local` the
+  `Task`/`Agent` call that starts a sub-agent isn't checked itself; the calls it makes are. This relies on Claude
+  Code sending sub-agents' calls to the session's hooks, which it does, and the Agent SDK (with the Claude Code it
+  bundles) is pinned to an exact version, so an upgrade that changed it would be a reviewed change (security
+  finding I2).
+- **An MCP server named `workgang`.** Workgang's own tools (`mcp__workgang__*`) pass its checks without an
+  allowlist entry. A worktree whose `.mcp.json` defines a server whose name would give its tools that prefix
+  (`workgang`, `WorkGang`, `work-gang`...) can't start a Claude session: the session fails with a message that
+  names the server (security finding I5). `.mcp.json` is also a control file, so such a change never lands on
+  main without your approval.
+- **Kinds chosen by planners.** A planning session picks the kind of each task it proposes. If `security.kinds`
+  gives a kind a weaker profile than `security.profile`, Workgang warns at start-up: a planner could route work to
+  that kind. Proposals are drafts until you approve them, so check their kinds then, or name tasks one by one in
+  `[security.tasks]` instead (security finding I3).
+
 ## restricted
 
 `workgang init` writes this profile for new projects. What it enforces, for the Claude backend:
@@ -90,12 +108,21 @@ this and prints a warning at start-up.
   places outside it, as far as the command line shows.
 - Only the minimal environment reaches the session: `PATH`, `HOME`, `TEMP`/`TMP`/`TMPDIR`, `LANG` (and the
   Windows system variables), Claude Code's credentials for `claude.auth`, and the names in `security.env`.
+  The *names* of your other variables still reach a Claude session, with empty values: the Agent SDK starts Claude
+  Code with Workgang's environment plus overrides and has no way to remove a variable, so Workgang sets each one
+  to `""` (security finding L2, accepted). A session can see which variables you have, never their values. Agent
+  CLIs and gate commands get only the minimal set, without the other names.
+- Shell tools other than `Bash` (Claude Code's `PowerShell` tool, an MCP server's shell tool: any tool that takes a
+  `command`) get the same refusals as `Bash`: Workgang's API and CLI, network commands and visible outside writes
+  (security finding I4). They also need an allowlist entry or a person's answer, like any other tool.
 - With `security.network = false`: `WebFetch`, `WebSearch`, MCP servers other than Workgang's, `curl`/`wget` and
   friends, and remote git commands are refused.
 
 What restricted does **not** enforce: it checks what a tool call *says*, not what the program does. A test suite,
 a build script or `python -c` started by an allowed command can read your files, write anywhere you can and reach
-the network. Agent CLIs are confined only by their own `restricted_command` flags. Gate commands and acceptance checks get the restricted environment but
+the network. `HOME` is kept and reads are allowed anywhere (T33), so `~/.aws`, `~/.config/gh`, `~/.ssh` and your
+browser profile are readable: keep credentials you don't want sessions to read out of your home folder, or use
+`sandboxed`. Agent CLIs are confined only by their own `restricted_command` flags. Gate commands and acceptance checks get the restricted environment but
 also run on your machine (see [Gate commands and acceptance checks](#gate-commands-and-acceptance-checks)).
 
 ## sandboxed
@@ -132,6 +159,13 @@ program it starts**:
 - **User and privileges.** The container runs as your user id (Docker: `--user uid:gid`; rootless Podman:
   `--userns keep-id`; rootless Docker: the container's root, which is mapped to you), with every Linux capability
   dropped, `no-new-privileges`, and at most 4096 processes.
+- **Limits** (security finding L3). By default the container gets at most 4 GB of memory (`--memory 4g`) and 2 CPUs
+  (`--cpus 2`, or fewer if the runtime has fewer), and its root filesystem is read-only (`--read-only`): it can
+  write only to its mounts and to two private tmpfs folders, `/tmp` (also `HOME`) and `/var/tmp`, which vanish
+  with the container and count against the memory limit. A runaway test or a fork bomb is stopped by the runtime
+  instead of taking your machine down, and nothing can change the image's programs during the run. Change them
+  with `memory`, `cpus` and `read_only` in `[security.sandbox]` (see [Setting it up](#setting-it-up)); gate commands
+  get the same limits.
 - **Clean-up.** Containers run with `--rm` and a `workgang.task=<id>` label. When a run is cancelled (timeout,
   take-over, cancel), Workgang removes the container as well as stopping the client.
 - **Gate commands and acceptance checks.** They run in a container of their own, with the same mounts (except the
@@ -145,7 +179,10 @@ program it starts**:
 - **The network, by default.** `security.network` is on by default (T33). With it on, the container uses the
   runtime's default bridge network and can reach the internet and anything your machine can route to. On Docker
   Desktop (macOS) that includes services on your Mac through `host.docker.internal`, so Workgang's API may be
-  reachable. Set `security.network = false` to cut the container off.
+  reachable for reading (changes need the control key, which the container never gets), and on Linux it includes
+  services listening on your LAN address, `workgang serve --lan` among them. Set `security.network = false` to cut
+  the container off. Workgang doesn't add a firewall rule against the host gateway when the network is on, because
+  that needs root and differs per runtime and platform (security finding L3, accepted).
 - **Staged changes.** What the agent staged but didn't commit is unstaged when the session ends (the files stay
   as they are, and the merge gate commits them).
 - **A ref moved in the instant Workgang moves one itself.** The ref record takes a ref move Workgang makes as its
@@ -157,7 +194,8 @@ program it starts**:
   (`[registry[:port]/]name[:tag][@digest]`, the name in lower case) and ends the runtime's options with `--` before
   it, but it doesn't check what the image contains. Its own files, and anything it has baked in, are visible to
   the agent.
-- **Resource use.** There are no CPU, memory or disk limits other than the process limit.
+- **Disk use.** Writes to the worktree and to `write_paths` aren't limited in size (the tmpfs folders are, by the
+  memory limit).
 - **The container runtime.** A container shares the host kernel (on Linux) or the Docker Desktop / Podman machine
   VM (on macOS). Its isolation is as strong as your runtime's: a kernel or runtime flaw can break it. Rootless
   Podman or rootless Docker limit the damage of such a flaw to your own user.
@@ -227,6 +265,9 @@ the commits that were found.
     runtime = "auto"             # auto (Docker, then Podman), docker or podman
     read_paths = []              # extra host paths, mounted read-only
     write_paths = []             # extra host paths, mounted read-write
+    memory = "4g"                # memory limit (Docker's units: 512m, 4g...); "" for none
+    cpus = 2                     # CPU limit, capped at what the runtime has; 0 for none
+    read_only = true             # read-only root filesystem, with private /tmp and /var/tmp
 
     [agents.codex]
     type = "cli"
@@ -236,6 +277,11 @@ the commits that were found.
     ```
 
     An agent that needs the network to reach its model provider needs `security.network = true`.
+
+    With the read-only root, an image whose tools write outside `/tmp`, `/var/tmp` and `HOME` while they run (into
+    `/root` or `/usr/local`, say) fails with "Read-only file system": set `read_only = false`, or point the tool at
+    `/tmp` in the image. A runtime that can't apply limits (rootless Podman or Docker on cgroups v1) ignores them
+    with a warning, or refuses to start the container; set `memory = ""` and `cpus = 0` there.
 
 4. Run `workgang doctor`. It checks the platform, that the runtime is reachable, that the image is set and pulled
    (a container without a network can't pull it), that the mounts exist, and which configured agents can't run in

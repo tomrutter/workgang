@@ -270,6 +270,72 @@ def test_host_only_names_never_enter_the_container():
         ["DB_URL", "LANG"]
 
 
+# ---- resource limits and the read-only root (security finding L3, T127) ---------------------------------------
+def test_limits_and_a_read_only_root_by_default(tmp_path):
+    a = sandbox.build(DOCKER, settings(), ["x"], worktree=tmp_path, ids=(1, 1)).argv
+    assert flag_values(a, "--memory") == ["4g"] and flag_values(a, "--cpus") == ["2"]
+    assert flag_values(a, "--pids-limit") == ["4096"] and "--read-only" in a
+    assert sorted(flag_values(a, "--tmpfs")) == ["/tmp:rw,exec,mode=1777", "/var/tmp:rw,exec,mode=1777"]
+    assert a.index("--read-only") < a.index(IMAGE)        # options, never arguments of the command
+
+
+def test_limits_can_be_changed_or_turned_off(tmp_path):
+    a = sandbox.build(DOCKER, settings(memory="512m", cpus=1.5, read_only=False), ["x"], worktree=tmp_path,
+                      ids=(1, 1)).argv
+    assert flag_values(a, "--memory") == ["512m"] and flag_values(a, "--cpus") == ["1.5"]
+    assert "--read-only" not in a and flag_values(a, "--tmpfs") == ["/tmp:rw,exec,mode=1777"]
+    a = sandbox.build(DOCKER, settings(memory="", cpus=0), ["x"], worktree=tmp_path, ids=(1, 1)).argv
+    assert "--memory" not in a and "--cpus" not in a
+    assert flag_values(a, "--pids-limit") == ["4096"]      # the process limit always applies
+
+
+def test_cpus_are_capped_at_what_the_runtime_has(tmp_path):
+    """Docker refuses --cpus above the CPUs its daemon (or Docker Desktop's VM) has, so a default of 2 must not stop
+    sandboxed runs on a one-CPU machine."""
+    one = sandbox.Runtime("docker", "/usr/bin/docker", cpus=1)
+    assert flag_values(sandbox.build(one, settings(cpus=4), ["x"], worktree=tmp_path, ids=(1, 1)).argv,
+                       "--cpus") == ["1"]
+    many = sandbox.Runtime("docker", "/usr/bin/docker", cpus=16)
+    assert flag_values(sandbox.build(many, settings(cpus=4), ["x"], worktree=tmp_path, ids=(1, 1)).argv,
+                       "--cpus") == ["4"]
+
+
+def test_runtime_cpu_count_comes_from_info():
+    docker = FakeRun({"docker info": (0, json.dumps({"ServerVersion": "29", "NCPU": 8}), "")})
+    rt, _ = sandbox.detect(which=lambda n: f"/usr/bin/{n}" if n == "docker" else None, run=docker, use_cache=False)
+    assert rt.cpus == 8
+    podman = FakeRun({"podman info": (0, json.dumps({"host": {"cpus": 6, "security": {"rootless": True}}}), "")})
+    rt, _ = sandbox.detect("podman", which=lambda n: f"/usr/bin/{n}", run=podman, use_cache=False)
+    assert rt.cpus == 6 and rt.rootless
+
+
+def test_limits_come_from_the_config_through_the_profile(tmp_path):
+    root = tmp_path / "proj"
+    (root / ".workgang").mkdir(parents=True)
+    (root / ".workgang" / "config.toml").write_text(
+        '[security]\nprofile = "restricted"\n[security.sandbox]\nmemory = "1g"\ncpus = 1\nread_only = false\n',
+        encoding="utf-8")
+    cfg = Config.load(root)
+    s = sandbox.settings_of(profiles.SecurityProfile.from_dict(profiles.for_task(cfg).as_dict()))
+    assert (s.memory, s.cpus, s.read_only) == ("1g", 1.0, False)
+    assert sandbox.settings_from_config(cfg).memory == "1g"
+    d = sandbox.settings_of(profiles.SecurityProfile())
+    assert (d.memory, d.cpus, d.read_only) == (sandbox.DEFAULT_MEMORY, sandbox.DEFAULT_CPUS, True)
+
+
+@pytest.mark.parametrize("table, why", [({"memory": "lots"}, "memory"), ({"memory": 4}, "memory"),
+                                        ({"cpus": -1}, "cpus"), ({"cpus": "2"}, "cpus"), ({"cpus": True}, "cpus"),
+                                        ({"read_only": "yes"}, "read_only")])
+def test_bad_limit_settings(table, why):
+    with pytest.raises(ValueError, match=why):
+        sandbox.validate(table)
+
+
+def test_good_limit_settings():
+    sandbox.validate({"memory": "512m", "cpus": 0.5, "read_only": False})
+    sandbox.validate({"memory": "", "cpus": 0})
+
+
 # ---- runtime detection ----------------------------------------------------------------------------------------
 class FakeRun:
     def __init__(self, replies):

@@ -74,6 +74,12 @@ profile = "restricted"          # or "trusted-local"
 env = ["DATABASE_URL"]          # extra environment variable names restricted sessions get
 network = true                  # false: turn the network tools off (restricted only)
 
+[security.sandbox]              # the sandboxed profile only: see Security profiles
+image = "my-agent:1"
+memory = "4g"                   # container memory limit; "" for none
+cpus = 2                        # container CPU limit, capped at what the runtime has; 0 for none
+read_only = true                # read-only root filesystem, with private /tmp and /var/tmp
+
 [security.kinds]                # optional: per task kind
 review = "trusted-local"
 
@@ -181,7 +187,9 @@ These are the routes around the key that Workgang closes (security finding H5), 
 | `workgang serve --token ...`, visible in the process list | Refused with a message: use `WORKGANG_TOKEN` or the token file |
 | `server.token` in the committed `config.toml`, so every worktree and clone has it | `workgang serve` refuses to start and says where to put it instead |
 
-A program that an allowed command starts runs as your user, so with enough effort it could still change `state.db` directly or read the memory of the browser or the server. Only the `sandboxed` profile will close that.
+A program that an allowed command starts runs as your user, so with enough effort it could still change `state.db` directly or read the memory of the browser or the server. Only an OS sandbox closes that: the `sandboxed` profile does for agent CLIs and their gate commands, but Claude sessions can't run sandboxed yet.
+
+**Reading needs no key** unless a server token is set (security finding L1, accepted). Any program on your machine can read the API: tasks, transcripts, the inbox and grants. That is what `state.db` holds, and sessions under `trusted-local` and `restricted` may read that file anyway. A sandboxed session can reach the API only when its network is on and the runtime routes to your machine's loopback (Docker Desktop's `host.docker.internal`). To make every read need the token, the control key or a signed-in browser, set `WORKGANG_TOKEN` or the token file; to keep sandboxed sessions away from it, set `security.network = false`. The docs browser (`/api/docs/file`) serves only the Markdown files it lists, never `.env`, git's files or other files in the repository, and a `.md` link counts by the file it points at.
 
 ## Retention and automatic backups
 

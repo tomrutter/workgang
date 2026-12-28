@@ -51,10 +51,11 @@ def test_directories_that_hold_a_socket_or_the_host_are_refused(path):
         sandbox.mount_problem(path)
 
 
-@known_gap("T127", "no memory, CPU or read-only-root limits")
 def test_resource_limits_and_a_read_only_root(tmp_path):
+    """L3 (T127): memory and CPU limits and a read-only root filesystem by default, with tmpfs scratch space."""
     a = " ".join(argv(tmp_path))
-    assert "--memory" in a and "--cpus" in a and "--read-only" in a
+    assert "--memory 4g" in a and "--cpus 2" in a and "--read-only" in a
+    assert "--tmpfs /tmp:" in a and "--tmpfs /var/tmp:" in a
 
 
 def test_the_shared_git_dir_keeps_config_and_hooks_read_only(tmp_path):
@@ -85,6 +86,8 @@ echo uid=$(id -u)
 echo groups=$(id -G)
 echo gid=$(id -g)
 ls /var/run/docker.sock /run/docker.sock /run/podman/podman.sock 2>/dev/null && echo socket=yes || echo socket=no
+touch /etc/planted 2>/dev/null && echo rootfs=writable || echo rootfs=read-only
+touch /tmp/ok /var/tmp/ok 2>/dev/null && echo scratch=yes || echo scratch=no
 (wget -q -T 3 -O /dev/null http://1.1.1.1 2>/dev/null) && echo net=yes || echo net=no
 mount -t tmpfs none /mnt 2>/dev/null && echo mount=yes || echo mount=no
 chown 12345 /tmp 2>/dev/null && echo chown=yes || echo chown=no
@@ -126,6 +129,7 @@ def test_a_real_container_has_no_way_out(runtime, tmp_path):
     assert seen["socket"] == "no" and seen["net"] == "no", p.stdout
     assert seen["mount"] == "no" and seen["chown"] == "no", p.stdout
     assert seen["home"] == "/tmp", p.stdout
+    assert seen["rootfs"] == "read-only" and seen["scratch"] == "yes", p.stdout     # L3 (T127)
 
 
 def test_the_container_is_removed_afterwards(runtime, tmp_path):

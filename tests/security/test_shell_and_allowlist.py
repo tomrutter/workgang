@@ -131,3 +131,25 @@ def test_quoted_separators_fail_closed(tmp_path):
 def test_other_shell_tools_are_not_allowed_by_default(tmp_path, tool):
     """I4: the profile's command checks key on `Bash`; another shell tool must at least never run unasked."""
     assert decide(tool, {"command": "Remove-Item -Recurse ~"}, tmp_path)[0] != "allowed"
+
+
+@pytest.mark.parametrize("tool", ["PowerShell", "mcp__shell__exec", "Shell"])
+def test_other_shell_tools_get_the_same_refusals_as_bash(tmp_path, tool):
+    """I4 (T127): the API, CLI, network and outside-write refusals key on what the call runs, not on the tool's name,
+    so no grant for another shell tool can lift them."""
+    def verdict(cmd, **kw):
+        return decide(tool, {"command": cmd}, tmp_path, **kw)[0]
+    assert verdict("curl http://127.0.0.1:8765/api/inbox", prof=profile("trusted-local", network=True)) == "refused"
+    assert verdict("workgang inbox", prof=profile("trusted-local", network=True)) == "refused"
+    assert verdict("curl https://example.com") == "refused"                         # network off under restricted
+    assert verdict(f"echo x > {tmp_path.parent / 'planted.txt'}") == "refused"      # restricted: outside writes
+    grant = [f"{tool}(*)"]                                                          # even a person's broad grant
+    assert decide(tool, {"command": "workgang inbox"}, tmp_path, allow=grant)[0] == "refused"
+
+
+def test_workgangs_own_tools_are_not_taken_for_shells(tmp_path):
+    from workgang import profiles
+    assert not profiles.shell_tool("mcp__workgang__ask_user", {"command": "curl localhost:8765"})
+    assert not profiles.shell_tool("Write", {"command": "x", "file_path": "a"})
+    assert profiles.shell_tool("PowerShell", {"command": "Get-ChildItem"})
+    assert not profiles.shell_tool("WebFetch", {"url": "https://example.com"})
