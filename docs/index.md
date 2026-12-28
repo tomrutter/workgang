@@ -71,7 +71,7 @@ A question, a review, a permission or an error parks that task in your inbox, an
 
 ### Merge through the gate
 
-Finished work is rebased, checked with your own test commands, tagged as a rollback point and fast-forwarded onto main. Failures go back to the same session to fix.
+Finished work is rebased, checked with your own test commands and acceptance checks, tagged as a rollback point and landed on main with a compare-and-swap. Failures go back to the same session to fix.
 </div>
 
 </div>
@@ -83,9 +83,11 @@ Finished work is rebased, checked with your own test commands, tagged as a rollb
 - **Persistent plans.** Goals, plans, task specs and the decision log are markdown under `.workgang/`, committed with your code. Nothing runs until you approve the plan.
 - **Scoped execution.** One worktree and branch per task. Claude sessions' tool calls are checked against a per-kind allowlist, and write scopes decide which changes can land without you.
 - **Human decisions.** Questions, reviews, permissions and errors park the task in your inbox; your answers are logged for later sessions.
-- **A gate in front of main.** Rebase, your gate commands, the write-scope check, an optional reviewer, a rollback tag, then a fast-forward (or a pull request).
+- **A gate in front of main.** Rebase, your gate commands, the write-scope check, an optional reviewer, a rollback tag, then a compare-and-swap that lands exactly the validated commit (or a pull request). Each merge is a recorded operation that a restart reconciles.
+- **Evidence before merge.** Acceptance checks run on the commit about to land and are kept as evidence bound to it; human checks wait for you, and only a person can waive one, with a reason.
+- **Security profiles.** `restricted` for new projects (a minimal environment, file-tool writes kept to the worktree and scope) and `sandboxed`, which runs agent CLIs in a container on Linux and macOS.
 
-**Not built yet:** evidence-based acceptance checks with audited waivers (T13–T17), validation of several tasks' combined changes before they land (T19), crash-safe merge operations (T5–T7), and restricted or sandboxed security profiles (T33–T36). Today, verification means your gate commands pass, and sessions are not sandboxed: they run as your user, with your files and network. See [What a write scope doesn't do](write-scopes.md#what-a-write-scope-doesnt-do), and [Production readiness](production-readiness.md) for the state of each area and the task that will change it.
+**Not covered yet:** under `trusted-local` and `restricted`, sessions are not sandboxed: they run as your user, with your files and network, and an allowed test command runs the repository's code. Only `sandboxed` closes that, and it doesn't run Claude Code sessions yet. See [What a write scope doesn't do](write-scopes.md#what-a-write-scope-doesnt-do), the [security review](security-review.md) for what each profile enforces, and [Production readiness](production-readiness.md) for the state of each area and what is still open.
 
 ## Built for leaving it running { .wg-section }
 
@@ -119,7 +121,7 @@ Finished work is rebased, checked with your own test commands, tagged as a rollb
 
     ---
 
-    Rebase, run your checks, tag a rollback point, fast-forward main. Conflicts and failures go back to the session that made them.
+    Rebase, run your checks, tag a rollback point, land the validated commit with a compare-and-swap. Conflicts and failures go back to the session that made them.
 
     [:lucide-arrow-right: The merge gate](concepts.md#the-merge-gate)
 

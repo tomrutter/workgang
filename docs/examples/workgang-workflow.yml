@@ -57,7 +57,7 @@ jobs:
         with:
           fetch-depth: 0
           # token: ${{ steps.app.outputs.token }}
-      - uses: tomrutter/workgang@v0.2.0
+      - uses: tomrutter/workgang@v0.3.0
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         with:

@@ -36,7 +36,7 @@ from .store import DB_VERSION, migrate_db, too_new_db_message
 
 KINDS = ("goal", "plan", "task", "config")
 # The Workgang release that wrote each old schema, for messages.
-SCHEMA_RELEASES = {0: "Workgang 0.1.0", 1: "Workgang 0.2.0"}
+SCHEMA_RELEASES = {0: "Workgang 0.1.0", 1: "Workgang 0.2.0", 2: "Workgang 0.3.0"}
 
 FileMigration = Callable[[str, str], str]   # (kind, text) -> text
 DbMigration = Callable[[sqlite3.Connection], None]
