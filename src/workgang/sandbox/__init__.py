@@ -8,13 +8,17 @@ Docker or rootless Podman on Linux and macOS. Native Windows reports "sandboxed 
   worktree, a git directory of its own (``sandbox.gitdir``) mounted over the worktree's entry in it: the session
   commits there, and Workgang takes its branch from it afterwards, so it can't move ``main``, other tasks' branches
   or rollback tags, or change objects, ``config`` or hooks in the repository;
-* the paths in ``security.sandbox.read_paths`` (read-only) and ``security.sandbox.write_paths`` (read-write);
+* the paths in ``security.sandbox.read_paths`` (read-only) and ``security.sandbox.write_paths`` (read-write), never
+  a runtime's socket or a folder that holds one, your home folder or one of its parents (symlinks resolved, case
+  ignored: :func:`mount_problem`, finding M4);
 * a private ``/tmp`` (tmpfs), also used as ``HOME``;
 * no network (``--network none``) when ``security.network = false``; the runtime's default network otherwise;
 * only the environment variables the restricted profile passes (minus the host-specific ones such as ``PATH`` and
   ``HOME``), the agent's auth variable and ``security.env``, passed by name so no value appears on a command line;
 * your user id (Docker: ``--user uid:gid``; rootless Podman: ``--userns keep-id``; rootless Docker: the container's
-  root, which is you), no capabilities, ``no-new-privileges``.
+  root, which is you), no capabilities, ``no-new-privileges``;
+* limits (security finding L3, T127): at most ``security.sandbox.memory`` of memory and ``cpus`` CPUs, 4096
+  processes, and a read-only root filesystem (``read_only``) with private tmpfs mounts at ``/tmp`` and ``/var/tmp``.
 
 Nothing here runs a subprocess at import time, so the module imports on every OS. ``detect`` and ``status`` cache
 their answer for a few minutes: the task page asks on every request.
@@ -23,7 +27,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -54,6 +60,17 @@ RUNTIME_ENV = ("PATH", "HOME", "USER", "LOGNAME", "XDG_RUNTIME_DIR", "XDG_CONFIG
 # Paths a mount may never expose: the runtime's own control socket would let the session start an unconfined
 # container.
 FORBIDDEN_SUFFIXES = ("docker.sock", "podman.sock", "containerd.sock")
+# Resource limits and the read-only root (security finding L3, T127): defaults for ``[security.sandbox]`` memory,
+# cpus and read_only. ``memory = ""`` or ``cpus = 0`` turns that limit off; ``cpus`` is capped at what the runtime
+# reports, because Docker refuses a value above the CPUs its daemon has.
+DEFAULT_MEMORY = "4g"
+DEFAULT_CPUS = 2.0
+DEFAULT_READ_ONLY = True
+PIDS_LIMIT = 4096
+# Writable scratch space when the root filesystem is read-only: /tmp is also HOME (agent caches, config, npm and pip
+# caches); /var/tmp is where some tools keep larger temporary files. Both are private and vanish with the container.
+SCRATCH_TMPFS = ("/var/tmp",)
+MEMORY_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?[bkmgBKMG]?")
 
 
 @dataclass(frozen=True)
@@ -62,6 +79,7 @@ class Runtime:
     path: str               # the executable
     rootless: bool = False  # rootless Docker or Podman: the container's root is the host user
     version: str = ""
+    cpus: int = 0           # CPUs the runtime's daemon (or VM) has; 0 when unknown
     vm: str = ""            # the Linux VM the containers run in on macOS ("Docker Desktop", "colima"...), or ""
 
     def describe(self) -> str:
@@ -95,14 +113,30 @@ class Settings:
     read_paths: tuple[str, ...] = ()
     write_paths: tuple[str, ...] = ()
     network: bool = True
+    memory: str = DEFAULT_MEMORY              # --memory; "" for no limit
+    cpus: float = DEFAULT_CPUS                # --cpus; 0 for no limit
+    read_only: bool = DEFAULT_READ_ONLY       # --read-only root filesystem, with tmpfs scratch space
     extra_args: tuple[str, ...] = field(default_factory=tuple)   # not configurable: tests and future use
 
     @classmethod
     def from_mapping(cls, sandbox: Mapping[str, Any] | None, network: bool = True) -> "Settings":
         s = dict(sandbox or {})
+        memory, cpus, read_only = limits_of(s)
         return cls(image=str(s.get("image") or ""), runtime=str(s.get("runtime") or "auto"),
                    read_paths=tuple(str(p) for p in s.get("read_paths") or ()),
-                   write_paths=tuple(str(p) for p in s.get("write_paths") or ()), network=bool(network))
+                   write_paths=tuple(str(p) for p in s.get("write_paths") or ()), network=bool(network),
+                   memory=memory, cpus=cpus, read_only=read_only)
+
+
+def limits_of(sandbox: Mapping[str, Any] | None) -> tuple[str, float, bool]:
+    """(memory, cpus, read_only) from a ``[security.sandbox]`` table, with the defaults for what it leaves out."""
+    s = dict(sandbox or {})
+    memory = s.get("memory", DEFAULT_MEMORY)
+    cpus = s.get("cpus", DEFAULT_CPUS)
+    read_only = s.get("read_only", DEFAULT_READ_ONLY)
+    return (str(memory if memory is not None else "").strip(),
+            float(cpus) if isinstance(cpus, (int, float)) and not isinstance(cpus, bool) else DEFAULT_CPUS,
+            bool(read_only))
 
 
 def validate(sandbox: Any) -> None:
@@ -111,7 +145,7 @@ def validate(sandbox: Any) -> None:
         return
     if not isinstance(sandbox, Mapping):
         raise ValueError("security.sandbox must be a table, e.g. [security.sandbox] image = \"my-agent:latest\"")
-    known = {"image", "runtime", "read_paths", "write_paths"}
+    known = {"image", "runtime", "read_paths", "write_paths", "memory", "cpus", "read_only"}
     if unknown := sorted(set(sandbox) - known):
         raise ValueError(f"security.sandbox.{unknown[0]} is not a setting; use {', '.join(sorted(known))}")
     if "image" in sandbox and not isinstance(sandbox["image"], str):
@@ -125,20 +159,129 @@ def validate(sandbox: Any) -> None:
             raise ValueError(f"security.sandbox.{key} must be a list of absolute paths")
         for p in paths:
             mount_problem(p)
+    memory = sandbox.get("memory", DEFAULT_MEMORY)
+    if not isinstance(memory, str) or (memory.strip() and not MEMORY_RE.fullmatch(memory.strip())):
+        raise ValueError(f"security.sandbox.memory = {memory!r}: use an amount such as \"4g\" or \"512m\", or \"\" "
+                         "for no limit")
+    cpus = sandbox.get("cpus", DEFAULT_CPUS)
+    if isinstance(cpus, bool) or not isinstance(cpus, (int, float)) or cpus < 0:
+        raise ValueError(f"security.sandbox.cpus = {cpus!r}: use a number of CPUs such as 2 or 1.5, or 0 for no limit")
+    if not isinstance(sandbox.get("read_only", DEFAULT_READ_ONLY), bool):
+        raise ValueError("security.sandbox.read_only must be true or false")
 
 
-def mount_problem(path: str) -> None:
-    """Raise ValueError for a path that can't be mounted safely."""
+# A container image reference by the grammar Docker and Podman share (distribution/reference): an optional registry
+# (host, optional port), lower-case path components, an optional tag and an optional digest (T125, finding M4).
+_DOMAIN = r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*(?::[0-9]+)?/)"
+_COMPONENT = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+REFERENCE_RE = re.compile(rf"(?P<name>{_DOMAIN}?{_COMPONENT}(?:/{_COMPONENT})*)"
+                          r"(?::(?P<tag>[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}))?"
+                          r"(?:@(?P<digest>[A-Za-z][A-Za-z0-9]*(?:[-_+.][A-Za-z][A-Za-z0-9]*)*:[0-9a-fA-F]{32,}))?")
+
+
+def image_problem(image: str) -> str:
+    """Why ``image`` isn't a container image reference ("" when it is): checked by ``profiles.check_image`` after its
+    own checks, so a value the runtime would read differently (an option, two words, a bad digest) never reaches
+    it."""
+    m = REFERENCE_RE.fullmatch(image)
+    if m is None:
+        return ("is not an image reference such as \"ghcr.io/acme/dev:1.2\": [registry[:port]/]name[:tag][@digest], "
+                "the name in lower case")
+    if len(m.group("name")) > 255:
+        return "has a name longer than 255 characters"
+    return ""
+
+
+def _norm(path: str) -> str:
+    """A path as the mount checks compare it: forward slashes, no trailing slash, case-folded. Case-folded
+    everywhere, not only on macOS's case-insensitive APFS (``Docker.SOCK`` is ``docker.sock`` there): refusing
+    a path that differs only in case on Linux too costs nothing (finding M4)."""
+    p = path.replace("\\", "/").rstrip("/") or "/"
+    return p.casefold()
+
+
+def _forms(path: str) -> set[str]:
+    """The path as written and with every symlink resolved (a symlink to a socket, or ``/var`` that is
+    ``/private/var`` on macOS)."""
+    out = {_norm(path)}
+    try:
+        out.add(_norm(os.path.realpath(path)))
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def _within(path: str, folder: str) -> bool:
+    return path == folder or folder == "/" or path.startswith(folder + "/")
+
+
+def runtime_paths(environ: Mapping[str, str] | None = None) -> list[str]:
+    """Where container runtimes keep their control sockets (finding M4): the system run directories, your runtime
+    directory, Docker Desktop's, Colima's, Rancher Desktop's, OrbStack's and Lima's folders under your home,
+    Podman's storage and machine folders, and the socket ``DOCKER_HOST``/``CONTAINER_HOST`` name. A mount may not
+    be one of these, lie inside one or contain one."""
+    env = os.environ if environ is None else environ
+    home = os.path.expanduser("~")
+    uid = getattr(os, "getuid", lambda: None)()
+    out = ["/var/run", "/run", "/private/var/run"]
+    if uid is not None:
+        out += [f"/run/user/{uid}", f"/tmp/podman-run-{uid}", f"/tmp/storage-run-{uid}"]
+    if env.get("XDG_RUNTIME_DIR"):
+        out.append(env["XDG_RUNTIME_DIR"])
+    if home and home not in ("~", "/"):
+        out += [os.path.join(home, *sub.split("/")) for sub in (
+            ".docker", ".colima", ".rd", ".orbstack", ".lima", ".local/share/containers", ".config/containers",
+            "Library/Containers/com.docker.docker", "Library/Group Containers/group.com.docker")]
+    for var in ("DOCKER_HOST", "CONTAINER_HOST"):
+        value = env.get(var) or ""
+        if value.startswith("unix://"):
+            out.append(value[len("unix://"):])
+    return out
+
+
+# T125: folders a sandbox never mounts, nor anything inside them (compared lower-case, as _forms gives them)
+SYSTEM_DIRS = ("/etc", "/proc", "/sys", "/dev", "/boot", "/private/etc")
+HOMES_DIRS = ("/home", "/users")
+
+
+def mount_problem(path: str, environ: Mapping[str, str] | None = None) -> None:
+    """Raise ValueError for a path that can't be mounted safely (findings M4 and H2): not absolute; the whole
+    filesystem; your home folder or a folder that holds it; a container runtime's socket, a folder that holds one
+    or a folder inside a runtime's own; a Unix socket of any name. Symlinks are resolved and case is ignored."""
     expanded = os.path.expanduser(path)
     if not (expanded.startswith("/") or Path(expanded).is_absolute()):
         raise ValueError(f"sandbox mounts need absolute paths: {path!r}")
     if any(c in expanded for c in ",\n\r\0"):
         raise ValueError(f"sandbox mount paths can't contain commas or line breaks: {path!r}")
-    norm = expanded.rstrip("/") or "/"
-    if norm == "/":
+    forms = _forms(expanded)
+    if "/" in forms:
         raise ValueError("the sandbox can't mount the whole filesystem (/)")
-    if norm.endswith(FORBIDDEN_SUFFIXES):
-        raise ValueError(f"mounting a container runtime socket ({path}) would let the session leave the sandbox")
+    socket_err = f"mounting a container runtime socket ({path}) would let the session leave the sandbox"
+    if any(f.endswith(FORBIDDEN_SUFFIXES) for f in forms):
+        raise ValueError(socket_err)
+    try:
+        mode = os.stat(expanded).st_mode          # follows symlinks
+    except (OSError, ValueError):
+        mode = 0
+    if stat.S_ISSOCK(mode):                       # a socket by any name: a read-only mount still connects
+        raise ValueError(f"the sandbox can't mount a Unix socket ({path}): a read-only mount still connects")
+    for sysdir in SYSTEM_DIRS:                    # the host's own configuration, kernel and devices
+        if any(_within(f, sysdir) for f in forms):
+            raise ValueError(f"the sandbox can't mount the host's system folder {sysdir} ({path})")
+    if any(f in HOMES_DIRS for f in forms):       # every user's home folder at once
+        raise ValueError(f"the sandbox can't mount the folder that holds every home folder ({path})")
+    home = os.path.expanduser("~")
+    if home and home != "~":
+        hforms = _forms(home)
+        if any(_within(h, f) for f in forms for h in hforms):
+            raise ValueError(f"the sandbox can't mount your home folder or a folder that holds it ({path}): it holds "
+                             "your credentials and, with Docker Desktop, the runtime's socket; mount the folders "
+                             "you need inside it instead")
+    for root in runtime_paths(environ):
+        rforms = _forms(root)
+        if any(_within(f, r) or _within(r, f) for f in forms for r in rforms):
+            raise ValueError(f"{socket_err}: {path} is, holds or lies inside {root}, where a container runtime "
+                             "keeps its socket")
 
 
 # ---- runtime detection --------------------------------------------------------------------------------------
@@ -176,11 +319,19 @@ def _probe(name: str, exe: str, run: Callable[..., Any]) -> tuple[Runtime | None
         if info.get("ServerErrors"):
             return None, f"the Docker daemon isn't reachable: {info['ServerErrors'][0]}"
         sec = " ".join(str(x) for x in info.get("SecurityOptions") or [])
-        return Runtime(name, exe, "rootless" in sec, str(info.get("ServerVersion") or ""), vm_of(name, info)), ""
+        return Runtime(name, exe, "rootless" in sec, str(info.get("ServerVersion") or ""),
+                       vm=vm_of(name, info), cpus=_count(info.get("NCPU"))), ""
     host = info.get("host") or {}
     rootless = bool(((host.get("security") or {}).get("rootless")))
     version = str((info.get("version") or {}).get("Version") or "")
-    return Runtime(name, exe, rootless, version, vm_of(name, info)), ""
+    return Runtime(name, exe, rootless, version, vm=vm_of(name, info), cpus=_count(host.get("cpus"))), ""
+
+
+def _count(value: Any) -> int:
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
 
 
 # The VMs that run Linux containers on a Mac, how `docker info` / `podman info` shows each, and how to share a
@@ -402,6 +553,25 @@ def mounts_for(settings: Settings, worktree: Path, common_dir: Path | None, own:
     return out
 
 
+def limit_args(rt: Runtime, settings: Settings) -> list[str]:
+    """Resource limits and the read-only root (security finding L3, T127). A session that runs away (a fork bomb, a
+    test that eats memory) is stopped by the runtime instead of taking your machine down with it, and it can't
+    write anywhere but its mounts and the scratch tmpfs (``/tmp``, also ``HOME``, and ``/var/tmp``)."""
+    out = ["--pids-limit", str(PIDS_LIMIT)]
+    if settings.memory:
+        out += ["--memory", settings.memory]
+    cpus = settings.cpus
+    if cpus and rt.cpus:
+        cpus = min(cpus, float(rt.cpus))     # Docker refuses --cpus above what its daemon has
+    if cpus and cpus > 0:
+        out += ["--cpus", f"{cpus:g}"]
+    if settings.read_only:
+        out.append("--read-only")
+        for path in SCRATCH_TMPFS:
+            out += ["--tmpfs", f"{path}:rw,exec,mode=1777"]
+    return out
+
+
 def container_env_names(names: Iterable[str]) -> list[str]:
     """The names passed into the container: the allowed names minus the host-specific ones."""
     return sorted({n for n in names if n and n.upper() not in HOST_ONLY_ENV and "=" not in n})
@@ -445,7 +615,8 @@ def build(rt: Runtime, settings: Settings, command: list[str], *, worktree: Path
     if interactive:
         argv.append("--interactive")
     argv += ["--network", "none"] if not settings.network else []
-    argv += ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "4096"]
+    argv += ["--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
+    argv += limit_args(rt, settings)
     argv += user_args(rt, ids)
     argv += ["--tmpfs", f"{HOME_IN_CONTAINER}:rw,exec,mode=1777"]
     own = shadow.mounts() if shadow is not None else ()
@@ -458,7 +629,9 @@ def build(rt: Runtime, settings: Settings, command: list[str], *, worktree: Path
         argv += ["--env", n]
     argv += list(settings.extra_args)
     from ..profiles import check_image
-    argv += [check_image(settings.image), *command]   # T120: an image name is never read as an option
+    # T120/T125: the image is checked again here, and ``--`` ends the runtime's options, so nothing after it (the
+    # image, the command) is read as one
+    argv += ["--", check_image(settings.image), *command]
     proc_env = {k: v for k, v in host_env.items() if k in RUNTIME_ENV}
     proc_env.update({n: env[n] for n in names})
     return Launch(argv, proc_env, name, rt, shadow)
@@ -479,7 +652,10 @@ def settings_of(profile: Any) -> Settings:
                     runtime=str(getattr(profile, "sandbox_runtime", "") or "auto"),
                     read_paths=tuple(getattr(profile, "sandbox_read", ()) or ()),
                     write_paths=tuple(getattr(profile, "sandbox_write", ()) or ()),
-                    network=bool(getattr(profile, "network", True)))
+                    network=bool(getattr(profile, "network", True)),
+                    memory=str(getattr(profile, "sandbox_memory", DEFAULT_MEMORY)),
+                    cpus=float(getattr(profile, "sandbox_cpus", DEFAULT_CPUS)),
+                    read_only=bool(getattr(profile, "sandbox_read_only", DEFAULT_READ_ONLY)))
 
 
 def settings_from_config(config: Any) -> Settings:

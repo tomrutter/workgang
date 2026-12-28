@@ -1056,7 +1056,8 @@ class Service:
         if path is None or not path.is_relative_to(root) or not path.is_file():
             # no log file (a person's verdict, or a log that could not be written): the inline tail is all there is
             return row["output"] or ""
-        return path.read_text(encoding="utf-8", errors="replace")
+        # redacted again on the way out (T126): logs written before redaction at write time hold secrets
+        return evidence.redact_text(engine.store, path.read_text(encoding="utf-8", errors="replace"))
 
     async def integration_file(self, op_id: str, name: str) -> str:
         """A file kept with an integration candidate: a check's log or ``candidate.json``."""
@@ -1065,7 +1066,7 @@ class Service:
         path = (folder / name).resolve() if folder else None
         if path is None or path.parent != folder or not path.is_file():
             raise ServiceError("not_found", f"no file {name} for candidate {op_id}", {"kind": "file", "id": name})
-        return path.read_text(encoding="utf-8", errors="replace")
+        return evidence.redact_text(self.engine.store, path.read_text(encoding="utf-8", errors="replace"))
 
     async def events_recent(self, limit: int = 100) -> dict[str, Any]:
         return {"items": self.engine.store.recent_events(max(1, min(int(limit), EVENTS_LIMIT_MAX)))}

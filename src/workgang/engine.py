@@ -3328,13 +3328,14 @@ class Engine:
                                  pattern=str(payload.get("describe") or action), scope="task", scope_ref=t.id,
                                  expires_at=expires_at)
             return plan
-        scope = str(response.get("scope") or "project")
+        # "always" without a scope covers this task only (T122, security finding M1): one click shouldn't turn a
+        # suggestion the session could steer into a grant for every task of the kind. Wider scopes are asked for.
+        scope = str(response.get("scope") or "task")
         if scope not in permissions.GRANT_SCOPES:
             raise ValueError(f"scope must be one of {', '.join(permissions.GRANT_SCOPES)}")
         pattern = permissions.validate_pattern(str(response.get("pattern") or payload.get("suggest")
                                                    or payload.get("describe") or ""))
-        # "always allow" used to mean: for every task of this kind. A project grant keeps that unless the answer
-        # says otherwise ("kind": "" for every kind).
+        # A project grant covers every task of this kind unless the answer says otherwise ("kind": "" for every kind).
         kind = str(response["kind"]) if "kind" in response else (str(t.kind) if scope == "project" else "")
         plan["grant"] = dict(once=False, pattern=pattern, scope=scope,
                              scope_ref={"task": t.id, "plan": t.plan_id}.get(scope, ""), kind=kind,

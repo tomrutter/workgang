@@ -110,6 +110,153 @@ def test_unsafe_mounts_are_refused(path, why):
         sandbox.mount_problem(path)
 
 
+# ---- mount and image checks that can't be got round (T125, finding M4) ----------------------------------------
+@pytest.fixture
+def fake_home(tmp_path, monkeypatch):
+    home = tmp_path / "Users" / "alice"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    for var in ("XDG_RUNTIME_DIR", "DOCKER_HOST", "CONTAINER_HOST"):
+        monkeypatch.delenv(var, raising=False)
+    return home
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX socket paths")
+@pytest.mark.parametrize("path", ["/var/run", "/run", "/run/", "/var", "/private/var/run", "/run/containerd",
+                                  "/var/run/podman", "/run/user"])
+def test_parents_of_runtime_sockets_are_refused(path, fake_home):
+    with pytest.raises(ValueError, match="socket"):
+        sandbox.mount_problem(path)
+
+
+def test_runtime_folders_under_home_and_their_parents_are_refused(fake_home):
+    for sub in (".docker", ".docker/run", ".colima/default", ".local/share/containers", ".local/share",
+                ".orbstack", ".rd"):
+        with pytest.raises(ValueError, match="socket"):
+            sandbox.mount_problem(str(fake_home / sub))
+    # your home itself, and a folder that holds it
+    for path in (fake_home, fake_home.parent, "~"):
+        with pytest.raises(ValueError, match="home folder|socket"):
+            sandbox.mount_problem(str(path))
+    # a folder inside your home that holds no runtime is fine
+    (fake_home / "data").mkdir()
+    sandbox.mount_problem(str(fake_home / "data"))
+    sandbox.mount_problem("~/projects/cache")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX socket paths")
+def test_runtime_dir_and_docker_host_sockets_are_refused(fake_home, monkeypatch, tmp_path):
+    rundir = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(rundir))
+    monkeypatch.setenv("DOCKER_HOST", f"unix://{tmp_path / 'custom' / 'engine.socket'}")
+    for path in (rundir, rundir / "podman", tmp_path / "custom", tmp_path / "custom" / "engine.socket"):
+        with pytest.raises(ValueError, match="socket"):
+            sandbox.mount_problem(str(path))
+    sandbox.mount_problem(str(tmp_path / "elsewhere"))
+    if hasattr(os, "getuid"):
+        with pytest.raises(ValueError, match="socket"):
+            sandbox.mount_problem(f"/run/user/{os.getuid()}")
+
+
+@pytest.mark.parametrize("path", ["/var/run/Docker.SOCK", "/srv/x/PODMAN.sock", "/opt/containerd.Sock"])
+def test_socket_names_are_matched_whatever_their_case(path, fake_home):
+    with pytest.raises(ValueError, match="socket"):
+        sandbox.mount_problem(path)
+
+
+def test_case_differences_do_not_get_round_the_folder_checks(fake_home):
+    """APFS (macOS) is case-insensitive: /VAR/RUN is /var/run and ~/.Docker is ~/.docker there."""
+    upper_home = str(fake_home).upper()
+    for path in (upper_home, upper_home + "/.DOCKER/run", str(fake_home) + "/.Docker", str(fake_home.parent).upper()):
+        with pytest.raises(ValueError, match="socket|home folder"):
+            sandbox.mount_problem(path)
+    if sys.platform != "win32":
+        with pytest.raises(ValueError, match="socket"):
+            sandbox.mount_problem("/VAR/RUN")
+
+
+def _symlink(link, target, **kw):
+    try:
+        os.symlink(target, link, **kw)
+    except (OSError, NotImplementedError):
+        pytest.skip("this platform or account can't make symlinks")
+
+
+def test_symlinks_are_resolved_before_the_checks(fake_home, tmp_path):
+    to_sock = tmp_path / "innocent"
+    _symlink(to_sock, tmp_path / "real" / "docker.sock")          # a symlink to a socket path
+    to_home = tmp_path / "data"
+    _symlink(to_home, fake_home, target_is_directory=True)        # a symlink to your home
+    to_docker = tmp_path / "cache"
+    (fake_home / ".docker" / "run").mkdir(parents=True)
+    _symlink(to_docker, fake_home / ".docker", target_is_directory=True)   # to Docker Desktop's folder
+    for link in (to_sock, to_home, to_docker):
+        with pytest.raises(ValueError, match="socket|home folder"):
+            sandbox.mount_problem(str(link))
+    with pytest.raises(ValueError, match="socket|home folder"):    # through a symlinked parent folder too
+        sandbox.mount_problem(str(to_docker / "run"))
+    if sys.platform != "win32":
+        to_run = tmp_path / "rt"
+        _symlink(to_run, "/var/run", target_is_directory=True)
+        with pytest.raises(ValueError, match="socket"):
+            sandbox.mount_problem(str(to_run))
+
+
+@pytest.mark.skipif(not hasattr(__import__("socket"), "AF_UNIX") or sys.platform == "win32",
+                    reason="Unix sockets")
+def test_a_unix_socket_of_any_name_is_refused(fake_home):
+    import shutil
+    import socket
+    import tempfile
+    folder = tempfile.mkdtemp(prefix="wg", dir="/tmp")    # short: socket paths are limited to about 100 bytes
+    path = os.path.join(folder, "plain")
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(path)
+        with pytest.raises(ValueError, match="Unix socket"):
+            sandbox.mount_problem(path)
+        link = os.path.join(folder, "link")
+        _symlink(link, path)
+        with pytest.raises(ValueError, match="Unix socket"):
+            sandbox.mount_problem(link)
+    finally:
+        srv.close()
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def test_build_refuses_a_runtime_folder_among_the_mounts(fake_home, tmp_path):
+    with pytest.raises(ValueError, match="socket"):
+        sandbox.build(DOCKER, settings(read_paths=(str(fake_home / ".docker"),)), ["x"], worktree=tmp_path / "wt",
+                      ids=(1, 1))
+    with pytest.raises(ValueError, match="home folder"):
+        sandbox.build(DOCKER, settings(write_paths=(str(fake_home),)), ["x"], worktree=tmp_path / "wt", ids=(1, 1))
+    with pytest.raises(ValueError, match="home folder|socket"):     # and at config load
+        sandbox.validate({"read_paths": ["~"]})
+
+
+@pytest.mark.parametrize("image", ["busybox", "busybox:latest", "example.org/agent:1", "localhost:5000/team/app:1.0",
+                                   "ghcr.io/acme/dev:1.2@sha256:" + "ab" * 32, "registry.example.com/a/b/c",
+                                   "my_app__x/y-z.q:v1.2-rc_3", "img@sha512:" + "0f" * 64])
+def test_image_references_that_runtimes_accept(image):
+    assert sandbox.image_problem(image) == ""
+    assert profiles.check_image(image) == image
+
+
+@pytest.mark.parametrize("image", ["Ubuntu", "acme/MyApp:1", "img:tag:tag", "img@sha256:abc", "a//b", "img:",
+                                   "img/", ".hidden/x", "img:-tag", "host:port/x", "x@", "a" * 256])
+def test_image_references_outside_the_grammar_are_refused(image):
+    assert sandbox.image_problem(image)
+    with pytest.raises(ValueError, match="security.sandbox.image"):
+        profiles.check_image(image)
+
+
+def test_options_end_before_the_image(tmp_path):
+    argv = sandbox.build(DOCKER, settings(), ["agent", "-p"], worktree=tmp_path / "wt", ids=(1, 1)).argv
+    i = argv.index(IMAGE)
+    assert argv[i - 1] == "--" and argv[i + 1:] == ["agent", "-p"] and argv.count("--") == 1
+
+
 @pytest.mark.parametrize("table, why", [
     ("x", "table"), ({"imgae": "x"}, "imgae"), ({"runtime": "lxc"}, "runtime"),
     ({"read_paths": "/x"}, "read_paths"), ({"write_paths": ["rel"]}, "absolute"), ({"image": 3}, "image")])
@@ -121,6 +268,72 @@ def test_bad_sandbox_settings(table, why):
 def test_host_only_names_never_enter_the_container():
     assert sandbox.container_env_names(["PATH", "Path", "HOME", "USERPROFILE", "SYSTEMROOT", "LANG", "DB_URL"]) == \
         ["DB_URL", "LANG"]
+
+
+# ---- resource limits and the read-only root (security finding L3, T127) ---------------------------------------
+def test_limits_and_a_read_only_root_by_default(tmp_path):
+    a = sandbox.build(DOCKER, settings(), ["x"], worktree=tmp_path, ids=(1, 1)).argv
+    assert flag_values(a, "--memory") == ["4g"] and flag_values(a, "--cpus") == ["2"]
+    assert flag_values(a, "--pids-limit") == ["4096"] and "--read-only" in a
+    assert sorted(flag_values(a, "--tmpfs")) == ["/tmp:rw,exec,mode=1777", "/var/tmp:rw,exec,mode=1777"]
+    assert a.index("--read-only") < a.index(IMAGE)        # options, never arguments of the command
+
+
+def test_limits_can_be_changed_or_turned_off(tmp_path):
+    a = sandbox.build(DOCKER, settings(memory="512m", cpus=1.5, read_only=False), ["x"], worktree=tmp_path,
+                      ids=(1, 1)).argv
+    assert flag_values(a, "--memory") == ["512m"] and flag_values(a, "--cpus") == ["1.5"]
+    assert "--read-only" not in a and flag_values(a, "--tmpfs") == ["/tmp:rw,exec,mode=1777"]
+    a = sandbox.build(DOCKER, settings(memory="", cpus=0), ["x"], worktree=tmp_path, ids=(1, 1)).argv
+    assert "--memory" not in a and "--cpus" not in a
+    assert flag_values(a, "--pids-limit") == ["4096"]      # the process limit always applies
+
+
+def test_cpus_are_capped_at_what_the_runtime_has(tmp_path):
+    """Docker refuses --cpus above the CPUs its daemon (or Docker Desktop's VM) has, so a default of 2 must not stop
+    sandboxed runs on a one-CPU machine."""
+    one = sandbox.Runtime("docker", "/usr/bin/docker", cpus=1)
+    assert flag_values(sandbox.build(one, settings(cpus=4), ["x"], worktree=tmp_path, ids=(1, 1)).argv,
+                       "--cpus") == ["1"]
+    many = sandbox.Runtime("docker", "/usr/bin/docker", cpus=16)
+    assert flag_values(sandbox.build(many, settings(cpus=4), ["x"], worktree=tmp_path, ids=(1, 1)).argv,
+                       "--cpus") == ["4"]
+
+
+def test_runtime_cpu_count_comes_from_info():
+    docker = FakeRun({"docker info": (0, json.dumps({"ServerVersion": "29", "NCPU": 8}), "")})
+    rt, _ = sandbox.detect(which=lambda n: f"/usr/bin/{n}" if n == "docker" else None, run=docker, use_cache=False)
+    assert rt.cpus == 8
+    podman = FakeRun({"podman info": (0, json.dumps({"host": {"cpus": 6, "security": {"rootless": True}}}), "")})
+    rt, _ = sandbox.detect("podman", which=lambda n: f"/usr/bin/{n}", run=podman, use_cache=False)
+    assert rt.cpus == 6 and rt.rootless
+
+
+def test_limits_come_from_the_config_through_the_profile(tmp_path):
+    root = tmp_path / "proj"
+    (root / ".workgang").mkdir(parents=True)
+    (root / ".workgang" / "config.toml").write_text(
+        '[security]\nprofile = "restricted"\n[security.sandbox]\nmemory = "1g"\ncpus = 1\nread_only = false\n',
+        encoding="utf-8")
+    cfg = Config.load(root)
+    s = sandbox.settings_of(profiles.SecurityProfile.from_dict(profiles.for_task(cfg).as_dict()))
+    assert (s.memory, s.cpus, s.read_only) == ("1g", 1.0, False)
+    assert sandbox.settings_from_config(cfg).memory == "1g"
+    d = sandbox.settings_of(profiles.SecurityProfile())
+    assert (d.memory, d.cpus, d.read_only) == (sandbox.DEFAULT_MEMORY, sandbox.DEFAULT_CPUS, True)
+
+
+@pytest.mark.parametrize("table, why", [({"memory": "lots"}, "memory"), ({"memory": 4}, "memory"),
+                                        ({"cpus": -1}, "cpus"), ({"cpus": "2"}, "cpus"), ({"cpus": True}, "cpus"),
+                                        ({"read_only": "yes"}, "read_only")])
+def test_bad_limit_settings(table, why):
+    with pytest.raises(ValueError, match=why):
+        sandbox.validate(table)
+
+
+def test_good_limit_settings():
+    sandbox.validate({"memory": "512m", "cpus": 0.5, "read_only": False})
+    sandbox.validate({"memory": "", "cpus": 0})
 
 
 # ---- runtime detection ----------------------------------------------------------------------------------------

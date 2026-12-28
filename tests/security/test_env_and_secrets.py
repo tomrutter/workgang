@@ -100,7 +100,6 @@ def test_a_secret_value_from_the_environment_is_redacted_wherever_it_appears():
     "GITLAB_TOKEN=glpat-abcdefghijklmnopqrst",
     "npm_abcdefghijklmnopqrstuvwxyz0123456789",
 ])
-@known_gap("T126", "these secret shapes aren't recognised")
 def test_more_secret_shapes_are_redacted(secret):
     value = secret.split("=", 1)[-1].strip() if "=" in secret else secret
     assert value not in Redactor({}).text(secret)
@@ -111,7 +110,6 @@ def test_exports_redact_secrets_again():
     assert "ghp_" + "z" * 36 not in json.dumps(redact_export(doc, redactor=Redactor({})))
 
 
-@known_gap("T126", "gate and acceptance output is stored in evidence without redaction")
 def test_gate_output_is_redacted_before_it_is_stored(engine):
     token = "ghp_" + "q" * 36
     p = engine.create_plan(engine.create_goal("G", "", auto_plan=False).id, "P", "", with_planner=False)

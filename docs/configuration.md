@@ -75,6 +75,12 @@ profile = "restricted"          # or "trusted-local"
 env = ["DATABASE_URL"]          # extra environment variable names restricted sessions get
 network = true                  # false: turn the network tools off (restricted only)
 
+[security.sandbox]              # the sandboxed profile only: see Security profiles
+image = "my-agent:1"
+memory = "4g"                   # container memory limit; "" for none
+cpus = 2                        # container CPU limit, capped at what the runtime has; 0 for none
+read_only = true                # read-only root filesystem, with private /tmp and /var/tmp
+
 [security.kinds]                # optional: per task kind
 review = "trusted-local"
 
@@ -82,18 +88,27 @@ review = "trusted-local"
 T12 = "trusted-local"
 ```
 
+The values of the variables in `security.env` (and in an agent profile's `pass_env`) are redacted from events, evidence output and logs whatever their names, as are the values in an agent profile's `env` table. Name only what sessions need.
+
 `workgang init` writes `profile = "restricted"`. A config without `security.profile` runs as `trusted-local` and prints a warning at start-up. An unknown name, here or under `kinds` or `tasks`, stops Workgang at start-up. `sandboxed` runs each session in a container on Linux and macOS when `[security.sandbox] image` is set and Docker or Podman is reachable (see [Security profiles](security-profiles.md)); otherwise, and always on native Windows, asking for it stops Workgang at start-up with "sandboxed profile unavailable".
 
 | | `trusted-local` | `restricted` |
 |---|---|---|
 | Tools | Your allowlists and grants. Claude Code's own read and coordination tools (`Read`, `Glob`, `Grep`, `Task`...) run without a check. | Every tool call is checked against the allowlist, the read tools included, so a tool that isn't listed is refused (or raises a permission request). Only coordination built-ins that touch nothing outside the session (`TodoWrite`, `ToolSearch`, its own background shells and sub-tasks, plan mode) run without an entry. Permission rules in the repository's `.claude/settings.json` don't count under either profile. |
 | Reads | Anywhere your user can read | Anywhere your user can read |
-| Writes | File tools only inside the worktree | File tools only inside the worktree. Shell commands that visibly write outside it are refused too: redirections (`> file`), `rm`, `cp`, `mv`, `mkdir`, `tee`, `New-Item` and similar with an outside path, `git -C <outside dir>` for a writing git command, output options such as `--output` and `pytest --basetemp`, and `cd` out of the worktree, also when a launcher such as `uv run` or `sh -c` runs the command (see below). |
+| Writes | File tools only inside the worktree | File tools only inside the worktree. Shell commands that visibly write outside it are refused too: redirections (`> file`, `>> file`, `&> file`, `>& file`, `>| file`, `<> file`), `rm`, `cp`, `mv`, `mkdir`, `tee`, `New-Item` and similar with an outside path, `git -C <outside dir>` for a writing git command, output options such as `--output` and `pytest --basetemp`, and `cd` out of the worktree, also when a launcher such as `uv run` or `sh -c` runs the command (see below). Variables in a target are expanded from the session's own environment (`~`, `$HOME`, `${HOME}`, `$env:USERPROFILE`, `%USERPROFILE%`, `$TMPDIR`...; `$PWD` is the worktree); a variable the session's environment doesn't have (`$X` set earlier on the line, `$1`, `${X:-y}`) counts as outside, and a glob counts by the folder it starts from (`rm -rf ~/*` is refused, `rm *.pyc` isn't). |
 | Environment | Workgang's whole environment | Only `PATH`, `HOME`, `USERPROFILE`, `TEMP`, `TMP`, `TMPDIR`, `LANG`, on Windows also `SYSTEMROOT`, `COMSPEC`, `PATHEXT`, `APPDATA`, `LOCALAPPDATA`; the agent's credentials (`ANTHROPIC_API_KEY` in `api_key` mode, `CLAUDE_CODE_OAUTH_TOKEN` and `CLAUDE_CONFIG_DIR` for a claude.ai login; `endpoint` and `local` set their own); and the names in `security.env`. Behind a proxy, list `HTTPS_PROXY`, `NO_PROXY` and any CA bundle variable there. |
 | Network | On | On by default. With `network = false`, `WebFetch`, `WebSearch`, MCP servers other than Workgang's, network clients (`curl`, `wget`, `ssh`, `scp`, `Invoke-WebRequest`...) and remote git commands (`clone`, `fetch`, `pull`, `push`) are refused. |
 | Other agent CLIs | Run with their own flags | Refused unless the `[agents.<name>]` profile sets `restricted_command` (and `restricted_resume_command` to resume) using the CLI's own limits, for example `["codex", "exec", "--sandbox", "workspace-write", "{prompt}"]`. The CLI gets the restricted environment plus the names in the profile's `pass_env` and the values in its `env` table. |
 
 What the profile refuses, it refuses outright: no permission request, and no grant can lift it.
+
+**Grants stay narrow under every profile** (security finding M1). A grant pattern may glob only with `*` and `?`,
+a Bash pattern must start with the program it runs (`Bash(make test*)`, `Bash(CI=1 pytest*)`), and a file pattern
+must spell part of a name (`Write(docs/*.md)`, `Write(*.md)`). `Bash([!z]**)`, `Bash(*-*)`, `Bash(a*)`,
+`Write([!~]*)` and `Write(.*)` are refused. Answering a permission request with **always** grants for that task
+unless you pick a wider scope, and the suggested pattern never carries glob characters from the session's command.
+See [Tools and permissions](concepts.md#tools-and-permissions).
 
 ### Commands that run other commands
 
@@ -101,7 +116,7 @@ Some allowed tools can run any program or write any file through an option, and 
 
 - **Launchers are looked through.** `uv run`, `uvx`, `npx`, `npm exec`, `pnpm dlx`, `pipx run`, `poetry run`, `env`, `xargs`, `find -exec`, `timeout`, `nice`, `sudo`, `sh -c`/`bash -c`, `cmd /c` and `powershell -Command` run another command, and that command must be allowed on its own. An allowlist entry like `Bash(uv run*)` doesn't cover `uv run sh -c '...'` or `uv run curl ...`: its wildcard would stand for the program. `Bash(uv run pytest*)` does cover `uv run pytest -q`, because it names the program. Grants are matched the same way. The default `build` allowlist lists `uv run pytest`, `uv run python -m pytest`, `uv run ruff` and `uv run mypy` instead of all of `uv run`. Under `restricted`, the network, outside-write and `workgang` CLI checks apply to the launched command too.
 - **Options that run a command or write anywhere** are never covered by an allowlist wildcard; a pattern has to spell the option out. Under `restricted` they are refused outright: `git rebase --exec`/`-x`, `git log`/`diff`/`show --output`, `--ext-diff`, `--textconv`, `git -c` with any key except a short safe list (`user.name`, `user.email`, `color.*` and similar: `alias.*`, `core.pager`, `core.sshCommand`, `core.hooksPath`, `core.fsmonitor` and `filter.*` can all name a program), `--config-env`, `--exec-path=`, `--upload-pack`, `--receive-pack`, `git grep -O`, `git submodule foreach`, `git bisect run`, `git filter-branch`, `git difftool`, writing `git config` (it lives outside the worktree), `npm --script-shell`/`--prefix`, and environment assignments that make a program run something else (`GIT_PAGER=`, `GIT_SSH_COMMAND=`, `GIT_EXTERNAL_DIFF=`, `LD_PRELOAD=`, `PAGER=`, `NODE_OPTIONS=`...; `GIT_EDITOR=true` is fine). Git's abbreviated long options (`--exe`) count too.
-- **Output options are writes.** `--output`, `--basetemp`, `--junitxml`, `--cache-dir`, `--cov-report=html:<dir>`, `git format-patch -o`, `git worktree add <path>`, `ruff format`/`ruff check --fix`, `black`, `sed -i` and similar are checked like redirections: under `restricted`, an outside path is refused.
+- **Output options are writes.** `--output` (also `--output=<path>`), `curl -o`/`-o<path>`, `wget -O`, `sort -o`, `dd of=`, `--basetemp`, `--junitxml`, `--cache-dir`, `--cov-report=html:<dir>`, `git format-patch -o`, `git worktree add <path>`, `ruff format`/`ruff check --fix`, `black`, `sed -i` and similar are checked like redirections: under `restricted`, an outside path is refused.
 - **What can't be seen through is refused** under `restricted`: an encoded PowerShell command, a program named by a variable (`$CMD`), unbalanced quotes, or launchers nested more than four deep.
 
 **What `restricted` doesn't do.** It checks what a tool call says, not what the program it starts does. An allowed test runner runs the repository's code: a session can write a `conftest.py` (or a test, a `package.json` script, a build file) and then run `pytest`, `npm test` or `npm run`, and that code can do anything your user can, including reading your files, writing anywhere and reaching the network, with the restricted environment. The same goes for a build script, or `python -c` if you allow it. The checks above stop a session from slipping an arbitrary command past the allowlist, not from running code it wrote. Only an OS sandbox confines that; that is the `sandboxed` profile (T36). There is no sandbox on native Windows in this version. Agent CLIs other than Claude (`[agents.<name>]`) aren't checked call by call at all; under `restricted` they rely on their own `restricted_command` flags.
@@ -124,7 +139,7 @@ When a task's branch changes any of them, the merge gate runs as usual and then 
 
 A change that touches a control file is never treated as docs-only, so `gate.skip_for_docs_only` doesn't skip the gate commands for it, even though `.workgang/` changes otherwise count as documentation. `.workgang/reviews/` is left out because review, plan and grill sessions write their documents there.
 
-`security.sandbox.image` (for the coming `sandboxed` profile) must be an image name: it must start with a letter or digit and use only letters, digits and `. _ / : @ + -`. A name that starts with `-` (which a container runtime would read as an option such as `--privileged`), or that has whitespace or control characters, stops Workgang at start-up. The name is checked again wherever the image is used.
+`security.sandbox.image` (for the coming `sandboxed` profile) must be an image name: it must start with a letter or digit and use only letters, digits and `. _ / : @ + -`. A name that starts with `-` (which a container runtime would read as an option such as `--privileged`), or that has whitespace or control characters, stops Workgang at start-up, and so does a value outside the reference grammar Docker and Podman share (`[registry[:port]/]name[:tag][@digest]`, the name in lower case, a digest of at least 32 hex digits). The name is checked again wherever the image is used, and `--` ends the runtime's options before it. `security.sandbox.read_paths` and `write_paths` can't name your home folder or a folder that holds it, a Unix socket, or a folder that holds a container runtime's socket or lies inside a runtime's own folder (`/run`, `/var/run`, `~/.docker` and the like; symlinks resolved, case ignored): see [Security profiles](security-profiles.md#what-is-enforced).
 
 ### Git hooks in task worktrees
 
@@ -145,7 +160,20 @@ The value is read again whenever the repository's `.git/config` or your global g
 
 ### Sessions can't act as you through the API
 
-Under every profile, a session's shell commands and `WebFetch` calls that name Workgang's port (`127.0.0.1:8765`, `localhost:8765`, `("127.0.0.1", 8765)`, any `host:8765`), and commands that run the `workgang` CLI, are refused, so a session can't approve its own permission requests or waive its own checks with `curl`. The server backs this up: `workgang serve` makes a fresh **control key** on every start. Requests that change something (anything but `GET`) and the take-over terminal need that key; reading doesn't. The key lives only in the server's memory and in the page you signed in with. It is never written to disk, put in a URL or passed to a session. `server.require_key = false` turns the key off when no token is set, which lets any program on your machine, sessions included, change things through the API.
+**The control key is the protection.** `workgang serve` makes a fresh **control key** on every start. Requests that change something (anything but `GET`) and the take-over terminal need that key; reading doesn't. The key lives only in the server's memory and in the page you signed in with. It is never written to disk, put in a URL or passed to a session. `server.require_key = false` turns the key off when no token is set, which lets any program on your machine, sessions included, change things through the API.
+
+**A check in front of it, not a boundary.** Under every profile, Workgang also refuses tool calls that look aimed at its API, before the allowlist, so no grant lifts them (T34, widened in T124 for security finding M3):
+
+- the server's port with any host (`localhost:8765`, `http://[::1]:8765`, `0x7f000001:8765`, `host:08765`);
+- a loopback host (`localhost` and `*.localhost`, `127.x` in short forms such as `127.1`, `::1`, `0.0.0.0`, `host.docker.internal`) or the server's bind host together with the port as a separate word anywhere in the call (`nc localhost 8765`, `telnet 127.0.0.1 8765`, `--port 8765`, `("127.0.0.1", 8765)`, `P=8765; curl localhost:$P`);
+- a loopback host with a port the check can't read (`curl localhost:$P`, `nc 127.0.0.1 $P`, `("localhost", port)`);
+- network clients that read where to connect from a file or a config directory: `curl -K`/`--config`, `wget -i`/`-e`/`--config`, `aria2c -i`, and `CURL_HOME=`, `WGETRC=` or `XDG_CONFIG_HOME=` in front of them;
+- the same in the arguments of every other tool that could reach the network: `WebFetch`, `WebSearch`, MCP tools other than Workgang's (nested arguments too, so `{"host": "127.0.0.1", "port": 8765}` counts) and tools Workgang doesn't know. File tools, searches and sub-agent prompts aren't read; a sub-agent's own tool calls are checked one by one;
+- commands that run the `workgang` CLI.
+
+Under `restricted`, browser-automation MCP tools (a server whose name has `browser`, `playwright`, `puppeteer`, `chrome`, `devtools`, `selenium` and similar in it) may not open a loopback address on any port, because a browser sends your cookies for that host whatever the port. To test a local web app with a browser tool, run that task under `trusted-local` (`[security.tasks]`).
+
+These checks read the text of a tool call. A program can build the address at run time, or read it from a file the check doesn't see, so don't rely on them: the control key is what stops a session from approving its own permission requests or waiving its own checks, and `server.require_key = false` gives that up.
 
 **Signing a browser in.** The link `workgang serve` prints (and opens, with `--open`) carries a single-use **launch code** (`?launch=...`), not the key. The page trades the code for a session cookie and the key, keeps the key in memory and drops the code from the address bar. A copy of the link in your browser history, or in the command line of the browser `--open` started, is worthless once used. Each printed link works once and lasts until it is used or the server stops; a link `--open` makes lasts two minutes. Press **Enter** in the terminal running `workgang serve` for another link, for example for a second browser or after reloading the page. The terminal also prints the key itself, for scripts (`X-Workgang-Token`) and for the CLI (`WORKGANG_CONTROL_KEY`). Don't send `workgang serve`'s output to a file that sessions can read.
 
@@ -160,7 +188,9 @@ These are the routes around the key that Workgang closes (security finding H5), 
 | `workgang serve --token ...`, visible in the process list | Refused with a message: use `WORKGANG_TOKEN` or the token file |
 | `server.token` in the committed `config.toml`, so every worktree and clone has it | `workgang serve` refuses to start and says where to put it instead |
 
-A program that an allowed command starts runs as your user, so with enough effort it could still change `state.db` directly or read the memory of the browser or the server. Only the `sandboxed` profile will close that.
+A program that an allowed command starts runs as your user, so with enough effort it could still change `state.db` directly or read the memory of the browser or the server. Only an OS sandbox closes that: the `sandboxed` profile does for agent CLIs and their gate commands, but Claude sessions can't run sandboxed yet.
+
+**Reading needs no key** unless a server token is set (security finding L1, accepted). Any program on your machine can read the API: tasks, transcripts, the inbox and grants. That is what `state.db` holds, and sessions under `trusted-local` and `restricted` may read that file anyway. A sandboxed session can reach the API only when its network is on and the runtime routes to your machine's loopback (Docker Desktop's `host.docker.internal`). To make every read need the token, the control key or a signed-in browser, set `WORKGANG_TOKEN` or the token file; to keep sandboxed sessions away from it, set `security.network = false`. The docs browser (`/api/docs/file`) serves only the Markdown files it lists, never `.env`, git's files or other files in the repository, and a `.md` link counts by the file it points at.
 
 ## Automation hooks and export
 

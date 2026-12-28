@@ -158,6 +158,26 @@ def test_settings_redacts_secrets(engine):
         assert s["token_set"] is False and s["config"]["server"]["token"] == ""
 
 
+def test_docs_file_serves_only_markdown_the_docs_browser_lists(engine):
+    """L1 (T127): the docs browser serves Markdown only, never `.env`, git's config or a file behind a `.md` link."""
+    repo = engine.repo
+    (repo / ".env").write_text("API_KEY=sk-live-secret\n")
+    (repo / "notes.md").write_text("notes\n")
+    (repo / "node_modules" / "pkg").mkdir(parents=True)
+    (repo / "node_modules" / "pkg" / "README.md").write_text("vendored\n")
+    link = repo / "env.md"
+    try:
+        link.symlink_to(repo / ".env")
+    except (OSError, NotImplementedError):     # Windows without the symlink privilege
+        link = None
+    app = create_app(engine, start_engine=False)
+    with TestClient(app, base_url=LOCAL) as c:
+        assert c.get("/api/docs/file", params={"path": "notes.md"}).text == "notes\n"
+        for path in (".env", ".git/config", "node_modules/pkg/README.md", *(["env.md"] if link else [])):
+            r = c.get("/api/docs/file", params={"path": path})
+            assert r.status_code == 404 and "sk-live-secret" not in r.text, path
+
+
 def test_docs_file_stays_inside_the_repo(engine, tmp_path):
     repo = engine.repo
     sibling = repo.parent / f"{repo.name}-other"
