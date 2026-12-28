@@ -281,7 +281,8 @@ def run_checks(repo: Path, config: Config | None = None) -> list[Check]:
                   "" if exe else "Install that CLI and sign it in, or fix the profile's `command`."))
 
     out.extend(backend_checks(cfg))
-    out.extend(sandbox_checks(cfg))
+    git_dir = repo / ".git"
+    out.extend(sandbox_checks(cfg, share=[wt_root, *([git_dir] if git_dir.is_dir() else [])]))
     if _os() == "darwin":
         out.extend(macos_checks(cfg))
 
@@ -343,9 +344,12 @@ def run_checks(repo: Path, config: Config | None = None) -> list[Check]:
 
 
 # ---- the sandboxed profile (T36) -----------------------------------------------------------------------------
-def sandbox_checks(cfg: Any, *, platform: str | None = None, which: Any = shutil.which, run: Any = None) -> list[Check]:
+def sandbox_checks(cfg: Any, *, platform: str | None = None, which: Any = shutil.which, run: Any = None,
+                   share: list[Path] | None = None) -> list[Check]:
     """Prerequisites of the sandboxed profile, when the config asks for it anywhere: a supported OS, a reachable
-    Docker or Podman, ``security.sandbox.image`` (pulled), and agents that can run in it."""
+    Docker or Podman, ``security.sandbox.image`` (pulled), and agents that can run in it. With ``share`` (the
+    worktree root and the repository's git directory) and the image pulled, a probe container checks that the folder is shared with the runtime's VM,
+    comes back owned by you and that ``--network none`` holds (T79)."""
     from . import sandbox
     sec = cfg.get("security") or {}
     if not sandbox.wanted(sec):
@@ -363,8 +367,7 @@ def sandbox_checks(cfg: Any, *, platform: str | None = None, which: Any = shutil
                          "Install Docker (Docker Desktop on macOS) or rootless Podman, start it, and check that "
                          "`docker info` (or `podman info`) works without sudo."))
     else:
-        out.append(Check("Sandbox runtime", "ok", f"{rt.name} {rt.version}".strip()
-                         + (" (rootless)" if rt.rootless else "") + f" at {rt.path}"))
+        out.append(Check("Sandbox runtime", "ok", f"{rt.describe()} at {rt.path}"))
     if not settings.image:
         out.append(Check("Sandbox image", "fail", "security.sandbox.image isn't set",
                          "Build an image with your agent CLI and git installed, and set [security.sandbox] image."))
@@ -374,6 +377,9 @@ def sandbox_checks(cfg: Any, *, platform: str | None = None, which: Any = shutil
                          settings.image + ("" if present else " is not pulled"),
                          "" if present else f"`{rt.name} pull {settings.image}` (sessions can't pull it without "
                                             "a network)."))
+        if present and share:
+            for i, folder in enumerate(share):
+                out.extend(share_checks(rt, settings, folder, run, network=i == 0))
     for key, ro in (("read_paths", True), ("write_paths", False)):
         for path in getattr(settings, key):
             if not Path(path).expanduser().exists():
@@ -386,6 +392,23 @@ def sandbox_checks(cfg: Any, *, platform: str | None = None, which: Any = shutil
                              f"the {b['type']} backend can't run sessions in the sandbox",
                              "Tasks run by it are refused under sandboxed; use an agent CLI profile "
                              "([agents.<name>] type = \"cli\") or set security.kinds/tasks for them."))
+    return out
+
+
+def share_checks(rt: Any, settings: Any, folder: Path, run: Any, network: bool = True) -> list[Check]:
+    from . import sandbox
+    res = sandbox.check_share(rt, settings.image, folder, run=run, use_cache=False)
+    out = [Check("Sandbox shared folder", "fail" if res.problem else "ok",
+                 res.problem or f"{folder} is shared with the containers ({res.seconds:.1f}s to start one)",
+                 "Session and gate containers can't see the worktrees until this is fixed." if res.problem else "")]
+    if not network:
+        return out
+    if res.isolated is False:
+        out.append(Check("Sandbox network", "fail", "a container started with --network none still has a network "
+                         "interface", "Check your runtime: security.network = false isn't enforced in its VM."))
+    elif res.isolated:
+        out.append(Check("Sandbox network", "ok", "--network none leaves only loopback"
+                         + (f" inside the {rt.vm} VM" if rt.vm else "")))
     return out
 
 

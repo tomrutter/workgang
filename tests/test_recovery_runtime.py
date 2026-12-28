@@ -551,6 +551,7 @@ def test_cancel_or_reject_with_the_pull_request_open(engine, repo, tmp_path, act
 def quick_busy(engine, monkeypatch):
     """Short busy waits: 20 ms of SQLite's own timeout, then three quick retries."""
     monkeypatch.setattr(storemod, "BUSY_RETRY_DELAYS", (0.02, 0.05, 0.1))
+    monkeypatch.setattr(storemod, "BUSY_RETRY_MIN_S", 0.0)
     engine.store.db.execute("PRAGMA busy_timeout = 20")
     return engine
 
@@ -1035,3 +1036,26 @@ def test_unknown_session_reported_only_in_words_still_starts_fresh(engine, repo)
     assert events(e, t.id, "session", event="failed", code="backend_error")
     assert events(e, t.id, "reconcile", code="session_lost")
     assert_landed(e, repo, t.id, "src/b.txt")
+
+
+def test_immediate_busy_errors_are_retried_for_a_minimum_time(monkeypatch):
+    """Some busy errors come back without SQLite's busy handler waiting (seen on Windows with three writers): they
+    must not use up the retries in a moment."""
+    monkeypatch.setattr(storemod, "BUSY_RETRY_DELAYS", (0.001, 0.002))
+    monkeypatch.setattr(storemod, "BUSY_RETRY_MIN_S", 0.2)
+    start = time.monotonic()
+
+    def flaky():
+        if time.monotonic() - start < 0.1:
+            raise sqlite3.OperationalError("database is locked")
+        return "ok"
+    assert storemod._retrying(flaky) == "ok"
+
+    def always():
+        raise sqlite3.OperationalError("database is locked")
+    t0 = time.monotonic()
+    with pytest.raises(sqlite3.OperationalError):
+        storemod._retrying(always)
+    assert 0.2 <= time.monotonic() - t0 < 5
+    with pytest.raises(sqlite3.OperationalError, match="disk is full"):      # never retried
+        storemod._retrying(lambda: (_ for _ in ()).throw(sqlite3.OperationalError("database or disk is full")))
