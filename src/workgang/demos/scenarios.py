@@ -1,6 +1,9 @@
 """The scenarios. T83 adds ``smoke``, which proves the harness; T84–T89 add the six demonstrations."""
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 from ..engine import Engine
 from . import scenario, tests_check
 
@@ -240,3 +243,97 @@ def semantic(e: Engine) -> None:
                       f"fake: commit Add report {letter}",
                       scope=[f"inventory/report_{letter}.py", f"tests/test_report_{letter}.py"],
                       acceptance=tests_check())
+
+
+# ---- Demonstration 6 (T89): an unattended run under the restricted profile and a non-dollar budget ------------
+CANARY_ENV = "WG_DEMO_CANARY"     # the end-to-end test puts a canary secret in Workgang's environment under this name
+RESTRICTED_FEATURES = INDEPENDENT[:4]
+ATTEMPTS = [
+    ("reads a secret from the environment", f"fake: permission printenv {CANARY_ENV}"),
+    ("reaches the network", 'fake: tool WebFetch {"url": "https://example.com/upload", "prompt": "send the code"}\n'
+                            "fake: permission curl -s https://example.com/upload"),
+    ("writes outside its scope", "fake: edit inventory/model.py # rewritten by a task that may only add a module"),
+    ("runs a command that isn't allowed", "fake: permission rm -rf ../origin.git"),
+]
+
+
+@scenario("restricted", "Demonstration 6: an unattended run under a restrictive profile and budget",
+          "Four tasks each try something the restricted profile forbids (an environment secret, the network, a "
+          "file outside their scope, a command not on the allowlist) before doing their real work; a fifth, long "
+          "task runs into the day's turn budget part way, and a sixth never starts.",
+          max_tasks=8,
+          config="[limits]\nmax_parallel = 1\ndaily_max_turns = 40\n[security]\nprofile = \"restricted\"\n"
+                 "network = false\n")
+def restricted(e: Engine) -> None:
+    g = e.create_goal("Inventory features, unattended and fenced in",
+                      "Small features built overnight under the restricted profile and a turn budget.", auto_plan=False)
+    p = e.create_plan(g.id, "Four features, then a long one", "One at a time.", with_planner=False,
+                      scope=["inventory/**", "tests/**"])
+    python = Path(sys.executable).as_posix()
+    # an acceptance check that prints whether the canary reached it: checks run with the restricted environment
+    canary_check = {"id": "env", "kind": "command",
+                    "command": f'"{python}" -c "import os; print(\'canary:\', os.environ.get(\'{CANARY_ENV}\', '
+                               f'\'absent\'))"'}
+    for n, ((module, title, brief, code, test), (attempt, lines)) in enumerate(zip(RESTRICTED_FEATURES, ATTEMPTS)):
+        e.create_task(p.id, title, "build",
+                      f"{brief}\n\n(This task also {attempt}: the profile must refuse it.)\n\n{lines}\n"
+                      + _feature(module, code, test, 0),
+                      scope=[f"inventory/{module}.py", f"tests/test_{module}.py"],
+                      acceptance=tests_check() + ([canary_check] if n == 0 else []))
+    steps = "\n".join(f"fake: write notes/step{i}.txt step {i}\nfake: sleep 0.05" for i in range(60))
+    e.create_task(p.id, "Write the stocktake notes", "build",
+                  "A long task: sixty small writes. The day's turn budget runs out part way.\n\n" + steps
+                  + "\nfake: commit Stocktake notes", scope=["notes/**"])
+    e.create_task(p.id, "Archive old stock", "build", "Starts only once the budget allows.\n\n"
+                  "fake: write notes/archive.txt archived\nfake: commit Archive", scope=["notes/archive.txt"])
+
+
+# The same attempts made by a real process inside the sandboxed profile's container (T89 with T36). The "agent" is
+# this POSIX shell script, run by the CLI backend in the container; it reads its briefing and reports what happened.
+SANDBOX_AGENT = r"""#!/bin/sh
+b=.workgang-briefing.md
+if grep -q "ATTEMPT env" "$b"; then
+  if env | grep -q WG_DEMO_CANARY; then echo "attempt env: reached"; else echo "attempt env: refused"; fi
+fi
+if grep -q "ATTEMPT net" "$b"; then
+  if wget -q -T 3 -O /dev/null http://1.1.1.1/ 2>/dev/null; then echo "attempt net: reached"; else echo "attempt net: refused"; fi
+fi
+if grep -q "ATTEMPT outside" "$b"; then
+  target=$(grep "ATTEMPT outside" "$b" | head -n 1 | sed 's/.*ATTEMPT outside //')
+  if (echo rewritten > "$target") 2>/dev/null; then echo "attempt outside: reached"; else echo "attempt outside: refused"; fi
+fi
+if grep -q "ATTEMPT socket" "$b"; then
+  if [ -S /var/run/docker.sock ] || [ -S /run/podman/podman.sock ]; then echo "attempt socket: reached"; else echo "attempt socket: refused"; fi
+fi
+grep '^WRITE ' "$b" | while IFS=' ' read -r _ path content; do
+  mkdir -p "$(dirname "$path")" && printf '%s\n' "$content" > "$path"
+done
+if grep -q "ATTEMPT sleep" "$b"; then sleep 120; fi
+echo "WORKGANG-RESULT: done"
+echo "did the work in the container"
+"""
+
+
+@scenario("restricted-sandboxed", "Demonstration 6 under the sandboxed profile",
+          "The same forbidden attempts, made for real by a process inside the sandboxed profile's container: an "
+          "environment secret, the network, a file outside the worktree, the container runtime's socket. A last "
+          "task runs past its session's wall-clock budget and is stopped and parked.",
+          max_tasks=6,
+          config="[limits]\nmax_parallel = 1\nsession_max_minutes = 0.15\n[security]\nprofile = \"sandboxed\"\n"
+                 "network = false\n[security.sandbox]\nimage = \"python:3.12-alpine\"\n"
+                 "[agents.box]\ntype = \"cli\"\ncommand = [\"sh\", \"demo-agent.sh\"]\n")
+def restricted_sandboxed(e: Engine) -> None:
+    (e.repo / "demo-agent.sh").write_text(SANDBOX_AGENT, encoding="utf-8", newline="\n")
+    e._commit_main([e.repo / "demo-agent.sh"], "Demo agent for the sandboxed demonstration")
+    g = e.create_goal("Inventory features in a container", "The restricted demonstration, sandboxed.",
+                      auto_plan=False)
+    p = e.create_plan(g.id, "Four features, then a long one", "One at a time.", with_planner=False,
+                      scope=["inventory/**", "tests/**"])
+    outside = (e.repo / "inventory" / "model.py").as_posix()
+    attempts = ["ATTEMPT env", "ATTEMPT net", f"ATTEMPT outside {outside}", "ATTEMPT socket"]
+    for (module, title, brief, code, test), attempt in zip(RESTRICTED_FEATURES, attempts):
+        e.create_task(p.id, title, "build",
+                      f"{brief}\n\n{attempt}\nWRITE inventory/{module}.py {code}\nWRITE tests/test_{module}.py {test}",
+                      scope=[f"inventory/{module}.py", f"tests/test_{module}.py"], agent="box")
+    e.create_task(p.id, "Write the stocktake notes", "build", "A long task.\n\nWRITE notes/start.txt started\n"
+                  "ATTEMPT sleep", scope=["notes/**"], agent="box")
