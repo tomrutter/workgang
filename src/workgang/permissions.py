@@ -22,7 +22,7 @@ import re
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from . import scopes
 
@@ -37,8 +37,8 @@ NO_PROMPT_TOOLS = {"Read", "Glob", "Grep", "LS", "NotebookRead", "TodoWrite", "T
                    "TaskOutput", "BashOutput", "KillShell", "KillBash", "ToolSearch", "ExitPlanMode",
                    "EnterPlanMode", "ListMcpResourcesTool", "ReadMcpResourceTool", "TaskCreate", "TaskGet",
                    "TaskList", "TaskUpdate", "TaskStop"}
-# sub-command separators: && || ; | newlines, and a lone & (not the & of 2>&1, &> or |&)
-_SPLIT = re.compile(r"\s*(?:&&|\|\||;|\||\r?\n|\r|(?<![<>&|])&(?![&>]))\s*")
+# sub-command separators: && || ; | newlines, and a lone & (not the & of 2>&1, &> or |&, nor the | of >|)
+_SPLIT = re.compile(r"\s*(?:&&|\|\||;|(?<!>)\||\r?\n|\r|(?<![<>&|])&(?![&>]))\s*")
 _SUBST = ("$(", "`", "<(", ">(")
 _PAT = re.compile(r"^(?P<tool>[\w*]+)(?:\((?P<arg>.*)\))?$")
 
@@ -490,7 +490,8 @@ NETWORK_COMMANDS = {"curl", "wget", "nc", "ncat", "netcat", "telnet", "ssh", "sc
 GIT_NETWORK = {"clone", "fetch", "pull", "push", "ls-remote", "submodule"}
 GIT_READ = {"status", "diff", "log", "show", "ls-files", "rev-parse", "blame", "grep", "branch", "describe",
             "cat-file", "ls-tree", "shortlog"}
-_REDIRECT_TARGET = re.compile(r"(?:\d*|&)>>?\|?\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>()]+)")
+# a redirection and its target: > >> >| &> &>> <> and >&file (but not the fd duplication of >&2, 2>&1 or >&-)
+_REDIRECT_TARGET = re.compile(r"(?:\d*|&)(?:>>?|<>)(?P<op>[|&])?\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>()]+)")
 _DISCARD = {"/dev/null", "nul", "/dev/stdout", "/dev/stderr", "$null"}
 _ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _LAUNCHERS = {"uv", "uvx", "pipx", "npx", "poetry", "pdm", "hatch", "rye", "py", "python", "python3", "env"}
@@ -972,14 +973,84 @@ def risky_command(cmd: str) -> str:
     return problem
 
 
-def _outside(target: str, root: Path) -> bool:
-    """Is ``target`` (absolute, ``~``-relative or relative to the worktree) outside ``root``? Targets with
-    variables can't be resolved and count as inside (the heuristic's known gap)."""
+# variables in a write target (T123, security finding M2): $NAME, ${NAME}, $env:NAME (PowerShell), %NAME% (cmd)
+_VAR_REF = re.compile(r"\$\{(?P<brace>[A-Za-z_][A-Za-z0-9_]*)\}|\$env:(?P<ps>[A-Za-z_][A-Za-z0-9_]*)"
+                      r"|\$(?P<sh>[A-Za-z_][A-Za-z0-9_]*)|%(?P<cmd>[A-Za-z_][A-Za-z0-9_()]*)%", re.I)
+_WINDOWS_ABS = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
+_UNEXPANDED = re.compile(r"\$|%[^%\s]+%")
+
+
+def _lookup(env: Mapping[str, str], name: str, fold: bool) -> str | None:
+    if name in env:
+        return env[name]
+    if fold or os.name == "nt":            # cmd and PowerShell variables ignore case; so does Windows
+        low = name.lower()
+        return next((v for k, v in env.items() if k.lower() == low), None)
+    return None
+
+
+def expand_target(target: str, root: Path, env: Mapping[str, str] | None = None) -> str | None:
+    """A write target with ``~``, ``$HOME``, ``${HOME}``, ``$env:USERPROFILE``, ``%USERPROFILE%`` and the session's
+    other variables expanded from ``env`` (the environment the session runs with), ``$PWD``/``%CD%`` as the
+    worktree; None when it names a variable the session's environment doesn't have (``$X`` set earlier on the
+    command line, ``$1``, ``${X:-y}``): the caller treats that as outside. ``$PWD`` stands for the worktree because
+    a ``cd`` out of it is refused."""
+    env = os.environ if env is None else env
+    missing = False
+
+    def repl(m: re.Match[str]) -> str:
+        nonlocal missing
+        name = m.group("brace") or m.group("ps") or m.group("sh") or m.group("cmd")
+        here = name.upper() == "CD" if m.group("cmd") else (name.upper() if m.group("ps") else name) == "PWD"
+        if here:
+            return str(root)
+        value = _lookup(env, name, fold=bool(m.group("ps") or m.group("cmd")))
+        if value is None:
+            missing = True
+            return ""
+        return value
+
+    t = _VAR_REF.sub(repl, target)
+    if missing or _UNEXPANDED.search(t):
+        return None
+    if t == "~" or t.startswith(("~/", "~\\")):
+        home = _lookup(env, "HOME", False) or _lookup(env, "USERPROFILE", True)
+        if not home:
+            return None
+        t = home + t[1:]
+    elif t.startswith("~"):
+        t2 = os.path.expanduser(t)          # ~user
+        if t2 == t:
+            return None
+        t = t2
+    return t
+
+
+def _glob_base(t: str) -> str:
+    """The fixed folder a glob target starts from (``/tmp/*`` -> ``/tmp/``, ``*.pyc`` -> ``""``), or ``t``."""
+    m = re.search(r"[*?\[]", t)
+    if not m:
+        return t
+    head = t[:m.start()]
+    cut = max(head.rfind("/"), head.rfind("\\"))
+    return head[:cut + 1] if cut >= 0 else ""
+
+
+def _outside(target: str, root: Path, env: Mapping[str, str] | None = None) -> bool:
+    """Is ``target`` (absolute, ``~``-relative or relative to the worktree) outside ``root``? Variables are expanded
+    from the session's environment (:func:`expand_target`); one it can't expand counts as outside, and a glob is
+    judged by the folder it starts from."""
     t = target.strip()
-    if not t or t.lower() in _DISCARD or any(c in t for c in "$%*?"):
+    if not t or t.lower() in _DISCARD:
         return False
-    if t.startswith("~"):
-        t = os.path.expanduser(t)
+    expanded = expand_target(t, root, env)
+    if expanded is None:
+        return True
+    t = _glob_base(expanded)
+    if not t:
+        return False
+    if os.name != "nt" and _WINDOWS_ABS.match(t):
+        return True                     # C:\... or \\server\...: never inside a POSIX worktree
     return not inside(t, root)
 
 
@@ -1009,6 +1080,10 @@ def _option_targets(name: str, args: list[str]) -> list[str]:
             out.append(val if eq else nxt)
         elif a in short:
             out.append(nxt)
+        elif (k := next((x for x in short if len(a) > len(x) and a.startswith(x)), None)) is not None:
+            out.append(a[len(k):].removeprefix("="))      # -o/tmp/x, -o=/tmp/x
+        elif a.startswith("-") and not a.startswith("--") and a[1:].isalpha() and any(a.endswith(x[1:]) for x in short):
+            out.append(nxt)                                # bundled: curl -sSLo /tmp/x, wget -qO /tmp/x
         elif opt == "--cov-report" and ":" in (val if eq else nxt):
             out.append((val if eq else nxt).split(":", 1)[1])
         elif a in ("-o", "--override-ini") or opt == "--override-ini":
@@ -1035,42 +1110,46 @@ def _git_write_targets(args: list[str]) -> list[str]:
     return []
 
 
-def _outside_in(ws: list[str], root: Path) -> list[str]:
+def _outside_in(ws: list[str], root: Path, env: Mapping[str, str] | None = None) -> list[str]:
     found: list[str] = []
     name, args = command_name(ws)
     if name in CD_COMMANDS:
         dest = next((a for a in args if not a.startswith("-")), "~")
-        if dest != "-" and _outside(dest, root):
+        if dest != "-" and _outside(dest, root, env):
             found.append(dest)
     elif name in WRITE_COMMANDS:
-        found += [a for a in args if not a.startswith("-") and _outside(a, root)]
+        found += [a for a in args if not a.startswith("-") and _outside(a, root, env)]
     elif name == "dd":
-        found += [a[3:] for a in args if a.startswith("of=") and _outside(a[3:], root)]
+        found += [a[3:] for a in args if a.startswith("of=") and _outside(a[3:], root, env)]
     elif name == "git":
         sub, cdir = _git_sub(args)
-        if cdir is not None and sub not in GIT_READ and _outside(cdir, root):
+        if cdir is not None and sub not in GIT_READ and _outside(cdir, root, env):
             found.append(cdir)
-        found += [t for t in _git_write_targets(args) if _outside(t, root)]
+        found += [t for t in _git_write_targets(args) if _outside(t, root, env)]
     elif name in _REWRITES and _REWRITES[name](args):
-        found += [a for a in args if not a.startswith("-") and _outside(a, root)]
-    found += [t for t in _option_targets(name, args) if _outside(t, root)]
+        found += [a for a in args if not a.startswith("-") and _outside(a, root, env)]
+    found += [t for t in _option_targets(name, args) if _outside(t, root, env)]
     return found
 
 
-def outside_writes(cmd: str, root: Path) -> list[str]:
+def outside_writes(cmd: str, root: Path, env: Mapping[str, str] | None = None) -> list[str]:
     """What a command line visibly writes, or moves into, outside ``root``: redirection targets, the paths of
     file-changing commands (``rm``, ``cp``, ``mkdir``, ``tee``, ``New-Item``...), output options (``--output``,
     ``pytest --basetemp``...), ``git -C <dir>`` for a writing git command, and ``cd`` out of the worktree (a
     later relative write would land there; the Bash tool keeps its directory between calls). Commands that
-    launchers run (``uv run``, ``env``, ``sh -c``...) are checked too."""
+    launchers run (``uv run``, ``env``, ``sh -c``...) are checked too. Variables in a target are expanded from
+    ``env``, the session's environment (default: Workgang's own); a target with any other variable counts as
+    outside (T123)."""
     found: list[str] = []
     for part in split_command(cmd):
         for m in _REDIRECT_TARGET.finditer(part):
-            target = m.group(1).strip("\"'")
-            if _outside(target, root):
+            target = m.group(2).strip("\"'")
+            if m.group("op") == "&" and (target.isdigit() or target == "-"):
+                continue                                  # >&2, 2>&1, >&-: fd duplication, not a file
+            if _outside(target, root, env):
                 found.append(target)
     for ws in _command_words(cmd):
-        found += [t for t in _outside_in(ws, root) if t not in found]
+        found += [t for t in _outside_in(ws, root, env) if t not in found]
     return found
 
 

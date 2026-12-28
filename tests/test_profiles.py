@@ -663,3 +663,72 @@ def test_cli_agent_profile_says_its_tool_calls_are_not_checked(engine, monkeypat
     assert sec["tools"]["checked"] is False and not sec["tools"]["unchecked"]
     assert not sec["write"]["shell_checked"] and "merge gate" in sec["write"]["note"]
     assert "OPENAI_API_KEY" in sec["env"]["names"] and "sk-hunter2" not in json.dumps(sec)
+
+
+# ---- T123: gaps in the restricted outside-write check (security finding M2) --------------------------------------
+def _m2_setup(tmp_path):
+    root = tmp_path / "wt"
+    root.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {"HOME": str(home), "USERPROFILE": str(home), "TMPDIR": str(tmp_path / "tmp"), "PATH": os.defpath}
+    return root, home, env
+
+
+def test_redirection_forms_are_parsed(tmp_path):
+    root, home, env = _m2_setup(tmp_path)
+    out = (home / ".profile").as_posix()
+    for cmd in (f"cat x >& {out}", f"cat x >&{out}", f"cat x &> {out}", f"cat x &>> {out}", f"cat x >| {out}",
+                f"cat x 2>> {out}", f"cat x <> {out}", f'cat x >& "{out}"'):
+        assert permissions.outside_writes(cmd, root, env) == [out], cmd
+    for cmd in ("cat x 2>&1", "cat x >&2", "cat x 1>&2", "cat x >&-", "cat x &> log.txt", "cat x >& log.txt",
+                "cat x > /dev/null 2>&1"):
+        assert permissions.outside_writes(cmd, root, env) == [], cmd
+
+
+def test_variables_in_write_targets_are_expanded(tmp_path):
+    root, home, env = _m2_setup(tmp_path)
+    for cmd in ("mkdir -p $HOME/.config/autostart", 'cat x > "$HOME/.bashrc"', "cat x > ${HOME}/.bashrc",
+                "dir > %USERPROFILE%\\x", "dir > %userprofile%\\x", "echo x > $env:USERPROFILE\\x",
+                "echo x > $Env:userprofile/x", "cp a ~/x", "touch $TMPDIR/x", "git -C $HOME commit -m x",
+                "pytest --basetemp=$HOME/t", "cd $HOME", "cd ${PWD}/.."):
+        assert permissions.outside_writes(cmd, root, env), cmd
+    # variables that resolve inside the worktree, or aren't write targets, are fine
+    inside_env = {**env, "OUT": str(root / "build")}
+    for cmd in ("touch $OUT/x", "cat x > $PWD/notes.txt", "echo $HOME > notes.txt", 'echo "$HOME" > notes.txt',
+                "rm -rf $OUT"):
+        assert permissions.outside_writes(cmd, root, inside_env) == [], cmd
+
+
+def test_unexpandable_variables_count_as_outside(tmp_path):
+    root, home, env = _m2_setup(tmp_path)
+    for cmd in ("cat a > $X/y", "X=/etc; touch $X/y", "cat a > $1", "cat a > ${HOME:-/x}/y", "rm -rf $UNSET_DIR",
+                "cat a > %NOPE%\\y", "cat a > ~no-such-user-wg/x"):
+        assert permissions.outside_writes(cmd, root, env), cmd
+
+
+def test_output_options_and_globs(tmp_path):
+    root, home, env = _m2_setup(tmp_path)
+    out = (home / "o").as_posix()
+    for cmd in (f"git log --output={out}", f"git diff --output {out}", f"tool --output={out}", f"curl -o{out} u",
+                f"curl -o {out} u", f"sort -o{out} x", f"wget -O{out} u", f"pytest --junitxml=$HOME/r.xml",
+                f"curl --output=$HOME/x u", f"rm -rf {home.as_posix()}/*", "rm -rf ~/*", f"dd if=a of={out}",
+                f"curl -sSLo {out} u", f"wget -qO {out} u"):
+        assert permissions.outside_writes(cmd, root, env), cmd
+    for cmd in ("rm *.pyc", "rm -rf build/*", "rm src/*/x.pyc", "curl -o out.bin u", "sort -ofile x",
+                "grep -o x file", "tool --output=out/r.txt", "curl -sSLo out.bin u", "wget -qO- u"):
+        assert permissions.outside_writes(cmd, root, env) == [], cmd
+
+
+def test_restricted_refuses_variable_targets_with_the_sessions_environment(tmp_path, monkeypatch):
+    root, home, _ = _m2_setup(tmp_path)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("WG_SECRET_DIR", str(root))            # in Workgang's environment, not the session's
+    prof = profiles.SecurityProfile("restricted")
+    for cmd in ("mkdir -p $HOME/.config/autostart", 'cat x > "$HOME/.bashrc"', "dir > %USERPROFILE%\\x",
+                "cat x >& ~/.profile", "touch $WG_SECRET_DIR/x"):
+        why = profiles.refusal(prof, "Bash", {"command": cmd}, root)
+        assert "writes only inside the task worktree" in why, cmd
+    trusted = profiles.SecurityProfile("trusted-local")
+    assert profiles.refusal(trusted, "Bash", {"command": "touch $HOME/x"}, root) == ""

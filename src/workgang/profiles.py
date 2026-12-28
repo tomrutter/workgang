@@ -279,7 +279,8 @@ def refusal(profile: SecurityProfile, tool: str, args: Mapping[str, Any], cwd: A
         target = next((args[k] for k in ("file_path", "notebook_path", "path") if isinstance(args.get(k), str)), None)
         if target is not None and not permissions.inside(target, cwd):
             return f"the {profile.name} profile writes only inside the task worktree: {target}"
-    if cmd and cwd is not None and (outside := permissions.outside_writes(cmd, cwd)):
+    # variables in a write target are expanded as the session would see them: its own (restricted) environment
+    if cmd and cwd is not None and (outside := permissions.outside_writes(cmd, cwd, filtered_env(profile))):
         return (f"the {profile.name} profile writes only inside the task worktree; this command writes or moves to "
                 f"{outside[0]}")
     return ""

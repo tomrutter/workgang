@@ -3095,3 +3095,27 @@ def test_scheduler_loop_stops_when_cancelled_as_it_wakes(engine):
         done, _ = await asyncio.wait([task], timeout=5)
         assert done, "the scheduler loop ignored the cancel"
     run(go())
+
+
+def test_restricted_session_cannot_write_outside_through_variables_or_fd_redirection(engine, tmp_path, monkeypatch):
+    """Security finding M2 (T123): ``>& file``, ``$HOME``, ``%USERPROFILE%``, an unknown variable and an attached
+    ``-o<path>`` are refused outright under restricted (no inbox item, no grant could lift them)."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    engine.config.data["security"] = {"profile": "restricted"}
+    p = plan_of(engine)
+    cmds = ["cat README.md >& ~/.profile", "mkdir -p $HOME/.config/autostart", 'cat x > "$HOME/.bashrc"',
+            "dir > %USERPROFILE%\\x", "X=/etc; touch $X/y", f"sort -o{home.as_posix()}/s README.md"]
+    t = engine.create_task(p.id, "Outside", "build",
+                           "\n".join(f"fake: permission {c}" for c in cmds) + "\nfake: permission git status")
+    run(engine.wait_idle())
+    assert engine.store.task(t.id).status == Status.DONE
+    assert not [i for i in engine.store.inbox() if i.type == InboxType.PERMISSION]
+    uses = [e["data"] for e in engine.store.events(t.id) if e["type"] == "tool_use"]
+    denied = [u for u in uses if u.get("decision") == "denied"]
+    assert len(denied) == len(cmds)
+    assert all("writes only inside the task worktree" in str(u) for u in denied), denied
+    assert any(u.get("decision") == "allowed" and "git status" in u.get("summary", "") for u in uses)
+    assert list(home.iterdir()) == []
