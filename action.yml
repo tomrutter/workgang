@@ -103,7 +103,7 @@ runs:
     - name: Restore state
       id: cache
       if: inputs.cache == 'true'
-      uses: actions/cache/restore@v5
+      uses: actions/cache/restore@v6
       with:
         path: ${{ runner.temp }}/workgang-state
         key: workgang-state-${{ github.run_id }}-${{ github.run_attempt }}
@@ -204,7 +204,7 @@ runs:
 
     - name: Save state
       if: always() && steps.pack.outputs.saved == 'true' && inputs.cache == 'true'
-      uses: actions/cache/save@v5
+      uses: actions/cache/save@v6
       with:
         path: ${{ runner.temp }}/workgang-state
         key: workgang-state-${{ github.run_id }}-${{ github.run_attempt }}
